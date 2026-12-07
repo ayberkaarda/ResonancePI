@@ -340,17 +340,14 @@ fn seed_startup_state(
 
     // Console and communications are only recorded; multimedia goes last
     // because it is the role the reducer restores on, coalescing the three
-    // roles Windows reports separately. A machine that would not say which
-    // device has the multimedia role falls back to the console one.
+    // roles Windows reports separately. A role Windows would not report
+    // stays unknown: another role's device is never put in its place, which
+    // would make a switch look done before it is.
     let defaults = &startup.role_defaults;
-    let multimedia = defaults
-        .multimedia
-        .clone()
-        .or_else(|| startup.default_render.clone());
     for (role, id) in [
         (Role::Console, defaults.console.clone()),
         (Role::Communications, defaults.communications.clone()),
-        (Role::Multimedia, multimedia),
+        (Role::Multimedia, defaults.multimedia.clone()),
     ] {
         if let Some(id) = id {
             let dispatches = state.handle_audio_event(AudioEvent::DefaultEndpointChanged {
