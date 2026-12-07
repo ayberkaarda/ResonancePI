@@ -3337,6 +3337,7 @@ fn surrender_keyboard_focus(ui: &Ui) {
 mod tests {
     use super::*;
     use crate::hotkey::FakeRegistrar;
+    use crate::test_support::all_roles;
     use crossbeam_channel::unbounded;
     use resonance_core::messages::ShortcutSet;
 
@@ -3369,6 +3370,7 @@ mod tests {
             id: Arc::from(id),
             friendly_name: Arc::from(name),
             state: EndpointState::Active,
+            flow: resonance_core::messages::DataFlow::Render,
         }
     }
 
@@ -3393,6 +3395,8 @@ mod tests {
             known_endpoints: endpoints.clone().into(),
             endpoints: endpoints.into(),
             default_endpoint: default.map(Arc::from),
+            role_defaults: all_roles(default),
+            switch_roles: resonance_core::messages::RoleSet::all(),
             live_sessions: sessions.into(),
             saved: Arc::from(Vec::new()),
             switching_available: true,
@@ -4324,6 +4328,7 @@ mod tests {
             id: Arc::from("z"),
             friendly_name: Arc::from("USB Dock"),
             state: EndpointState::NotPresent,
+            flow: resonance_core::messages::DataFlow::Render,
         });
         snap.known_endpoints = known.into();
         s.set_snapshot(snap);
@@ -4725,6 +4730,7 @@ mod tests {
                 id: Arc::from("z"),
                 friendly_name: Arc::from("USB Dock (USB Audio Device)"),
                 state: EndpointState::NotPresent,
+                flow: resonance_core::messages::DataFlow::Render,
             });
             snap.known_endpoints = known.into();
             s.set_snapshot(snap);

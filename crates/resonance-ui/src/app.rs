@@ -304,6 +304,8 @@ mod tests {
             endpoints: Arc::from(Vec::new()),
             known_endpoints: Arc::from(Vec::new()),
             default_endpoint: None,
+            role_defaults: Default::default(),
+            switch_roles: resonance_core::messages::RoleSet::all(),
             live_sessions: Arc::from(Vec::new()),
             saved: Arc::from(Vec::new()),
             switching_available: false,
