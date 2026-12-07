@@ -1,0 +1,566 @@
+//! Profile export, import, and pruning without I/O.
+
+use crate::store::{EndpointProfile, ProfileStore, Settings};
+use resonance_core::messages::EndpointId;
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::fmt;
+use std::time::{Duration, UNIX_EPOCH};
+
+pub const EXPORT_FORMAT: &str = "resonance-profiles";
+pub const EXPORT_VERSION: u32 = 1;
+
+// A parsed import needs to carry settings presence alongside its default-filled
+// Settings. Zero is reserved for imports that omitted settings.
+const WITHOUT_SETTINGS: u32 = 0;
+const SECONDS_PER_DAY: u64 = 86_400;
+
+#[derive(Serialize)]
+struct ExportDocument<'a> {
+    format: &'static str,
+    version: u32,
+    exported_at: u64,
+    store: ExportStore<'a>,
+}
+
+#[derive(Serialize)]
+struct ExportStore<'a> {
+    schema_version: u32,
+    endpoints: &'a HashMap<EndpointId, EndpointProfile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settings: Option<&'a Settings>,
+}
+
+pub fn export_document(
+    store: &ProfileStore,
+    include_settings: bool,
+    exported_at_unix: u64,
+) -> String {
+    let document = ExportDocument {
+        format: EXPORT_FORMAT,
+        version: EXPORT_VERSION,
+        exported_at: exported_at_unix,
+        store: ExportStore {
+            schema_version: persisted_schema_version(store.schema_version),
+            endpoints: &store.endpoints,
+            settings: include_settings.then_some(&store.settings),
+        },
+    };
+    serde_json::to_string_pretty(&document).expect("a profile store serializes to JSON")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportError {
+    NotJson,
+    WrongFormat,
+    UnsupportedVersion(u32),
+    Empty,
+}
+
+impl fmt::Display for ImportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotJson => f.write_str("The import is not valid JSON"),
+            Self::WrongFormat => f.write_str("The import is not a recognized profile document"),
+            Self::UnsupportedVersion(version) => {
+                write!(f, "Profile export version {version} is unsupported")
+            }
+            Self::Empty => f.write_str("The import contains no endpoints or settings"),
+        }
+    }
+}
+
+impl std::error::Error for ImportError {}
+
+/// Counts importable endpoints and sessions against the current store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportPreview {
+    pub endpoints: usize,
+    pub entries: usize,
+    pub has_settings: bool,
+    pub new_entries: usize,
+    pub replaced_entries: usize,
+}
+
+/// Reads an export or a bare backup for use with [`apply_import`].
+///
+/// A store without settings carries schema version zero until it is applied
+/// or exported.
+pub fn parse_import(text: &str) -> Result<ProfileStore, ImportError> {
+    let value: Value = serde_json::from_str(text).map_err(|_| ImportError::NotJson)?;
+    let root = value.as_object().ok_or(ImportError::WrongFormat)?;
+    let document = if root.contains_key("format")
+        || (root.contains_key("version") && root.contains_key("store"))
+    {
+        if root.get("format").and_then(Value::as_str) != Some(EXPORT_FORMAT) {
+            return Err(ImportError::WrongFormat);
+        }
+        let version = root
+            .get("version")
+            .and_then(read_u32)
+            .ok_or(ImportError::WrongFormat)?;
+        if version != EXPORT_VERSION {
+            return Err(ImportError::UnsupportedVersion(version));
+        }
+        root.get("store")
+            .and_then(Value::as_object)
+            .ok_or(ImportError::WrongFormat)?
+    } else {
+        root
+    };
+
+    let endpoints: Map<String, Value> = document
+        .get("endpoints")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(id, endpoint)| (id.clone(), normalize_endpoint(endpoint)))
+        .collect();
+    let settings = document.get("settings");
+    if endpoints.is_empty() && settings.is_none() {
+        return Err(ImportError::Empty);
+    }
+    let schema_version = if settings.is_some() {
+        let version = document.get("schema_version").and_then(read_u32);
+        persisted_schema_version(version.unwrap_or(WITHOUT_SETTINGS))
+    } else {
+        WITHOUT_SETTINGS
+    };
+    serde_json::from_value(json!({
+        "schema_version": schema_version,
+        "endpoints": endpoints,
+        "settings": settings,
+    }))
+    .map_err(|_| ImportError::WrongFormat)
+}
+
+fn persisted_schema_version(schema_version: u32) -> u32 {
+    if schema_version == WITHOUT_SETTINGS {
+        ProfileStore::default().schema_version
+    } else {
+        schema_version
+    }
+}
+
+fn read_u32(value: &Value) -> Option<u32> {
+    u32::try_from(value.as_u64()?).ok()
+}
+
+// Fill fields required by the store's deserializer while keeping valid siblings.
+fn normalize_endpoint(endpoint: &Value) -> Value {
+    let sessions: Map<String, Value> = endpoint["sessions"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(process, _)| !process.starts_with("pid:"))
+        .map(|(process, entry)| {
+            let entry = json!({
+                "volume": entry["volume"].as_f64()
+                    .filter(|volume| (0.0..=1.0).contains(volume))
+                    .unwrap_or(1.0),
+                "muted": entry["muted"].as_bool().unwrap_or_default(),
+                "updated_at": normalize_timestamp(&entry["updated_at"]),
+            });
+            (process.clone(), entry)
+        })
+        .collect();
+    json!({
+        "friendly_name": endpoint["friendly_name"].as_str().unwrap_or_default(),
+        "last_seen": normalize_timestamp(&endpoint["last_seen"]),
+        "sessions": sessions,
+    })
+}
+
+fn normalize_timestamp(value: &Value) -> Value {
+    if checked_timestamp(value).is_some() {
+        value.clone()
+    } else {
+        json!({ "secs": 0, "nanos": 0 })
+    }
+}
+
+// Check the range before the store deserializer constructs a SystemTime.
+fn checked_timestamp(value: &Value) -> Option<std::time::SystemTime> {
+    let secs = value["secs"].as_u64()?;
+    let nanos = read_u32(&value["nanos"])?;
+    let duration = Duration::from_secs(secs).checked_add(Duration::from_nanos(nanos.into()))?;
+    UNIX_EPOCH.checked_add(duration)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeMode {
+    Merge,
+    Replace,
+}
+
+/// Applies imported sessions and optionally settings. Merge keeps metadata
+/// for existing endpoints. Both modes count overlaps with the current store.
+pub fn apply_import(
+    current: &ProfileStore,
+    imported: &ProfileStore,
+    mode: MergeMode,
+    import_settings: bool,
+) -> (ProfileStore, ImportPreview) {
+    let has_settings = imported.schema_version != WITHOUT_SETTINGS;
+    let mut result = ProfileStore {
+        schema_version: persisted_schema_version(current.schema_version),
+        endpoints: match mode {
+            MergeMode::Merge => current.endpoints.clone(),
+            MergeMode::Replace => HashMap::new(),
+        },
+        settings: if import_settings && has_settings {
+            imported.settings.clone()
+        } else {
+            current.settings.clone()
+        },
+    };
+    let mut preview = ImportPreview {
+        endpoints: imported.endpoints.len(),
+        entries: 0,
+        has_settings,
+        new_entries: 0,
+        replaced_entries: 0,
+    };
+
+    for (id, source) in &imported.endpoints {
+        let existing = current.endpoints.get(id);
+        let target = result
+            .endpoints
+            .entry(id.clone())
+            .or_insert_with(|| EndpointProfile {
+                friendly_name: source.friendly_name.clone(),
+                last_seen: source.last_seen,
+                sessions: HashMap::new(),
+            });
+        for (process, entry) in source
+            .sessions
+            .iter()
+            .filter(|(key, _)| !key.starts_with("pid:"))
+        {
+            target.sessions.insert(process.clone(), *entry);
+            preview.entries += 1;
+            if existing.is_some_and(|profile| profile.sessions.contains_key(process)) {
+                preview.replaced_entries += 1;
+            } else {
+                preview.new_entries += 1;
+            }
+        }
+    }
+    (result, preview)
+}
+
+/// Removes sessions whose updates are strictly older than the given age.
+pub fn prune_stale(
+    store: &ProfileStore,
+    now_unix: u64,
+    older_than_days: u32,
+) -> (ProfileStore, usize) {
+    let now = Duration::from_secs(now_unix);
+    let max_age = Duration::from_secs(u64::from(older_than_days) * SECONDS_PER_DAY);
+    let mut result = store.clone();
+    let mut removed = 0;
+    for profile in result.endpoints.values_mut() {
+        let before = profile.sessions.len();
+        profile.sessions.retain(|_, entry| {
+            // Imports use the epoch for missing or unreadable timestamps.
+            match entry.updated_at.duration_since(UNIX_EPOCH) {
+                Ok(updated) => updated.is_zero() || now.saturating_sub(updated) <= max_age,
+                Err(before_epoch) => now.saturating_add(before_epoch.duration()) <= max_age,
+            }
+        });
+        removed += before - profile.sessions.len();
+    }
+    (result, removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::SessionEntry;
+    use resonance_core::messages::ProcessKey;
+
+    fn session(volume: f32, updated_at: u64) -> SessionEntry {
+        SessionEntry {
+            volume,
+            muted: false,
+            updated_at: UNIX_EPOCH + Duration::from_secs(updated_at),
+        }
+    }
+
+    fn endpoint(sessions: &[(&str, SessionEntry)]) -> EndpointProfile {
+        EndpointProfile {
+            friendly_name: "Speakers".into(),
+            last_seen: UNIX_EPOCH + Duration::from_secs(1),
+            sessions: sessions
+                .iter()
+                .map(|(process, entry)| (ProcessKey::from(*process), *entry))
+                .collect(),
+        }
+    }
+
+    fn sample_store() -> ProfileStore {
+        ProfileStore {
+            endpoints: HashMap::from([(
+                EndpointId::from("speakers"),
+                endpoint(&[("music.exe", session(0.4, 12))]),
+            )]),
+            settings: Settings {
+                autostart: true,
+                ..Settings::default()
+            },
+            ..ProfileStore::default()
+        }
+    }
+
+    #[test]
+    fn round_trip_with_settings_matches_repository_shape() {
+        let store = sample_store();
+        let export = export_document(&store, true, u64::MAX);
+        let value: Value = serde_json::from_str(&export).unwrap();
+        let bare: Value =
+            serde_json::from_str(&serde_json::to_string_pretty(&store).unwrap()).unwrap();
+        assert!(export.contains("\n  "));
+        assert_eq!(value["format"], EXPORT_FORMAT);
+        assert_eq!(value["version"], EXPORT_VERSION);
+        assert_eq!(value["exported_at"], u64::MAX);
+        assert_eq!(value["store"], bare);
+        assert_eq!(parse_import(&export).unwrap(), store);
+    }
+
+    #[test]
+    fn round_trip_without_settings_omits_the_field() {
+        let store = sample_store();
+        let export = export_document(&store, false, 123);
+        let value: Value = serde_json::from_str(&export).unwrap();
+        assert!(value["store"].get("settings").is_none());
+
+        let imported = parse_import(&export).unwrap();
+        assert_eq!(imported.endpoints, store.endpoints);
+        assert_eq!(imported.settings, Settings::default());
+        let reexport: Value =
+            serde_json::from_str(&export_document(&imported, false, 123)).unwrap();
+        assert_eq!(reexport, value);
+        let (applied, preview) = apply_import(&store, &imported, MergeMode::Replace, true);
+        assert!(!preview.has_settings);
+        assert_eq!(applied, store);
+    }
+
+    #[test]
+    fn accepts_a_bare_backup() {
+        let store = sample_store();
+        let backup = serde_json::to_string_pretty(&store).unwrap();
+        assert_eq!(parse_import(&backup).unwrap(), store);
+    }
+
+    #[test]
+    fn reports_invalid_or_empty_documents() {
+        assert_eq!(parse_import("{"), Err(ImportError::NotJson));
+        assert_eq!(parse_import("[]"), Err(ImportError::WrongFormat));
+        assert_eq!(
+            parse_import(r#"{"format":"other","version":1,"store":{}}"#),
+            Err(ImportError::WrongFormat)
+        );
+        assert_eq!(
+            parse_import(r#"{"format":"resonance-profiles","store":{}}"#),
+            Err(ImportError::WrongFormat)
+        );
+        assert_eq!(
+            parse_import(r#"{"format":"resonance-profiles","version":2,"store":{}}"#),
+            Err(ImportError::UnsupportedVersion(2))
+        );
+        assert_eq!(
+            parse_import(r#"{"format":"resonance-profiles","version":1,"store":{}}"#),
+            Err(ImportError::Empty)
+        );
+        assert_eq!(parse_import(r#"{"endpoints":{}}"#), Err(ImportError::Empty));
+    }
+
+    #[test]
+    fn defaults_bad_fields_and_keeps_valid_siblings() {
+        let imported = parse_import(
+            r#"{
+                "schema_version": false,
+                "settings": { "overlay_opacity": "bad", "autostart": true },
+                "endpoints": {
+                    "speakers": {
+                        "friendly_name": 17,
+                        "last_seen": { "secs": 18446744073709551615, "nanos": 0 },
+                        "sessions": {
+                            "music.exe": {
+                                "volume": "bad", "muted": true,
+                                "updated_at": { "secs": 12, "nanos": 90 }
+                            },
+                            "broken.exe": null
+                        }
+                    }
+                },
+                "store": true
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            imported.schema_version,
+            ProfileStore::default().schema_version
+        );
+        assert_eq!(imported.settings, sample_store().settings);
+        let endpoint = &imported.endpoints["speakers"];
+        assert_eq!(endpoint.friendly_name, "");
+        assert_eq!(endpoint.last_seen, UNIX_EPOCH);
+        assert_eq!(
+            endpoint.sessions["music.exe"],
+            SessionEntry {
+                volume: 1.0,
+                muted: true,
+                updated_at: UNIX_EPOCH + Duration::new(12, 90),
+            }
+        );
+        assert_eq!(endpoint.sessions["broken.exe"], session(1.0, 0));
+    }
+
+    #[test]
+    fn merge_and_replace_count_endpoint_process_overlaps() {
+        let mut current = sample_store();
+        current
+            .endpoints
+            .get_mut("speakers")
+            .unwrap()
+            .sessions
+            .insert(ProcessKey::from("retained.exe"), session(0.3, 12));
+        current
+            .endpoints
+            .insert(EndpointId::from("old-device"), endpoint(&[]));
+        let mut imported = ProfileStore {
+            endpoints: HashMap::from([
+                (
+                    EndpointId::from("speakers"),
+                    endpoint(&[("music.exe", session(0.8, 42))]),
+                ),
+                (
+                    EndpointId::from("other-device"),
+                    endpoint(&[("music.exe", session(0.1, 42))]),
+                ),
+            ]),
+            ..ProfileStore::default()
+        };
+        let imported_endpoint = imported.endpoints.get_mut("speakers").unwrap();
+        imported_endpoint.friendly_name = "Other speakers".into();
+        imported_endpoint.last_seen = UNIX_EPOCH + Duration::from_secs(42);
+        let (merged, merge_preview) = apply_import(&current, &imported, MergeMode::Merge, false);
+        let (replaced, replace_preview) =
+            apply_import(&current, &imported, MergeMode::Replace, false);
+
+        assert_eq!(
+            merge_preview,
+            ImportPreview {
+                endpoints: 2,
+                entries: 2,
+                has_settings: true,
+                new_entries: 1,
+                replaced_entries: 1,
+            }
+        );
+        assert_eq!(replace_preview, merge_preview);
+        assert_eq!(
+            merged.endpoints["speakers"].sessions["music.exe"],
+            session(0.8, 42)
+        );
+        assert_eq!(
+            merged.endpoints["speakers"].sessions["retained.exe"],
+            session(0.3, 12)
+        );
+        assert_eq!(
+            merged.endpoints["speakers"].friendly_name,
+            current.endpoints["speakers"].friendly_name
+        );
+        assert_eq!(
+            merged.endpoints["speakers"].last_seen,
+            current.endpoints["speakers"].last_seen
+        );
+        assert!(merged.endpoints.contains_key("old-device"));
+        assert_eq!(
+            merged.endpoints["other-device"],
+            imported.endpoints["other-device"]
+        );
+        assert_eq!(replaced.endpoints, imported.endpoints);
+    }
+
+    #[test]
+    fn pid_entries_are_never_imported_or_counted() {
+        let current = ProfileStore::default();
+        let mut imported = sample_store();
+        imported
+            .endpoints
+            .get_mut("speakers")
+            .unwrap()
+            .sessions
+            .insert(ProcessKey::from("pid:42"), session(0.2, 12));
+        let parsed = parse_import(&export_document(&imported, true, 1)).unwrap();
+        assert!(!parsed.endpoints["speakers"].sessions.contains_key("pid:42"));
+
+        for mode in [MergeMode::Merge, MergeMode::Replace] {
+            let (applied, preview) = apply_import(&current, &imported, mode, false);
+            assert_eq!(applied.endpoints, parsed.endpoints);
+            assert_eq!(preview.entries, 1);
+            assert_eq!(preview.new_entries, 1);
+            assert_eq!(preview.replaced_entries, 0);
+        }
+    }
+
+    #[test]
+    fn settings_flag_distinguishes_omitted_settings_from_explicit_defaults() {
+        let current = sample_store();
+        let omitted = parse_import(r#"{"endpoints":{"speakers":{}}}"#).unwrap();
+        let explicit = parse_import(r#"{"settings":{}}"#).unwrap();
+        let malformed = parse_import(r#"{"settings":null}"#).unwrap();
+
+        for mode in [MergeMode::Merge, MergeMode::Replace] {
+            let (kept, preview) = apply_import(&current, &explicit, mode, false);
+            assert!(preview.has_settings);
+            assert_eq!(kept.settings, current.settings);
+
+            let (kept, preview) = apply_import(&current, &omitted, mode, true);
+            assert!(!preview.has_settings);
+            assert_eq!(kept.settings, current.settings);
+
+            for imported in [&explicit, &malformed] {
+                let (reset, preview) = apply_import(&current, imported, mode, true);
+                assert!(preview.has_settings);
+                assert_eq!(reset.settings, Settings::default());
+            }
+        }
+    }
+
+    #[test]
+    fn prune_uses_session_timestamps_and_preserves_the_boundary() {
+        let mut store = sample_store();
+        let cutoff = SECONDS_PER_DAY;
+        store.endpoints.insert(
+            EndpointId::from("speakers"),
+            endpoint(&[
+                ("old.exe", session(0.4, cutoff - 1)),
+                ("boundary.exe", session(0.4, cutoff)),
+                ("recent.exe", session(0.4, cutoff + 1)),
+                ("future.exe", session(0.4, 3 * SECONDS_PER_DAY)),
+            ]),
+        );
+        let (pruned, removed) = prune_stale(&store, 2 * SECONDS_PER_DAY, 1);
+        assert_eq!(removed, 1);
+        let mut expected = store.clone();
+        expected
+            .endpoints
+            .get_mut("speakers")
+            .unwrap()
+            .sessions
+            .remove("old.exe");
+        assert_eq!(pruned, expected);
+    }
+
+    #[test]
+    fn prune_keeps_entries_without_timestamps() {
+        let store =
+            parse_import(r#"{"endpoints":{"speakers":{"sessions":{"music.exe":{"volume":0.4}}}}}"#)
+                .unwrap();
+        assert_eq!(prune_stale(&store, u64::MAX, 1), (store, 0));
+    }
+}
