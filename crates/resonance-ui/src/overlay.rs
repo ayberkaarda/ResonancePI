@@ -2978,6 +2978,7 @@ mod tests {
         sessions: Vec<SessionView>,
     ) -> Snapshot {
         Snapshot {
+            known_endpoints: endpoints.clone().into(),
             endpoints: endpoints.into(),
             default_endpoint: default.map(Arc::from),
             live_sessions: sessions.into(),

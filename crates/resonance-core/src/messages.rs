@@ -46,6 +46,148 @@ impl Default for HotkeyConfig {
     }
 }
 
+/// A global shortcut that makes one output device the default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceHotkey {
+    pub endpoint_id: EndpointId,
+    pub hotkey: HotkeyConfig,
+}
+
+/// What a global shortcut does when it is pressed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ShortcutAction {
+    /// Show or hide the panel: the shortcut this product has always had.
+    OpenPanel,
+    /// Make the next present output device the default, in the panel's tab
+    /// order.
+    CycleDevice,
+    /// Make this output device the default.
+    SwitchTo(EndpointId),
+}
+
+/// Why a combination could not be given to a shortcut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShortcutConflict {
+    /// Another shortcut of this application already uses the combination.
+    TakenBy(ShortcutAction),
+}
+
+/// Every global shortcut, in one value, so the rule that no two of them may
+/// share a combination is checked in one place — by the interface before it
+/// registers anything, and again by the reducer before it stores anything.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShortcutSet {
+    pub open_panel: HotkeyConfig,
+    pub cycle: Option<HotkeyConfig>,
+    /// At most one entry per device, and no combination twice.
+    pub devices: Vec<DeviceHotkey>,
+}
+
+impl ShortcutSet {
+    /// The combination `action` is bound to, if any.
+    pub fn get(&self, action: &ShortcutAction) -> Option<HotkeyConfig> {
+        match action {
+            ShortcutAction::OpenPanel => Some(self.open_panel),
+            ShortcutAction::CycleDevice => self.cycle,
+            ShortcutAction::SwitchTo(id) => self
+                .devices
+                .iter()
+                .find(|device| &device.endpoint_id == id)
+                .map(|device| device.hotkey),
+        }
+    }
+
+    /// Every bound shortcut with what it does: the panel first, then the
+    /// cycle, then the devices in the order they were added.
+    pub fn bindings(&self) -> Vec<(ShortcutAction, HotkeyConfig)> {
+        std::iter::once((ShortcutAction::OpenPanel, self.open_panel))
+            .chain(self.cycle.map(|cycle| (ShortcutAction::CycleDevice, cycle)))
+            .chain(self.devices.iter().map(|device| {
+                (
+                    ShortcutAction::SwitchTo(device.endpoint_id.clone()),
+                    device.hotkey,
+                )
+            }))
+            .collect()
+    }
+
+    /// The other shortcut that already uses `combo`, if one does.
+    pub fn conflict(&self, action: &ShortcutAction, combo: HotkeyConfig) -> Option<ShortcutAction> {
+        self.bindings()
+            .into_iter()
+            .find(|(other, bound)| other != action && *bound == combo)
+            .map(|(other, _)| other)
+    }
+
+    /// Binds `action` to `combo`, or with `None` unbinds it. Returns whether
+    /// anything changed.
+    ///
+    /// A combination another shortcut already uses is refused and nothing
+    /// changes. The panel's shortcut cannot be unbound: `None` leaves it as it
+    /// is.
+    pub fn set(
+        &mut self,
+        action: &ShortcutAction,
+        combo: Option<HotkeyConfig>,
+    ) -> Result<bool, ShortcutConflict> {
+        if let Some(combo) = combo {
+            if let Some(other) = self.conflict(action, combo) {
+                return Err(ShortcutConflict::TakenBy(other));
+            }
+        }
+        if self.get(action) == combo {
+            return Ok(false);
+        }
+
+        match (action, combo) {
+            (ShortcutAction::OpenPanel, None) => return Ok(false),
+            (ShortcutAction::OpenPanel, Some(combo)) => self.open_panel = combo,
+            (ShortcutAction::CycleDevice, combo) => self.cycle = combo,
+            (ShortcutAction::SwitchTo(id), None) => {
+                self.devices.retain(|device| &device.endpoint_id != id);
+            }
+            (ShortcutAction::SwitchTo(id), Some(combo)) => {
+                match self
+                    .devices
+                    .iter_mut()
+                    .find(|device| &device.endpoint_id == id)
+                {
+                    Some(device) => device.hotkey = combo,
+                    None => self.devices.push(DeviceHotkey {
+                        endpoint_id: id.clone(),
+                        hotkey: combo,
+                    }),
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Drops whatever breaks the set's rules — a second entry for one device,
+    /// or a combination already used by the panel, the cycle or an earlier
+    /// device — keeping the first of each. A stored document is only ever
+    /// written through [`ShortcutSet::set`], so this matters only for one
+    /// edited by hand. Returns whether anything was dropped.
+    pub fn drop_conflicts(&mut self) -> bool {
+        let before = (self.cycle, self.devices.len());
+        if self.cycle == Some(self.open_panel) {
+            self.cycle = None;
+        }
+        let mut taken: Vec<HotkeyConfig> =
+            std::iter::once(self.open_panel).chain(self.cycle).collect();
+        let mut seen: Vec<EndpointId> = Vec::new();
+        self.devices.retain(|device| {
+            let keep = !taken.contains(&device.hotkey) && !seen.contains(&device.endpoint_id);
+            if keep {
+                taken.push(device.hotkey);
+                seen.push(device.endpoint_id.clone());
+            }
+            keep
+        });
+        before != (self.cycle, self.devices.len())
+    }
+}
+
 /// Which light/dark variant of the interface's colours to use.
 ///
 /// `System` follows the "app mode" Windows reports for applications (the
@@ -296,7 +438,17 @@ pub enum UiCommand {
         endpoint: EndpointId,
         process: ProcessKey,
     },
+    /// The panel's shortcut. Refused if another shortcut already uses it.
     SetHotkey(HotkeyConfig),
+    /// The "next device" shortcut, or `None` to remove it. Refused if
+    /// another shortcut already uses the combination.
+    SetCycleHotkey(Option<HotkeyConfig>),
+    /// One device's shortcut, or `None` to remove it. Refused if another
+    /// shortcut already uses the combination.
+    SetDeviceHotkey {
+        endpoint: EndpointId,
+        hotkey: Option<HotkeyConfig>,
+    },
     SetAutostart(bool),
     SetThemeMode(ThemeMode),
     SetTheme(ThemeId),
@@ -320,6 +472,11 @@ pub struct SavedEntryView {
 #[derive(Clone)]
 pub struct Snapshot {
     pub endpoints: Arc<[EndpointView]>,
+    /// Every device the profile store remembers, present or not, plus every
+    /// present one, sorted by name. One that is not present carries
+    /// [`EndpointState::NotPresent`]. This is what lets a shortcut be bound to
+    /// a device that is unplugged right now, and named when it is pressed.
+    pub known_endpoints: Arc<[EndpointView]>,
     pub default_endpoint: Option<EndpointId>,
     pub live_sessions: Arc<[SessionView]>,
     /// Every saved profile entry for the endpoints currently present, so a UI
@@ -332,4 +489,222 @@ pub struct Snapshot {
     /// follow a default changed in Windows, but nothing offers to change it.
     pub switching_available: bool,
     pub revision: u64,
+}
+
+impl Snapshot {
+    /// Whether `id` is connected and usable right now.
+    pub fn is_present(&self, id: &EndpointId) -> bool {
+        self.endpoints
+            .iter()
+            .any(|endpoint| &endpoint.id == id && endpoint.state == EndpointState::Active)
+    }
+
+    /// The name to show for `id`: from the devices present, else from the
+    /// ones the profile store remembers.
+    pub fn endpoint_name(&self, id: &EndpointId) -> Option<Arc<str>> {
+        self.endpoints
+            .iter()
+            .chain(self.known_endpoints.iter())
+            .find(|endpoint| &endpoint.id == id)
+            .map(|endpoint| endpoint.friendly_name.clone())
+    }
+
+    /// The device the "next device" shortcut moves to: the first present one
+    /// after the default, in the order the panel lists its tabs, wrapping
+    /// around. With no default (or a default that is not listed) it is the
+    /// first present device; with the default the only present device, it is
+    /// the default itself. `None` when no device is present at all.
+    pub fn cycle_target(&self) -> Option<&EndpointView> {
+        let present = |endpoint: &&EndpointView| endpoint.state == EndpointState::Active;
+        let start = self.default_endpoint.as_ref().and_then(|default| {
+            self.endpoints
+                .iter()
+                .position(|endpoint| &endpoint.id == default)
+        });
+        match start {
+            Some(start) => self
+                .endpoints
+                .iter()
+                .cycle()
+                .skip(start + 1)
+                .take(self.endpoints.len())
+                .find(present),
+            None => self.endpoints.iter().find(present),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn combo(key: u32) -> HotkeyConfig {
+        HotkeyConfig {
+            ctrl: true,
+            alt: false,
+            shift: true,
+            win: false,
+            key,
+        }
+    }
+
+    fn device(id: &str) -> ShortcutAction {
+        ShortcutAction::SwitchTo(Arc::from(id))
+    }
+
+    #[test]
+    fn a_combination_can_only_be_bound_once() {
+        let mut set = ShortcutSet::default();
+        assert_eq!(set.set(&device("a"), Some(combo(0x31))), Ok(true));
+
+        // Another device, the cycle and the panel are all refused it.
+        let taken = Err(ShortcutConflict::TakenBy(device("a")));
+        assert_eq!(set.set(&device("b"), Some(combo(0x31))), taken);
+        assert_eq!(
+            set.set(&ShortcutAction::CycleDevice, Some(combo(0x31))),
+            taken
+        );
+        assert_eq!(
+            set.set(&ShortcutAction::OpenPanel, Some(combo(0x31))),
+            taken
+        );
+
+        // And the panel's own combination is refused to everything else.
+        let panel = HotkeyConfig::default();
+        assert_eq!(
+            set.set(&device("b"), Some(panel)),
+            Err(ShortcutConflict::TakenBy(ShortcutAction::OpenPanel))
+        );
+        assert_eq!(set.devices.len(), 1, "nothing changed");
+    }
+
+    #[test]
+    fn rebinding_a_shortcut_to_its_own_combination_is_no_change() {
+        let mut set = ShortcutSet::default();
+        set.set(&device("a"), Some(combo(0x31))).expect("free");
+        assert_eq!(set.set(&device("a"), Some(combo(0x31))), Ok(false));
+        assert_eq!(set.set(&device("a"), Some(combo(0x32))), Ok(true));
+        assert_eq!(set.get(&device("a")), Some(combo(0x32)));
+        assert_eq!(set.devices.len(), 1, "one entry per device");
+    }
+
+    #[test]
+    fn clearing_unbinds_everything_but_the_panel() {
+        let mut set = ShortcutSet::default();
+        set.set(&device("a"), Some(combo(0x31))).expect("free");
+        set.set(&ShortcutAction::CycleDevice, Some(combo(0x32)))
+            .expect("free");
+
+        assert_eq!(set.set(&device("a"), None), Ok(true));
+        assert_eq!(set.set(&ShortcutAction::CycleDevice, None), Ok(true));
+        assert_eq!(set.set(&ShortcutAction::OpenPanel, None), Ok(false));
+        assert_eq!(set.set(&device("a"), None), Ok(false));
+        assert_eq!(set.bindings().len(), 1);
+        assert_eq!(set.open_panel, HotkeyConfig::default());
+
+        // A freed combination can be bound again.
+        assert_eq!(set.set(&device("b"), Some(combo(0x31))), Ok(true));
+    }
+
+    #[test]
+    fn hand_edited_conflicts_keep_the_first_binding() {
+        let mut set = ShortcutSet {
+            open_panel: HotkeyConfig::default(),
+            cycle: Some(HotkeyConfig::default()),
+            devices: vec![
+                DeviceHotkey {
+                    endpoint_id: Arc::from("a"),
+                    hotkey: combo(0x31),
+                },
+                DeviceHotkey {
+                    endpoint_id: Arc::from("b"),
+                    hotkey: combo(0x31),
+                },
+                DeviceHotkey {
+                    endpoint_id: Arc::from("a"),
+                    hotkey: combo(0x33),
+                },
+                DeviceHotkey {
+                    endpoint_id: Arc::from("c"),
+                    hotkey: HotkeyConfig::default(),
+                },
+                DeviceHotkey {
+                    endpoint_id: Arc::from("d"),
+                    hotkey: combo(0x34),
+                },
+            ],
+        };
+
+        assert!(set.drop_conflicts());
+        assert_eq!(set.cycle, None);
+        let kept: Vec<&str> = set.devices.iter().map(|d| &*d.endpoint_id).collect();
+        assert_eq!(kept, ["a", "d"]);
+        assert_eq!(set.get(&device("a")), Some(combo(0x31)));
+        assert!(!set.drop_conflicts(), "a clean set is left alone");
+    }
+
+    fn endpoint(id: &str, state: EndpointState) -> EndpointView {
+        EndpointView {
+            id: Arc::from(id),
+            friendly_name: Arc::from(id.to_uppercase()),
+            state,
+        }
+    }
+
+    fn snapshot(endpoints: Vec<EndpointView>, default: Option<&str>) -> Snapshot {
+        Snapshot {
+            endpoints: endpoints.into(),
+            known_endpoints: Arc::from(Vec::new()),
+            default_endpoint: default.map(Arc::from),
+            live_sessions: Arc::from(Vec::new()),
+            saved: Arc::from(Vec::new()),
+            switching_available: true,
+            revision: 1,
+        }
+    }
+
+    fn target(snapshot: &Snapshot) -> Option<&str> {
+        snapshot.cycle_target().map(|endpoint| &*endpoint.id)
+    }
+
+    #[test]
+    fn cycling_moves_to_the_next_present_device_and_wraps() {
+        let active = EndpointState::Active;
+        let devices = || {
+            vec![
+                endpoint("a", active),
+                endpoint("b", EndpointState::Unplugged),
+                endpoint("c", active),
+                endpoint("d", EndpointState::Disabled),
+            ]
+        };
+
+        assert_eq!(target(&snapshot(devices(), Some("a"))), Some("c"));
+        assert_eq!(target(&snapshot(devices(), Some("c"))), Some("a"), "wraps");
+        assert_eq!(target(&snapshot(devices(), None)), Some("a"));
+        assert_eq!(target(&snapshot(devices(), Some("gone"))), Some("a"));
+        assert_eq!(
+            target(&snapshot(vec![endpoint("a", active)], Some("a"))),
+            Some("a"),
+            "a lone device cycles to itself"
+        );
+        assert_eq!(
+            target(&snapshot(
+                vec![endpoint("b", EndpointState::Unplugged)],
+                None
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn a_device_is_named_even_when_it_is_not_present() {
+        let mut snap = snapshot(vec![endpoint("a", EndpointState::Active)], Some("a"));
+        snap.known_endpoints = Arc::from(vec![endpoint("z", EndpointState::NotPresent)]);
+
+        assert!(snap.is_present(&Arc::from("a")));
+        assert!(!snap.is_present(&Arc::from("z")));
+        assert_eq!(snap.endpoint_name(&Arc::from("z")).as_deref(), Some("Z"));
+        assert_eq!(snap.endpoint_name(&Arc::from("q")), None);
+    }
 }
