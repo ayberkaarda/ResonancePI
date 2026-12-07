@@ -13,12 +13,12 @@
 //! the virtual-key code a shortcut is stored as, and from a stored shortcut
 //! back to a line of text the settings panel can show.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crossbeam_channel::Sender;
 use resonance_core::messages::{HotkeyConfig, ShortcutAction, ShortcutConflict, ShortcutSet};
-use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -26,10 +26,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetMessageW, PeekMessageW, PostThreadMessageW, MSG, PM_NOREMOVE, WM_APP, WM_HOTKEY, WM_QUIT,
+    GetMessageW, PeekMessageW, MSG, PM_NOREMOVE, WM_APP, WM_HOTKEY,
 };
 
 use crate::app::lock;
+use crate::pump::PumpThread;
 
 // ------------------------------------------------------------ key naming
 
@@ -210,7 +211,7 @@ pub(crate) fn describe(config: HotkeyConfig) -> String {
 /// A shortcut without one takes that key away from every other application on
 /// the desktop, so the recorder refuses to store it.
 pub(crate) fn has_modifier(config: HotkeyConfig) -> bool {
-    config.ctrl || config.alt || config.shift || config.win
+    config.has_modifier()
 }
 
 /// The modifier flags `RegisterHotKey` expects.
@@ -232,15 +233,24 @@ fn modifier_flags(config: HotkeyConfig) -> HOT_KEY_MODIFIERS {
 // -------------------------------------------------------------- listener
 
 /// Asks the listener thread to bring its registrations in line with the
-/// newest request on its channel.
+/// request waiting in its slot.
 const WM_HOTKEY_SYNC: u32 = WM_APP + 1;
 
 /// Highest id an application may give `RegisterHotKey`; ids above it belong
 /// to shared libraries.
 const MAX_HOTKEY_ID: i32 = 0xBFFF;
 
+/// How long a change waits for the listener thread before it counts as
+/// failed. The thread answers in microseconds unless something is wrong.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// A combination and what pressing it does.
 pub(crate) type Binding = (ShortcutAction, HotkeyConfig);
+
+/// The listener thread could not be reached, so nothing is known about what
+/// is registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SyncFailed;
 
 /// Takes combinations from the system and gives them back.
 ///
@@ -253,7 +263,7 @@ pub(crate) trait Registrar: Send {
     ///
     /// A combination registered before and still wanted is kept as it is
     /// rather than released and taken again, so it never lapses.
-    fn sync(&mut self, wanted: &[Binding]) -> Vec<HotkeyConfig>;
+    fn sync(&mut self, wanted: &[Binding]) -> Result<Vec<HotkeyConfig>, SyncFailed>;
 }
 
 /// One registration on the listener thread.
@@ -269,24 +279,33 @@ struct SyncRequest {
     reply: Sender<Vec<HotkeyConfig>>,
 }
 
+/// Where a request waits for the listener thread. One slot rather than a
+/// queue: a request the thread could not be woken for is taken back out,
+/// so it can never be applied later, out of turn.
+type Slot = Arc<Mutex<Option<SyncRequest>>>;
+
 /// The thread that owns every registration. `RegisterHotKey` delivers
 /// `WM_HOTKEY` to the queue of the thread that registered the combination,
 /// so registering and pumping have to happen on the same thread; it sleeps
 /// in `GetMessageW` between presses and costs nothing while idle.
 struct Listener {
-    thread_id: u32,
-    requests: Sender<SyncRequest>,
-    handle: Option<JoinHandle<()>>,
+    pump: PumpThread,
+    slot: Slot,
 }
 
 impl Listener {
     fn spawn(on_press: OnPress) -> Option<Self> {
         let (ready_tx, ready_rx) = crossbeam_channel::bounded::<u32>(1);
-        let (requests, request_rx) = crossbeam_channel::unbounded::<SyncRequest>();
+        let (exit_tx, exit_rx) = crossbeam_channel::bounded::<()>(0);
+        let slot: Slot = Arc::new(Mutex::new(None));
+        let thread_slot = Arc::clone(&slot);
 
         let handle = std::thread::Builder::new()
             .name("resonance-hotkey".into())
             .spawn(move || {
+                // Held for the thread's whole life; its drop tells the pump
+                // the thread has ended.
+                let _exit = exit_tx;
                 // SAFETY: GetCurrentThreadId reads the calling thread's own id
                 // and cannot fail or touch memory we own.
                 let thread_id = unsafe { GetCurrentThreadId() };
@@ -324,7 +343,8 @@ impl Listener {
                             on_press(entry.action.clone());
                         }
                     } else if msg.message == WM_HOTKEY_SYNC {
-                        while let Ok(request) = request_rx.try_recv() {
+                        let request = lock(&thread_slot).take();
+                        if let Some(request) = request {
                             let refused = sync_table(&mut table, &mut next_id, &request.wanted);
                             let _ = request.reply.send(refused);
                         }
@@ -339,9 +359,8 @@ impl Listener {
 
         match ready_rx.recv() {
             Ok(thread_id) => Some(Self {
-                thread_id,
-                requests,
-                handle: Some(handle),
+                pump: PumpThread::new(thread_id, handle, exit_rx, "hotkey"),
+                slot,
             }),
             Err(_) => {
                 let _ = handle.join();
@@ -350,48 +369,40 @@ impl Listener {
         }
     }
 
-    /// Hands `wanted` to the thread and waits for its answer. Every
-    /// combination counts as refused if the thread cannot be reached.
-    fn sync(&self, wanted: &[Binding]) -> Vec<HotkeyConfig> {
-        let all_refused = || wanted.iter().map(|(_, combo)| *combo).collect();
+    /// Hands `wanted` to the thread and waits, a bounded time, for its
+    /// answer.
+    fn sync(&self, wanted: &[Binding]) -> Result<Vec<HotkeyConfig>, SyncFailed> {
         let (reply, answer) = crossbeam_channel::bounded(1);
-        let request = SyncRequest {
+        *lock(&self.slot) = Some(SyncRequest {
             wanted: wanted.to_vec(),
             reply,
-        };
-        if self.requests.send(request).is_err() {
-            return all_refused();
+        });
+
+        if !self.pump.post(WM_HOTKEY_SYNC) && lock(&self.slot).take().is_some() {
+            // Never woken, and the request is withdrawn before it could be
+            // applied. (If the thread took it anyway, its answer is awaited
+            // as usual.)
+            return Err(SyncFailed);
         }
 
-        // SAFETY: Posting a parameterless message to the listener thread's
-        // queue. The id was captured on that thread, which is joined only in
-        // `drop`, so it cannot have been recycled yet.
-        let posted =
-            unsafe { PostThreadMessageW(self.thread_id, WM_HOTKEY_SYNC, WPARAM(0), LPARAM(0)) };
-        if posted.is_err() {
-            tracing::warn!("could not reach the hotkey thread");
-            return all_refused();
-        }
-
-        answer.recv().unwrap_or_else(|_| all_refused())
+        answer.recv_timeout(SYNC_TIMEOUT).map_err(|_| {
+            tracing::warn!("the hotkey thread did not answer");
+            SyncFailed
+        })
     }
 }
 
-impl Drop for Listener {
-    fn drop(&mut self) {
-        // SAFETY: Posting WM_QUIT to the listener thread's queue. The id was
-        // captured on that thread and the thread is still alive because we are
-        // about to join it, so the id cannot have been recycled yet.
-        let posted = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
-
-        if posted.is_err() {
-            tracing::warn!("could not signal the hotkey thread to stop");
-        }
-
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+/// The next id not held by a live registration, starting at `*next` and
+/// wrapping within the application range. `None` only if every id is taken.
+fn next_free_id(table: &[Entry], next: &mut i32) -> Option<i32> {
+    for _ in 0..MAX_HOTKEY_ID {
+        let id = *next;
+        *next = if id >= MAX_HOTKEY_ID { 1 } else { id + 1 };
+        if table.iter().all(|entry| entry.id != id) {
+            return Some(id);
         }
     }
+    None
 }
 
 /// Brings the listener thread's registrations in line with `wanted`, on that
@@ -409,8 +420,10 @@ fn sync_table(table: &mut Vec<Entry>, next_id: &mut i32, wanted: &[Binding]) -> 
             continue;
         }
 
-        let id = *next_id;
-        *next_id = if id >= MAX_HOTKEY_ID { 1 } else { id + 1 };
+        let Some(id) = next_free_id(table, next_id) else {
+            refused.push(*combo);
+            continue;
+        };
 
         // SAFETY: A null owner window registers the combination against this
         // thread's message queue, which is where the listener's loop pumps
@@ -445,6 +458,18 @@ fn sync_table(table: &mut Vec<Entry>, next_id: &mut i32, wanted: &[Binding]) -> 
 /// What a press does, called on the listener thread.
 type OnPress = Arc<dyn Fn(ShortcutAction) + Send + Sync + 'static>;
 
+/// `on_press`, ignoring every press while `suspended` is set.
+fn guarded<F>(suspended: Arc<AtomicBool>, on_press: F) -> OnPress
+where
+    F: Fn(ShortcutAction) + Send + Sync + 'static,
+{
+    Arc::new(move |action| {
+        if !suspended.load(Ordering::Acquire) {
+            on_press(action);
+        }
+    })
+}
+
 /// The real [`Registrar`]: starts the listener thread the first time there is
 /// something to register, and stops it when dropped, which releases every
 /// combination back to the system.
@@ -454,10 +479,10 @@ struct ThreadRegistrar {
 }
 
 impl Registrar for ThreadRegistrar {
-    fn sync(&mut self, wanted: &[Binding]) -> Vec<HotkeyConfig> {
+    fn sync(&mut self, wanted: &[Binding]) -> Result<Vec<HotkeyConfig>, SyncFailed> {
         if self.listener.is_none() {
             if wanted.is_empty() {
-                return Vec::new();
+                return Ok(Vec::new());
             }
             self.listener = Listener::spawn(Arc::clone(&self.on_press));
         }
@@ -465,7 +490,7 @@ impl Registrar for ThreadRegistrar {
             Some(listener) => listener.sync(wanted),
             None => {
                 tracing::warn!("could not start the hotkey thread");
-                wanted.iter().map(|(_, combo)| *combo).collect()
+                Err(SyncFailed)
             }
         }
     }
@@ -478,8 +503,12 @@ impl Registrar for ThreadRegistrar {
 pub(crate) enum AssignError {
     /// Another of this application's shortcuts already uses the combination.
     Conflict(ShortcutAction),
+    /// The combination has no modifier key.
+    NoModifier,
     /// The system refused the combination: another application owns it.
     Unavailable,
+    /// The shortcut thread could not be reached; nothing changed.
+    Failed,
 }
 
 /// Whether one shortcut is working.
@@ -517,6 +546,17 @@ impl Control {
             shortcuts.bindings()
         }
     }
+
+    /// Registers what is wanted now, recording what was refused. A thread
+    /// that cannot be reached counts as refusing everything: nothing is known
+    /// to work.
+    fn sync_current(&mut self) {
+        let wanted = self.wanted(&self.shortcuts);
+        self.refused = self
+            .registrar
+            .sync(&wanted)
+            .unwrap_or_else(|SyncFailed| wanted.iter().map(|(_, combo)| *combo).collect());
+    }
 }
 
 /// Owns every global shortcut and what pressing each one does, so they can
@@ -527,6 +567,9 @@ impl Control {
 /// released when the last of them goes away.
 pub(crate) struct HotkeyControl {
     control: Mutex<Control>,
+    /// Set while paused. Presses are ignored while it is, as a second guard
+    /// in case a combination could not be released in time.
+    suspended: Arc<AtomicBool>,
 }
 
 impl HotkeyControl {
@@ -536,19 +579,31 @@ impl HotkeyControl {
     where
         F: Fn(ShortcutAction) + Send + Sync + 'static,
     {
-        Self::with_registrar(
+        let suspended = Arc::new(AtomicBool::new(false));
+        let on_press = guarded(Arc::clone(&suspended), on_press);
+        Self::build(
             shortcuts,
             Box::new(ThreadRegistrar {
-                on_press: Arc::new(on_press),
+                on_press,
                 listener: None,
             }),
+            suspended,
         )
     }
 
     /// Creates a control that registers through `registrar`.
+    #[cfg(test)]
     pub(crate) fn with_registrar(
         shortcuts: ShortcutSet,
         registrar: Box<dyn Registrar>,
+    ) -> Arc<Self> {
+        Self::build(shortcuts, registrar, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn build(
+        shortcuts: ShortcutSet,
+        registrar: Box<dyn Registrar>,
+        suspended: Arc<AtomicBool>,
     ) -> Arc<Self> {
         Arc::new(Self {
             control: Mutex::new(Control {
@@ -558,15 +613,16 @@ impl HotkeyControl {
                 paused: false,
                 registrar,
             }),
+            suspended,
         })
     }
 
-    /// Registers every shortcut. Returns the ones the system refused, which
-    /// stay bound — and shown as unavailable — rather than being dropped.
+    /// Registers every shortcut. Returns the ones that are not working —
+    /// refused by the system, usually — which stay bound and are shown as
+    /// unavailable rather than being dropped.
     pub(crate) fn start(&self) -> Vec<ShortcutAction> {
         let mut control = lock(&self.control);
-        let wanted = control.wanted(&control.shortcuts);
-        control.refused = control.registrar.sync(&wanted);
+        control.sync_current();
         control.started = true;
         control
             .shortcuts
@@ -602,7 +658,7 @@ impl HotkeyControl {
         }
     }
 
-    /// Whether any bound shortcut was refused by the system.
+    /// Whether any bound shortcut is not working.
     pub(crate) fn any_refused(&self) -> bool {
         !lock(&self.control).refused.is_empty()
     }
@@ -610,11 +666,12 @@ impl HotkeyControl {
     /// Binds `action` to `combo`, or with `None` unbinds it, and registers
     /// the result. Returns whether anything changed.
     ///
-    /// A combination another shortcut uses is refused before anything is
-    /// registered. A new combination the system refuses leaves every shortcut
-    /// as it was — the old combination keeps working — so a shortcut that
-    /// does not work is never bound. Either refusal leaves the shortcuts
-    /// paused if they were; anything else resumes them.
+    /// A combination another shortcut uses, or one without a modifier, is
+    /// refused before anything is registered. A new combination the system
+    /// refuses — or a change the shortcut thread cannot be reached for —
+    /// leaves every shortcut as it was, the old combination still working, so
+    /// a shortcut that does not work is never bound. Any refusal leaves the
+    /// shortcuts paused if they were; anything else resumes them.
     pub(crate) fn assign(
         &self,
         action: &ShortcutAction,
@@ -624,6 +681,7 @@ impl HotkeyControl {
         let mut next = control.shortcuts.clone();
         let changed = next.set(action, combo).map_err(|conflict| match conflict {
             ShortcutConflict::TakenBy(other) => AssignError::Conflict(other),
+            ShortcutConflict::NoModifier => AssignError::NoModifier,
         })?;
 
         let resuming = control.paused || !control.started;
@@ -631,29 +689,45 @@ impl HotkeyControl {
             return Ok(false);
         }
 
-        let refused = control.registrar.sync(&next.bindings());
-        if combo.is_some_and(|combo| refused.contains(&combo)) {
-            let previous = control.wanted(&control.shortcuts);
-            control.registrar.sync(&previous);
-            return Err(AssignError::Unavailable);
-        }
+        let outcome = control.registrar.sync(&next.bindings());
+        let refused = match outcome {
+            Ok(refused) if !combo.is_some_and(|combo| refused.contains(&combo)) => refused,
+            failed => {
+                let previous = control.wanted(&control.shortcuts);
+                if control.registrar.sync(&previous).is_err() {
+                    tracing::warn!("could not restore the shortcuts after a failed change");
+                }
+                return Err(match failed {
+                    Err(SyncFailed) => AssignError::Failed,
+                    Ok(_) => AssignError::Unavailable,
+                });
+            }
+        };
 
         control.shortcuts = next;
         control.refused = refused;
         control.started = true;
         control.paused = false;
+        self.suspended.store(false, Ordering::Release);
         Ok(changed)
     }
 
     /// Releases every combination until [`HotkeyControl::resume`], so the
-    /// recorder can hear one this application already uses.
-    pub(crate) fn pause(&self) {
+    /// recorder can hear one this application already uses. Returns whether
+    /// they were released; when they could not be, nothing is paused.
+    pub(crate) fn pause(&self) -> bool {
         let mut control = lock(&self.control);
         if control.paused {
-            return;
+            return true;
+        }
+        self.suspended.store(true, Ordering::Release);
+        if control.registrar.sync(&[]).is_err() {
+            tracing::warn!("could not release the shortcuts for recording");
+            self.suspended.store(false, Ordering::Release);
+            return false;
         }
         control.paused = true;
-        control.registrar.sync(&[]);
+        true
     }
 
     /// Takes every combination back after [`HotkeyControl::pause`]. Does
@@ -664,8 +738,8 @@ impl HotkeyControl {
             return;
         }
         control.paused = false;
-        let wanted = control.wanted(&control.shortcuts);
-        control.refused = control.registrar.sync(&wanted);
+        self.suspended.store(false, Ordering::Release);
+        control.sync_current();
     }
 }
 
@@ -869,6 +943,71 @@ mod tests {
         assert_eq!(fake.registered(), vec![HotkeyConfig::default()]);
     }
 
+    /// A shortcut thread that cannot be reached never passes for one that
+    /// did what it was asked.
+    #[test]
+    fn an_unreachable_thread_is_reported_and_changes_nothing() {
+        let fake = FakeRegistrar::default();
+        fake.set_unreachable(true);
+        let control = HotkeyControl::with_registrar(ShortcutSet::default(), Box::new(fake.clone()));
+
+        assert_eq!(control.start(), vec![ShortcutAction::OpenPanel]);
+        assert_eq!(control.status(&ShortcutAction::OpenPanel), Status::Refused);
+        assert_eq!(
+            control.assign(&device("a"), Some(config(0x31))),
+            Err(AssignError::Failed)
+        );
+        assert_eq!(control.status(&device("a")), Status::Unbound);
+        assert!(
+            !control.pause(),
+            "a pause that released nothing is not a pause"
+        );
+
+        fake.set_unreachable(false);
+        control.resume();
+        assert!(control.pause());
+        assert!(fake.registered().is_empty());
+        control.resume();
+        assert_eq!(fake.registered(), vec![HotkeyConfig::default()]);
+        assert!(control.is_registered());
+    }
+
+    #[test]
+    fn presses_are_ignored_while_suspended() {
+        let pressed = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&pressed);
+        let suspended = Arc::new(AtomicBool::new(false));
+        let on_press = guarded(Arc::clone(&suspended), move |action| {
+            lock(&seen).push(action);
+        });
+
+        on_press(ShortcutAction::CycleDevice);
+        suspended.store(true, Ordering::Release);
+        on_press(ShortcutAction::OpenPanel);
+        assert_eq!(*lock(&pressed), vec![ShortcutAction::CycleDevice]);
+    }
+
+    #[test]
+    fn a_new_id_never_reuses_a_live_one() {
+        let entry = |id| Entry {
+            id,
+            combo: config(0x31),
+            action: ShortcutAction::OpenPanel,
+        };
+        let table = vec![entry(1), entry(2), entry(MAX_HOTKEY_ID)];
+
+        let mut next = MAX_HOTKEY_ID;
+        assert_eq!(
+            next_free_id(&table, &mut next),
+            Some(3),
+            "wraps past the live ones"
+        );
+        assert_eq!(next, 4);
+
+        let mut next = 2;
+        assert_eq!(next_free_id(&table, &mut next), Some(3));
+    }
+
     #[test]
     fn pausing_releases_everything_until_resumed_or_assigned() {
         let fake = FakeRegistrar::default();
@@ -923,6 +1062,8 @@ struct FakeState {
     refused: Vec<HotkeyConfig>,
     registered: Vec<HotkeyConfig>,
     syncs: usize,
+    /// Every sync fails as if the thread could not be reached.
+    unreachable: bool,
 }
 
 #[cfg(test)]
@@ -938,18 +1079,25 @@ impl FakeRegistrar {
     pub(crate) fn syncs(&self) -> usize {
         lock(&self.state).syncs
     }
+
+    pub(crate) fn set_unreachable(&self, unreachable: bool) {
+        lock(&self.state).unreachable = unreachable;
+    }
 }
 
 #[cfg(test)]
 impl Registrar for FakeRegistrar {
-    fn sync(&mut self, wanted: &[Binding]) -> Vec<HotkeyConfig> {
+    fn sync(&mut self, wanted: &[Binding]) -> Result<Vec<HotkeyConfig>, SyncFailed> {
         let mut state = lock(&self.state);
         state.syncs += 1;
+        if state.unreachable {
+            return Err(SyncFailed);
+        }
         let (refused, accepted): (Vec<HotkeyConfig>, Vec<HotkeyConfig>) = wanted
             .iter()
             .map(|(_, combo)| *combo)
             .partition(|combo| state.refused.contains(combo));
         state.registered = accepted;
-        refused
+        Ok(refused)
     }
 }
