@@ -517,7 +517,18 @@ fn reducer_thread_main(mut ch: ReducerChannels) {
                     }
                 }
             },
-            recv(persist_poll) -> _ => send_due_persist_request(&mut ch),
+            recv(persist_poll) -> _ => {
+                send_due_persist_request(&mut ch);
+                // The reducer keeps no timer: a priority rule whose cooldown
+                // ran out applies again on this tick.
+                let revision = ch.state.revision();
+                let dispatches = ch.state.on_priority_tick(Instant::now());
+                if ch.state.revision() != revision {
+                    apply_dispatches(&ch.state, dispatches, &ch.cmd_tx);
+                    log_rule_notices(&mut ch.state);
+                    publish_snapshot(&ch.state, &ch.snapshot_tx);
+                }
+            },
             recv(ch.shutdown_rx) -> _ => {
                 info!("reducer received shutdown, flushing pending profile writes");
                 flush_synchronously(&mut ch.state, &ch.persist_tx, &ch.persist_result_rx);

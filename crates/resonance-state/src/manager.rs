@@ -1930,6 +1930,21 @@ impl StateManager {
         dispatches
     }
 
+    /// Lets a rule whose cooldown has ended act again. The reducer has no
+    /// timer of its own: the wiring layer calls this on its regular tick.
+    /// A rule that stood aside drops its pause once the cooldown is over and
+    /// applies at once; anything else is left alone.
+    pub fn on_priority_tick(&mut self, now: Instant) -> Vec<Dispatch> {
+        let mut dispatches = Vec::new();
+        for flow in [DataFlow::Render, DataFlow::Capture] {
+            if self.rule_mut(flow).resume(now) {
+                self.revision += 1;
+                dispatches.extend(self.apply_priority(flow, now));
+            }
+        }
+        dispatches
+    }
+
     fn rule(&self, flow: DataFlow) -> &PriorityRule {
         match flow {
             DataFlow::Render => &self.output_rule,
@@ -2303,14 +2318,15 @@ impl StateManager {
             PriorityStatus::Off
         } else if list.devices.is_empty() {
             PriorityStatus::Empty
-        } else if rule.stood_aside {
-            PriorityStatus::Paused
         } else if let Some(choice) = rule
             .choice
             .clone()
             .filter(|choice| Some(choice) != target.as_ref())
         {
+            // A choice holds the default whether or not the rule is paused.
             PriorityStatus::Manual(choice)
+        } else if rule.stood_aside {
+            PriorityStatus::Paused
         } else {
             match target {
                 Some(target) => PriorityStatus::Following(target),
@@ -6470,6 +6486,82 @@ mod tests {
                 resumed + ms(100),
             );
             assert_eq!(switches(&out), [HEADPHONES]);
+        }
+
+        /// Drives a rule into its pause the way the fight above does and
+        /// leaves the speakers the default, where Windows put them while the
+        /// rule stood aside. Returns when the last round happened.
+        fn fought_to_a_pause(m: &mut StateManager, start: Instant) -> Instant {
+            set(m, DataFlow::Render, true, &[HEADPHONES]);
+            feed(m, roles_to(DataFlow::Render, HEADPHONES), start);
+            let mut at = start + ms(30_000);
+            for round in 0..=PRIORITY_SWITCH_LIMIT {
+                let event = if round % 2 == 0 {
+                    endpoint_added(DOCK, "Dock")
+                } else {
+                    AudioEvent::EndpointRemoved(id(DOCK))
+                };
+                m.handle_audio_event_at(event, at);
+                feed(m, roles_to(DataFlow::Render, SPEAKERS), at + ms(100));
+                if round < PRIORITY_SWITCH_LIMIT {
+                    feed(m, roles_to(DataFlow::Render, HEADPHONES), at + ms(200));
+                }
+                at += PRIORITY_PENDING;
+            }
+            assert_eq!(view(m, DataFlow::Render).status, PriorityStatus::Paused);
+            at
+        }
+
+        /// The reducer has no timer of its own; the wiring layer ticks it.
+        /// Once the cooldown is over the rule applies again by itself, and
+        /// says it is following the list.
+        #[test]
+        fn a_paused_rule_resumes_on_its_own_when_the_cooldown_ends() {
+            let start = Instant::now();
+            let mut m = started(start);
+            let at = fought_to_a_pause(&mut m, start);
+
+            assert!(m.on_priority_tick(at).is_empty());
+            assert_eq!(view(&m, DataFlow::Render).status, PriorityStatus::Paused);
+
+            let out = m.on_priority_tick(at + PRIORITY_COOLDOWN);
+            assert_eq!(switches(&out), [HEADPHONES]);
+            assert_eq!(
+                view(&m, DataFlow::Render).status,
+                PriorityStatus::Following(id(HEADPHONES))
+            );
+            assert!(m
+                .on_priority_tick(at + PRIORITY_COOLDOWN + ms(50))
+                .is_empty());
+        }
+
+        /// A choice recorded while the rule stands aside is what holds the
+        /// default, and the status says so; the end of the cooldown does not
+        /// undo it.
+        #[test]
+        fn a_choice_made_during_a_pause_reads_as_manual_and_holds() {
+            let start = Instant::now();
+            let mut m = started(start);
+            let at = fought_to_a_pause(&mut m, start);
+
+            let chosen = at + PRIORITY_SETTLE + ms(1);
+            feed(&mut m, roles_to(DataFlow::Render, SPEAKERS), chosen);
+            feed(
+                &mut m,
+                roles_to(DataFlow::Render, HEADPHONES),
+                chosen + ms(1),
+            );
+            feed(&mut m, roles_to(DataFlow::Render, SPEAKERS), chosen + ms(2));
+            assert_eq!(
+                view(&m, DataFlow::Render).status,
+                PriorityStatus::Manual(id(SPEAKERS))
+            );
+            let out = m.on_priority_tick(at + PRIORITY_COOLDOWN);
+            assert!(switches(&out).is_empty());
+            assert_eq!(
+                view(&m, DataFlow::Render).status,
+                PriorityStatus::Manual(id(SPEAKERS))
+            );
         }
 
         /// Windows announces a device when it is installed or paired, not
