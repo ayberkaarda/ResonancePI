@@ -32,13 +32,12 @@ use egui::{
     ViewportCommand, WidgetInfo, WidgetType,
 };
 use resonance_core::messages::{
-    EndpointId, EndpointState, EndpointView, HotkeyConfig, ImportMode, ImportedSettings,
-    ProcessKey, SavedEntryView, SessionInstanceId, SessionState, SessionView, ShortcutAction,
-    ShortcutSet, Snapshot, ThemeMode, UiCommand,
+    EndpointId, EndpointState, EndpointView, HotkeyConfig, ImportMode, ProcessKey, SavedEntryView,
+    SessionInstanceId, SessionState, SessionView, ShortcutAction, Snapshot, ThemeMode, UiCommand,
 };
 
 use crate::app_icon::IconLoader;
-use crate::file_dialog::NativeDialogs;
+use crate::file_dialog::{NativeDialogs, OwnerWindow};
 use crate::hotkey::{self, AssignError, HotkeyControl, Status};
 use crate::theme::{self, metrics, AccentId, Palette, ThemeId, Variant};
 use crate::transfer::{self, Busy, Transfer};
@@ -176,8 +175,9 @@ pub(crate) struct OverlayState {
     /// Export and import in progress, and what they last did.
     transfer: Transfer,
     /// The overlay's window, which owns the Save and Open dialogs; zero
-    /// while there is none.
-    owner_window: isize,
+    /// while there is none. Shared with the dialog workers, which read it
+    /// right before showing a dialog.
+    owner_window: OwnerWindow,
     /// A cleanup age waiting for the user to confirm the entries it removes.
     cleanup_confirm: Option<u32>,
     /// The cleanup age last sent, shown until a snapshot carries it.
@@ -211,7 +211,7 @@ impl OverlayState {
             output_list_open: false,
             focus_profiles_row: false,
             transfer: Transfer::new(Arc::new(NativeDialogs)),
-            owner_window: 0,
+            owner_window: OwnerWindow::default(),
             cleanup_confirm: None,
             prune_days_sent: None,
         }
@@ -239,38 +239,13 @@ impl OverlayState {
 
     /// Records the overlay's window, the owner of the file dialogs.
     pub(crate) fn set_owner_window(&mut self, window: isize) {
-        self.owner_window = window;
+        self.owner_window.store(window, Ordering::Release);
     }
 
-    /// Takes in what an export or import has done, and applies the settings
-    /// an import brought with it.
-    fn poll_transfer(&mut self) {
-        if let Some(settings) = self.transfer.poll() {
-            self.apply_imported_settings(&settings);
-        }
-    }
-
-    /// Puts imported settings into effect in the interface. The backend has
-    /// stored them already, so nothing is sent back; the corner widget
-    /// follows its setting when the panel closes, and the registry follows
-    /// autostart in the backend.
-    fn apply_imported_settings(&mut self, settings: &ImportedSettings) {
-        self.cancel_recording();
-        self.notice = None;
-        self.shared
-            .autostart
-            .store(settings.autostart, Ordering::Relaxed);
-        self.shared
-            .widget_visible
-            .store(settings.widget_visible, Ordering::Relaxed);
-        self.shared.appearance.set_mode(settings.theme_mode);
-        self.shared.appearance.set_theme(settings.theme_id);
-        self.shared.appearance.set_accent(settings.accent_override);
-        self.hotkey.replace(ShortcutSet {
-            open_panel: settings.hotkey,
-            cycle: settings.cycle_hotkey,
-            devices: settings.device_hotkeys.clone(),
-        });
+    /// Names the profile store's own files, which an export never writes
+    /// over.
+    pub(crate) fn set_protected_files(&mut self, files: Vec<std::path::PathBuf>) {
+        self.transfer.set_protected(files);
     }
 
     /// The cleanup age in effect, as far as this panel knows.
@@ -807,7 +782,7 @@ pub(crate) fn draw(ui: &mut Ui, state: &mut OverlayState, icons: &mut IconLoader
         state.close_requested = true;
     }
 
-    state.poll_transfer();
+    state.transfer.poll();
     follow_import(state);
     if state.transfer.busy == Some(Busy::Importing) {
         // The answer comes on a channel nobody wakes the window for.
@@ -4312,9 +4287,8 @@ fn draw_profiles_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, 
     );
     if export.clicked() {
         let tx = state.tx.clone();
-        state
-            .transfer
-            .start_export(tx, state.owner_window, ui.ctx().clone());
+        let owner = Arc::clone(&state.owner_window);
+        state.transfer.start_export(tx, owner, ui.ctx().clone());
     }
 
     let include = state.transfer.include_settings;
@@ -4346,9 +4320,8 @@ fn draw_profiles_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, 
     );
     if import.clicked() {
         let tx = state.tx.clone();
-        state
-            .transfer
-            .start_import(tx, state.owner_window, ui.ctx().clone());
+        let owner = Arc::clone(&state.owner_window);
+        state.transfer.start_import(tx, owner, ui.ctx().clone());
     }
 
     // What the last export or import did; the space is kept either way so
@@ -4711,14 +4684,24 @@ fn draw_import_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, pa
         );
     }
 
-    let explanation = if replace {
-        "Every saved level that is not in the file is removed. Export first to keep a copy."
+    let mut explanation = if replace {
+        "Every saved level and output choice not in the file is removed. Export first to keep a copy."
+            .to_owned()
     } else {
-        "The file's levels replace the same app on the same device. Everything else stays."
+        "The file's levels replace the same app on the same device; other saved levels stay."
+            .to_owned()
     };
+    // Output choices move applications that are playing, so they are named
+    // even when no level changes.
+    if summary.changed_routes > 0 {
+        explanation.push_str(&format!(
+            " {} will play on another output.",
+            transfer::count(summary.changed_routes, "app", "apps")
+        ));
+    }
     let text = paragraph(
         ui,
-        explanation,
+        &explanation,
         metrics::TYPE_LABEL,
         palette.ink_secondary,
         card.width() - 8.0,
@@ -4888,6 +4871,8 @@ mod tests {
             prune_after_days: 90,
             stored_entries: Arc::from(Vec::new()),
             stored_devices: 0,
+            imported_settings: None,
+            settings_sequence: 0,
             revision: 1,
         }
     }
@@ -6837,7 +6822,7 @@ mod tests {
     // ------------------------------------------------------ profiles view
 
     use crate::file_dialog::fake::{Answer, FakeDialogs};
-    use resonance_core::messages::{ImportOutcome, ImportProblem, ImportSummary};
+    use resonance_core::messages::{ImportOutcome, ImportProblem, ImportSummary, ImportedSettings};
 
     const DAY: u64 = 86_400;
 
@@ -6903,6 +6888,7 @@ mod tests {
             new_entries: 3,
             replaced_entries: 2,
             has_settings,
+            changed_routes: 0,
         }
     }
 
@@ -6942,7 +6928,7 @@ mod tests {
             } => {
                 assert!(!include_settings);
                 reply
-                    .send("{\"format\":\"resonance-profiles\"}".to_owned())
+                    .send(Ok("{\"format\":\"resonance-profiles\"}".to_owned()))
                     .unwrap();
             }
             _ => panic!("the export asks the backend for the document"),
@@ -7099,15 +7085,113 @@ mod tests {
                 "Imported 5 entries (3 new, 2 replaced) and settings.".to_owned()
             ))
         );
-        assert_eq!(s.shared.appearance.theme(), ThemeId::Forest);
-        assert_eq!(s.shared.appearance.accent(), Some(AccentId::Gold));
-        assert!(s.shared.autostart.load(Ordering::Relaxed));
-        assert!(!s.shared.widget_visible.load(Ordering::Relaxed));
-        assert_eq!(s.hotkey.config(), combo(0x50));
-        assert_eq!(s.hotkey.shortcuts().cycle, Some(combo(0x4E)));
+        // The settings themselves are applied from the snapshot, outside
+        // the panel (see `lib.rs`), and never sent back.
+        assert_eq!(s.shared.appearance.theme(), ThemeId::Violet);
+        assert!(rx.try_iter().next().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_export_never_writes_over_the_store() {
+        let dir = scratch("protected-export");
+        let store = dir.join("profiles.json");
+        std::fs::write(&store, "the live store").unwrap();
+        let (mut s, rx, _dialogs) = profiles_state(vec![Answer::Path(store.clone())]);
+        s.set_protected_files(vec![store.clone()]);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        activate(&mut ui, &mut s, "Export profiles");
+        match next_command(&rx) {
+            UiCommand::ExportProfiles { reply, .. } => reply.send(Ok("{}".to_owned())).unwrap(),
+            _ => panic!("the export asks the backend for the document"),
+        }
+        settle(&mut ui, &mut s, |s| s.transfer.busy.is_none());
+
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), "the live store");
+        assert_eq!(
+            s.transfer.status,
+            Some(transfer::Status::Failed(
+                "profiles.json is Resonance's own profile file. Choose another name.".to_owned()
+            ))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_export_too_large_to_import_again_is_refused() {
+        let dir = scratch("too-large-export");
+        let path = dir.join("big.json");
+        let (mut s, rx, _dialogs) = profiles_state(vec![Answer::Path(path.clone())]);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        activate(&mut ui, &mut s, "Export profiles");
+        match next_command(&rx) {
+            UiCommand::ExportProfiles { reply, .. } => {
+                reply.send(Err(ImportProblem::TooLarge)).unwrap();
+            }
+            _ => panic!("the export asks the backend for the document"),
+        }
+        settle(&mut ui, &mut s, |s| s.transfer.busy.is_none());
+
+        assert!(!path.exists());
+        assert_eq!(
+            s.transfer.status,
+            Some(transfer::Status::Failed(
+                "Too many saved levels to fit in one file.".to_owned()
+            ))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_preview_names_the_outputs_it_would_change() {
+        let (mut s, _rx, _dialogs) = profiles_state(vec![]);
+        s.transfer.pending = Some(transfer::PendingImport::for_preview(
+            "routes.json",
+            ImportSummary {
+                entries: 0,
+                new_entries: 0,
+                replaced_entries: 0,
+                changed_routes: 1,
+                ..summary(false)
+            },
+        ));
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        assert_eq!(s.view, View::ImportPreview);
+        let texts = drawn_texts(&mut ui, &mut s).join(" ");
         assert!(
-            rx.try_iter().next().is_none(),
-            "imported settings are applied, not sent back"
+            texts.contains("1 app will play on another output."),
+            "{texts}"
+        );
+    }
+
+    #[test]
+    fn an_import_that_could_not_be_saved_is_not_reported_as_done() {
+        let dir = scratch("not-saved");
+        let path = dir.join("profiles.json");
+        std::fs::write(&path, "{}").unwrap();
+        let (mut s, rx, _dialogs) = profiles_state(vec![Answer::Path(path)]);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        open_import(&mut ui, &mut s, &rx, "{}", Ok(summary(false)));
+        activate(&mut ui, &mut s, "Import");
+        match next_command(&rx) {
+            UiCommand::ImportProfiles { reply, .. } => {
+                reply.send(Err(ImportProblem::NotSaved)).unwrap();
+            }
+            _ => panic!("confirming imports"),
+        }
+        settle(&mut ui, &mut s, |s| s.transfer.busy.is_none());
+        assert_eq!(
+            s.transfer.status,
+            Some(transfer::Status::Failed(
+                "The import could not be saved. Resonance keeps trying.".to_owned()
+            ))
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -7190,9 +7274,10 @@ mod tests {
                 ImportProblem::WrongFormat,
                 "This is not a Resonance profile file.",
             ),
+            (ImportProblem::Empty, "This file holds no usable profiles."),
             (
-                ImportProblem::Empty,
-                "This file holds no saved levels or settings.",
+                ImportProblem::TooLarge,
+                "This file is too large to be a profile file.",
             ),
         ] {
             assert_eq!(transfer::problem_text(problem), text);
@@ -7205,7 +7290,8 @@ mod tests {
         let dir = scratch("unreadable");
         let big = dir.join("huge.json");
         let file = std::fs::File::create(&big).unwrap();
-        file.set_len(transfer::MAX_IMPORT_BYTES + 1).unwrap();
+        file.set_len(resonance_core::messages::MAX_DOCUMENT_BYTES as u64 + 1)
+            .unwrap();
         let (mut s, rx, _dialogs) = profiles_state(vec![
             Answer::Path(dir.join("missing.json")),
             Answer::Path(big),
@@ -7420,6 +7506,7 @@ mod tests {
                     new_entries: 18,
                     replaced_entries: 6,
                     has_settings: true,
+                    changed_routes: 2,
                 },
             ));
             s.view = View::ImportPreview;

@@ -42,8 +42,8 @@ use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
 use resonance_core::messages::{
-    AccentId, DeviceHotkey, EndpointId, HotkeyConfig, ShortcutAction, ShortcutSet, Snapshot,
-    ThemeId, ThemeMode, UiCommand,
+    AccentId, DeviceHotkey, EndpointId, HotkeyConfig, ImportedSettings, ShortcutAction,
+    ShortcutSet, Snapshot, ThemeId, ThemeMode, UiCommand,
 };
 
 use app::{lock, ResonanceApp};
@@ -94,6 +94,8 @@ pub struct InitialSettings {
     pub theme_id: ThemeId,
     /// An accent that replaces the preset's own, if the user picked one.
     pub accent_override: Option<AccentId>,
+    /// The profile store's own files, which an export never writes over.
+    pub protected_files: Vec<std::path::PathBuf>,
 }
 
 /// Settings that more than one of the interface's threads reads and changes:
@@ -190,15 +192,6 @@ pub fn run(
     let toast = Toast::new(Arc::clone(&shared));
 
     let (press_tx, press_rx) = crossbeam_channel::unbounded::<ShortcutAction>();
-    spawn_snapshot_bridge(BridgeContext {
-        snapshot_rx,
-        press_rx,
-        shutdown_rx: bridge_shutdown_rx,
-        latest_snapshot: Arc::clone(&latest_snapshot),
-        waker: waker.clone(),
-        toast: Arc::clone(&toast),
-        ui_cmd_tx: ui_cmd_tx.clone(),
-    });
 
     // The shortcuts are shared with the settings view, which re-registers
     // them when the user records or clears one, and with the tray menu and
@@ -216,6 +209,22 @@ pub fn run(
             press_tx,
         }),
     );
+
+    spawn_snapshot_bridge(BridgeContext {
+        snapshot_rx,
+        press_rx,
+        shutdown_rx: bridge_shutdown_rx,
+        latest_snapshot: Arc::clone(&latest_snapshot),
+        waker: waker.clone(),
+        toast: Arc::clone(&toast),
+        ui_cmd_tx: ui_cmd_tx.clone(),
+        imported: ImportedContext {
+            shared: Arc::clone(&shared),
+            hotkey: Arc::clone(&hotkey),
+            signal_tx: signal_tx.clone(),
+            waker: waker.clone(),
+        },
+    });
 
     let refused = hotkey.start();
     if refused.contains(&ShortcutAction::OpenPanel) {
@@ -272,11 +281,10 @@ pub fn run(
         toast.set_anchor(widget.window());
     }
 
-    let state = Arc::new(Mutex::new(OverlayState::new(
-        ui_cmd_tx.clone(),
-        Arc::clone(&hotkey),
-        Arc::clone(&shared),
-    )));
+    let mut overlay =
+        OverlayState::new(ui_cmd_tx.clone(), Arc::clone(&hotkey), Arc::clone(&shared));
+    overlay.set_protected_files(initial.protected_files.clone());
+    let state = Arc::new(Mutex::new(overlay));
 
     let result = main_loop(MainLoopContext {
         signal_rx: &signal_rx,
@@ -525,6 +533,65 @@ struct BridgeContext {
     waker: Waker,
     toast: Arc<Toast>,
     ui_cmd_tx: Sender<UiCommand>,
+    imported: ImportedContext,
+}
+
+/// What the settings an import brings are applied to.
+struct ImportedContext {
+    shared: Arc<SharedSettings>,
+    hotkey: Arc<HotkeyControl>,
+    /// Shows or hides the corner widget, through the loop that owns it.
+    signal_tx: Sender<UiSignal>,
+    waker: Waker,
+}
+
+/// Puts the settings an import stored into effect in the interface, from
+/// the snapshot bridge rather than from the panel's drawing, so they apply
+/// even when the panel closed before the import was answered. The backend
+/// has stored them and set the registry for autostart already, so nothing is
+/// sent back for them; the widget is shown or hidden by the loop that owns
+/// it, which records the same setting again.
+fn apply_imported_settings(context: &ImportedContext, settings: &ImportedSettings) {
+    let shared = &context.shared;
+    shared
+        .autostart
+        .store(settings.autostart, Ordering::Relaxed);
+    if shared.widget_visible.load(Ordering::Relaxed) != settings.widget_visible {
+        let signal = if settings.widget_visible {
+            UiSignal::ShowWidget
+        } else {
+            UiSignal::HideWidget
+        };
+        if context.signal_tx.send(signal).is_ok() {
+            wake(&context.waker);
+        }
+    }
+    shared.appearance.set_mode(settings.theme_mode);
+    shared.appearance.set_theme(settings.theme_id);
+    shared.appearance.set_accent(settings.accent_override);
+    context.hotkey.replace(ShortcutSet {
+        open_panel: settings.hotkey,
+        cycle: settings.cycle_hotkey,
+        devices: settings.device_hotkeys.clone(),
+    });
+}
+
+/// Applies an import's settings once per import, as the snapshots announce
+/// it; the first snapshot sets where counting starts.
+struct ImportedTracker {
+    seen: u64,
+}
+
+impl ImportedTracker {
+    fn snapshot(&mut self, context: &ImportedContext, snapshot: &Snapshot) {
+        if snapshot.settings_sequence <= self.seen {
+            return;
+        }
+        self.seen = snapshot.settings_sequence;
+        if let Some(settings) = &snapshot.imported_settings {
+            apply_imported_settings(context, settings);
+        }
+    }
 }
 
 fn spawn_snapshot_bridge(context: BridgeContext) {
@@ -536,11 +603,13 @@ fn spawn_snapshot_bridge(context: BridgeContext) {
         waker,
         toast,
         ui_cmd_tx,
+        imported,
     } = context;
     let spawned = std::thread::Builder::new()
         .name("resonance-ui-bridge".into())
         .spawn(move || {
             let mut switcher = Switcher::new(latest_snapshot);
+            let mut settings = ImportedTracker { seen: 0 };
             loop {
                 let deadline = match switcher.deadline() {
                     Some(at) => crossbeam_channel::at(at),
@@ -556,6 +625,7 @@ fn spawn_snapshot_bridge(context: BridgeContext) {
                         while let Ok(later) = snapshot_rx.try_recv() {
                             newest = later;
                         }
+                        settings.snapshot(&imported, &newest);
                         let effects = switcher.snapshot(newest, Instant::now());
                         wake(&waker);
                         effects
@@ -591,9 +661,105 @@ fn spawn_snapshot_bridge(context: BridgeContext) {
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hotkey::FakeRegistrar;
+
+    fn combo(key: u32) -> HotkeyConfig {
+        HotkeyConfig {
+            ctrl: true,
+            alt: false,
+            shift: true,
+            win: false,
+            key,
+        }
+    }
+
+    /// The settings an import brings take effect from the snapshot, panel
+    /// open or not, once per import.
+    #[test]
+    fn imported_settings_are_applied_once_from_the_snapshot() {
+        let (signal_tx, signal_rx) = crossbeam_channel::unbounded();
+        let context = ImportedContext {
+            shared: Arc::new(SharedSettings::new(
+                false,
+                true,
+                Appearance::new(ThemeMode::Dark, ThemeId::Violet, None),
+            )),
+            hotkey: HotkeyControl::with_registrar(
+                ShortcutSet::default(),
+                Box::new(FakeRegistrar::default()),
+            ),
+            signal_tx,
+            waker: Arc::new(Mutex::new(None)),
+        };
+        let settings = ImportedSettings {
+            hotkey: combo(0x50),
+            cycle_hotkey: Some(combo(0x4E)),
+            device_hotkeys: Vec::new(),
+            autostart: true,
+            widget_visible: false,
+            theme_mode: ThemeMode::Light,
+            theme_id: ThemeId::Forest,
+            accent_override: Some(AccentId::Gold),
+        };
+        let mut snapshot = test_support::empty_snapshot();
+        let mut tracker = ImportedTracker { seen: 0 };
+        tracker.snapshot(&context, &snapshot);
+        assert_eq!(
+            context.hotkey.config(),
+            HotkeyConfig::default(),
+            "nothing yet"
+        );
+
+        snapshot.imported_settings = Some(Arc::new(settings));
+        snapshot.settings_sequence = 1;
+        tracker.snapshot(&context, &snapshot);
+
+        assert_eq!(context.shared.appearance.theme(), ThemeId::Forest);
+        assert_eq!(context.shared.appearance.accent(), Some(AccentId::Gold));
+        assert!(context.shared.autostart.load(Ordering::Relaxed));
+        assert_eq!(context.hotkey.config(), combo(0x50));
+        assert_eq!(context.hotkey.shortcuts().cycle, Some(combo(0x4E)));
+        assert_eq!(
+            signal_rx.try_iter().collect::<Vec<_>>(),
+            [UiSignal::HideWidget]
+        );
+
+        // The same import is not applied again by a later snapshot.
+        context.shared.appearance.set_theme(ThemeId::Ember);
+        tracker.snapshot(&context, &snapshot);
+        assert_eq!(context.shared.appearance.theme(), ThemeId::Ember);
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod test_support {
     use resonance_core::messages::RoleDefaults;
     use std::sync::Arc;
+
+    /// A snapshot with nothing in it.
+    pub(crate) fn empty_snapshot() -> resonance_core::messages::Snapshot {
+        resonance_core::messages::Snapshot {
+            endpoints: Arc::from(Vec::new()),
+            known_endpoints: Arc::from(Vec::new()),
+            default_endpoint: None,
+            role_defaults: RoleDefaults::default(),
+            role_sequence: 0,
+            switch_roles: resonance_core::messages::RoleSet::all(),
+            live_sessions: Arc::from(Vec::new()),
+            saved: Arc::from(Vec::new()),
+            switching_available: false,
+            routes: Arc::from(Vec::new()),
+            routing_available: false,
+            prune_after_days: 90,
+            stored_entries: Arc::from(Vec::new()),
+            stored_devices: 0,
+            imported_settings: None,
+            settings_sequence: 0,
+            revision: 1,
+        }
+    }
 
     /// Every role on `default`, the way Windows reports a device that was
     /// made the default for all of them.

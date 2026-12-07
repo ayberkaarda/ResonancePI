@@ -9,20 +9,18 @@
 //! back on a channel that the panel polls each frame, and the worker asks for
 //! a repaint when it has one.
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender};
 use resonance_core::messages::{
-    ImportMode, ImportOutcome, ImportProblem, ImportSummary, ImportedSettings, UiCommand,
+    ImportMode, ImportOutcome, ImportProblem, ImportSummary, UiCommand, MAX_DOCUMENT_BYTES,
 };
 
-use crate::file_dialog::FileDialogs;
-
-/// The largest file an import reads. A real export is a few kilobytes; this
-/// only keeps a wrong pick from being read whole into memory.
-pub(crate) const MAX_IMPORT_BYTES: u64 = 8 * 1024 * 1024;
+use crate::file_dialog::{FileDialogs, OwnerWindow};
 
 /// How long a worker waits for the backend to answer.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -85,6 +83,8 @@ enum Report {
 
 pub(crate) struct Transfer {
     dialogs: Arc<dyn FileDialogs>,
+    /// The profile store's own files, which an export never writes over.
+    protected: Arc<[PathBuf]>,
     report_tx: Sender<Report>,
     report_rx: Receiver<Report>,
     import_reply: Option<Receiver<Result<ImportOutcome, ImportProblem>>>,
@@ -100,6 +100,7 @@ impl Transfer {
         let (report_tx, report_rx) = crossbeam_channel::unbounded();
         Self {
             dialogs,
+            protected: Arc::from(Vec::new()),
             report_tx,
             report_rx,
             import_reply: None,
@@ -115,12 +116,17 @@ impl Transfer {
         self.dialogs = dialogs;
     }
 
+    /// Names the files an export must never write over.
+    pub(crate) fn set_protected(&mut self, files: Vec<PathBuf>) {
+        self.protected = files.into();
+    }
+
     /// Asks where to save, then has the backend write the document and
     /// saves it there.
     pub(crate) fn start_export(
         &mut self,
         tx: Sender<UiCommand>,
-        owner: isize,
+        owner: OwnerWindow,
         waker: egui::Context,
     ) {
         if self.busy.is_some() {
@@ -131,9 +137,10 @@ impl Transfer {
         let dialogs = Arc::clone(&self.dialogs);
         let report_tx = self.report_tx.clone();
         let include_settings = self.include_settings;
+        let protected = Arc::clone(&self.protected);
         self.spawn(waker, report_tx, move || {
             let Some(path) = dialogs
-                .save_path(owner, &default_file_name(SystemTime::now()))
+                .save_path(&owner, &default_file_name(SystemTime::now()))
                 .map_err(|err| {
                     tracing::warn!(error = %err, "the Save dialog failed");
                     "Could not open the Save dialog.".to_owned()
@@ -149,8 +156,14 @@ impl Transfer {
             let document = asked
                 .ok()
                 .and_then(|()| answer.recv_timeout(REPLY_TIMEOUT).ok())
-                .ok_or_else(|| NO_ANSWER.to_owned())?;
+                .ok_or_else(|| NO_ANSWER.to_owned())?
+                .map_err(|_| "Too many saved levels to fit in one file.".to_owned())?;
             let name = file_name(&path);
+            if is_protected(&path, &protected) {
+                return Err(format!(
+                    "{name} is Resonance's own profile file. Choose another name."
+                ));
+            }
             write_file(&path, &document).map_err(|err| {
                 tracing::warn!(error = %err, "could not write the export");
                 format!("Could not save {name}.")
@@ -163,7 +176,7 @@ impl Transfer {
     pub(crate) fn start_import(
         &mut self,
         tx: Sender<UiCommand>,
-        owner: isize,
+        owner: OwnerWindow,
         waker: egui::Context,
     ) {
         if self.busy.is_some() {
@@ -175,7 +188,7 @@ impl Transfer {
         let dialogs = Arc::clone(&self.dialogs);
         let report_tx = self.report_tx.clone();
         self.spawn(waker, report_tx, move || {
-            let Some(path) = dialogs.open_path(owner).map_err(|err| {
+            let Some(path) = dialogs.open_path(&owner).map_err(|err| {
                 tracing::warn!(error = %err, "the Open dialog failed");
                 "Could not open the Open dialog.".to_owned()
             })?
@@ -235,9 +248,10 @@ impl Transfer {
         }
     }
 
-    /// Takes in what the workers and the backend have answered. Returns the
-    /// settings an import put into effect, for the interface to apply.
-    pub(crate) fn poll(&mut self) -> Option<ImportedSettings> {
+    /// Takes in what the workers and the backend have answered. The
+    /// settings an import brings are applied outside the panel, from the
+    /// snapshot, so they take effect even if the panel has closed.
+    pub(crate) fn poll(&mut self) {
         while let Ok(report) = self.report_rx.try_recv() {
             self.busy = None;
             match report {
@@ -262,28 +276,22 @@ impl Transfer {
             }
         }
 
-        let outcome = match self.import_reply.as_ref()?.try_recv() {
-            Err(crossbeam_channel::TryRecvError::Empty) => return None,
+        let Some(reply) = &self.import_reply else {
+            return;
+        };
+        let outcome = match reply.try_recv() {
+            Err(crossbeam_channel::TryRecvError::Empty) => return,
             Err(crossbeam_channel::TryRecvError::Disconnected) => None,
             Ok(outcome) => Some(outcome),
         };
         self.import_reply = None;
         self.busy = None;
         self.pending = None;
-        match outcome {
-            None => {
-                self.status = Some(Status::Failed(NO_ANSWER.to_owned()));
-                None
-            }
-            Some(Ok(outcome)) => {
-                self.status = Some(Status::Done(imported_text(&outcome)));
-                outcome.settings
-            }
-            Some(Err(problem)) => {
-                self.status = Some(Status::Failed(problem_text(problem)));
-                None
-            }
-        }
+        self.status = Some(match outcome {
+            None => Status::Failed(NO_ANSWER.to_owned()),
+            Some(Ok(outcome)) => Status::Done(imported_text(&outcome)),
+            Some(Err(problem)) => Status::Failed(problem_text(problem)),
+        });
     }
 
     /// Runs `work` on its own thread and reports what it returns.
@@ -318,7 +326,11 @@ pub(crate) fn problem_text(problem: ImportProblem) -> String {
         ImportProblem::UnsupportedVersion(version) => {
             format!("This file needs a newer Resonance (format {version}).")
         }
-        ImportProblem::Empty => "This file holds no saved levels or settings.".to_owned(),
+        ImportProblem::Empty => "This file holds no usable profiles.".to_owned(),
+        ImportProblem::TooLarge => "This file is too large to be a profile file.".to_owned(),
+        ImportProblem::NotSaved => {
+            "The import could not be saved. Resonance keeps trying.".to_owned()
+        }
     }
 }
 
@@ -348,28 +360,81 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// Writes next to the target first, then moves it into place, so a failed
-/// write never leaves half a file where a good export used to be.
-fn write_file(path: &Path, contents: &str) -> std::io::Result<()> {
-    let mut temp = PathBuf::from(path);
-    temp.as_mut_os_string().push(".tmp");
-    std::fs::write(&temp, contents)?;
-    std::fs::rename(&temp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temp);
-    })
+/// Whether `target` is one of `protected`, compared as canonical paths. A
+/// file that does not exist yet is compared by its canonical folder and its
+/// name; Windows paths compare without regard to case.
+fn is_protected(target: &Path, protected: &[PathBuf]) -> bool {
+    let canonical = |path: &Path| -> Option<String> {
+        let resolved = std::fs::canonicalize(path).ok().or_else(|| {
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
+            Some(std::fs::canonicalize(parent).ok()?.join(path.file_name()?))
+        })?;
+        Some(resolved.to_string_lossy().to_lowercase())
+    };
+    let Some(target) = canonical(target) else {
+        return false;
+    };
+    protected
+        .iter()
+        .filter_map(|path| canonical(path))
+        .any(|path| path == target)
 }
 
-/// Reads a file to import, refusing one far too large to be a profile file.
+/// Gives every staging file of this process its own name.
+static STAGING: AtomicU64 = AtomicU64::new(0);
+
+/// Writes to a staging file of its own next to the target — created fresh,
+/// so an existing file is never truncated — then moves it into place, so a
+/// failed write never leaves half a file where a good export used to be.
+fn write_file(path: &Path, contents: &str) -> std::io::Result<()> {
+    let folder = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = file_name(path);
+    let mut attempts = 0;
+    let (temp, mut file) = loop {
+        let n = STAGING.fetch_add(1, Ordering::Relaxed);
+        let temp = folder.join(format!(".{name}.{}-{n}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => break (temp, file),
+            // Someone else's file by that name: take the next name.
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempts < 100 => {
+                attempts += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    let written = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    written
+        .and_then(|()| std::fs::rename(&temp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&temp);
+        })
+}
+
+/// Reads a file to import, never more than a profile document can be, so a
+/// file that grows while it is read cannot run away with memory.
 fn read_file(path: &Path, name: &str) -> Result<String, String> {
     let unreadable = |err: std::io::Error| {
         tracing::warn!(error = %err, "could not read the import");
         format!("Could not read {name}.")
     };
-    let size = std::fs::metadata(path).map_err(unreadable)?.len();
-    if size > MAX_IMPORT_BYTES {
+    let file = std::fs::File::open(path).map_err(unreadable)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_DOCUMENT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(unreadable)?;
+    if bytes.len() > MAX_DOCUMENT_BYTES {
         return Err(format!("{name} is too large to be a profile file."));
     }
-    let bytes = std::fs::read(path).map_err(unreadable)?;
     let text = String::from_utf8(bytes).map_err(|_| problem_text(ImportProblem::NotJson))?;
     // An editor may have saved it with a byte-order mark.
     Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned())
@@ -473,6 +538,53 @@ pub(crate) fn cleanup_step(days: u32, up: bool) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("resonance-transfer-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The staging file is the writer's own: a sibling that happens to have
+    /// the old staging name is left alone.
+    #[test]
+    fn an_export_never_truncates_a_sibling() {
+        let dir = scratch("sibling");
+        let target = dir.join("backup.json");
+        let sibling = dir.join("backup.json.tmp");
+        std::fs::write(&sibling, "keep me").unwrap();
+
+        write_file(&target, "{}").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}");
+        assert_eq!(std::fs::read_to_string(&sibling).unwrap(), "keep me");
+        let leftovers = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(leftovers, 2, "no staging file is left behind");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_store_files_are_recognised_however_they_are_named() {
+        let dir = scratch("protected");
+        let store = dir.join("profiles.json");
+        std::fs::write(&store, "{}").unwrap();
+        let protected = vec![store.clone(), dir.join("profiles.json.bak")];
+
+        assert!(is_protected(&store, &protected));
+        assert!(is_protected(&dir.join("PROFILES.JSON"), &protected));
+        assert!(is_protected(
+            &dir.join(".").join("profiles.json"),
+            &protected
+        ));
+        assert!(
+            is_protected(&dir.join("profiles.json.bak"), &protected),
+            "not there yet"
+        );
+        assert!(!is_protected(&dir.join("other.json"), &protected));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn dates_are_counted_from_the_epoch() {
