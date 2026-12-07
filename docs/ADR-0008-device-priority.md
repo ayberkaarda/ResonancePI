@@ -35,20 +35,26 @@ starts.
   command a switch from the panel sends. When that device already holds
   every one of those roles nothing is sent, nor while a request for it is
   on its way (2.5 s).
-- **Triggers.** A device of the flow arriving (added, or becoming active)
-  or leaving (becoming inactive, or removed), a new default reported for a
-  switch role, a change to the list or its switch, and the start of the
-  application.
+- **Triggers.** A device of the flow arriving (becoming active, or added
+  while active) or leaving (becoming inactive, or removed), a new default
+  reported for a switch role, a change to the list or its switch, the end
+  of a pause, and the start of the application. Windows announces a device
+  when it is installed or paired, connected or not; one announced while not
+  active has not arrived.
 - **A choice made by hand wins until a listed device arrives or leaves, or
   the chosen device leaves.** A choice is a switch asked for in Resonance
   (panel, corner icon, shortcut), recognised from the command itself, or a
   new default Windows reports while no device change is settling. A device
   that is not in the list coming and going does not lift it: such a device
   cannot change what the list wants, and a display that sleeps and wakes
-  would otherwise undo the choice every time.
+  would otherwise undo the choice every time. While a choice holds it is
+  the device the rule keeps the default on: when Windows, settling after a
+  device change, moves the default elsewhere, the chosen device is put
+  back, exactly as the list's first would be without a choice.
 - **Settling.** A new default reported within 5 s of a device of the flow
   arriving or leaving is taken for Windows' own reaction to that change,
-  not for a choice, and the rule puts its own device back. A switch the
+  not for a choice, and the rule puts its own device back (the chosen one
+  while a choice holds, else the list's first). A switch the
   user makes in Windows' settings within those 5 s is therefore undone
   once; one made in Resonance never is.
 - **Flapping guard.** The rule reuses the volume lock's sliding-window
@@ -56,8 +62,12 @@ starts.
   that it stands aside for 60 s, says so in the log and with a toast, and
   shows "Paused" in the settings. A device change does not lift the pause
   (a device whose connection keeps dropping is exactly what it guards
-  against); a change to the list does. Outside a settling window the rule
-  never fights at all: another tool's change counts as a choice.
+  against); a change to the list does, and so does the end of the
+  cooldown: the reducer has no timer, so the wiring layer ticks it with the
+  persistence poll it already runs, and a rule whose cooldown is over
+  applies again by itself. A choice recorded during the pause holds the
+  default and is what the settings show. Outside a settling window the
+  rule never fights at all: another tool's change counts as a choice.
 - **Startup: the rule applies once.** The devices and defaults the audio
   core reports at startup are seeded first and are not treated as
   arrivals; the rules are then started, which counts as every connected
@@ -76,7 +86,8 @@ starts.
 - **Storage.** The lists are a settings key (`device_priority`) read
   leniently like every other; a device is kept with the name it last had,
   so one that is unplugged, or known only from another machine's export,
-  can still be named. No schema bump: a document without the key reads as
+  can still be named; a name that is only the id (the core could not read
+  the real one) never replaces it. No schema bump: a document without the key reads as
   both rules off and empty. The lists travel with the settings in an
   export, and a device in a list is never forgotten by a cleanup.
 

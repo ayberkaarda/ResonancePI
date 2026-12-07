@@ -266,6 +266,11 @@ default is *pending* until run on a desktop. Policy: ADR-0008.
 | Windows making a new device the default within the settling window is undone | `manager::tests::device_priority` | Passing |
 | A default chosen outside the settling window, or in Resonance at any time, holds until a listed device arrives or leaves or the chosen one leaves; an unlisted device coming and going does not lift it | `manager::tests::device_priority`, `priority::tests` | Passing |
 | A rule caught between a dropping device and something moving the default back switches at most 3 times in 10 s, then stands aside for 60 s, logs and announces it once; a device change does not lift the pause, a list change does | `manager::tests::device_priority`, `priority::tests` | Passing |
+| A paused rule resumes on its own when the cooldown ends (reducer tick) and reads as following; a choice made during the pause reads as manual and holds past it | `manager::tests::device_priority`, `priority::tests` | Passing |
+| While a choice holds, Windows moving the default to an unlisted device that just arrived gets the chosen device put back, whether or not it is the list's first | `manager::tests::device_priority` | Passing |
+| A device announced while not connected (installed or paired) is no arrival: no switch, the choice stands | `manager::tests::device_priority` | Passing |
+| A name that is only the device id never replaces a stored one and is never stored | `manager::tests::device_priority` | Passing |
+| Quick edits in the panel build on each other until the backend carries the last; a list the backend changed otherwise is shown as it is | `overlay::tests` (headless) | Passing |
 | Seeding at startup never switches; starting applies each rule that is on once | `manager::tests::device_priority` | Passing |
 | The input rule switches the default input on its own and is not moved by playback devices | `manager::tests::device_priority` | Passing |
 | Off, switching unavailable, or no switch role configured: nothing is sent, the list is kept | `manager::tests::device_priority` | Passing |
