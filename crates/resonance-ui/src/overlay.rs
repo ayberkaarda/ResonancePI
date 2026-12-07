@@ -20,6 +20,7 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
@@ -62,6 +63,17 @@ const MODIFIER_REQUIRED: &str = "Hold Ctrl, Alt or Shift as well.";
 /// Shown when the system refused a combination, and when the shortcut could
 /// not be registered at startup.
 const SHORTCUT_UNAVAILABLE: &str = "In use by another app. Try another combination.";
+
+/// Shown when the recorder heard nothing for [`RECORDING_TIMEOUT`]. A
+/// combination another application registered never reaches this window.
+const NOTHING_RECEIVED: &str = "Nothing came through. Another app may own that combination.";
+
+/// Shown when the shortcut thread could not be reached.
+const SHORTCUTS_UNREACHABLE: &str = "Could not update the shortcuts. Try again.";
+
+/// How long the recorder listens before it gives up and takes the shortcuts
+/// back.
+const RECORDING_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The window's inner size. In transparent mode it carries a margin around
 /// the panel for the shadow; in opaque mode the panel fills it.
@@ -109,6 +121,8 @@ pub(crate) struct OverlayState {
     view: View,
     /// The shortcut the shortcuts view is listening for a combination for.
     recording: Option<ShortcutAction>,
+    /// When the recorder started listening, for [`RECORDING_TIMEOUT`].
+    recording_since: Option<Instant>,
     /// Feedback about the recording, shown under its row.
     notice: Option<Notice>,
     /// Last known top-left corner of the overlay window.
@@ -140,6 +154,7 @@ impl OverlayState {
             opaque_mode: false,
             view: View::Apps,
             recording: None,
+            recording_since: None,
             notice: None,
             position: None,
             close_requested: false,
@@ -149,8 +164,21 @@ impl OverlayState {
         }
     }
 
+    /// Takes a new snapshot. A recording for a device that is no longer
+    /// listed ends, and the shortcuts are taken back: its row is gone, so
+    /// nothing on screen would say the recorder is still listening.
     pub(crate) fn set_snapshot(&mut self, snapshot: Snapshot) {
+        let vanished = match &self.recording {
+            Some(ShortcutAction::SwitchTo(id)) => !snapshot
+                .known_endpoints
+                .iter()
+                .any(|endpoint| &endpoint.id == id),
+            _ => false,
+        };
         self.snapshot = Some(snapshot);
+        if vanished {
+            self.cancel_recording();
+        }
     }
 
     pub(crate) fn opaque_mode(&self) -> bool {
@@ -239,18 +267,49 @@ impl OverlayState {
     /// Every shortcut is released while the recorder listens, so a
     /// combination this application already uses reaches it — and is
     /// reported as taken — instead of firing.
+    ///
+    /// If the shortcuts cannot be released, nothing is recorded and the row
+    /// says so.
     fn start_recording(&mut self, action: ShortcutAction) {
+        self.cancel_recording();
+        if !self.hotkey.pause() {
+            self.notice = Some(Notice {
+                action,
+                text: SHORTCUTS_UNREACHABLE.to_owned(),
+            });
+            return;
+        }
         self.recording = Some(action);
-        self.notice = None;
-        self.hotkey.pause();
+        self.recording_since = Some(Instant::now());
     }
 
     /// Stops listening, if the recorder was, and takes the shortcuts back.
     pub(crate) fn cancel_recording(&mut self) {
         self.notice = None;
+        self.recording_since = None;
         if self.recording.take().is_some() {
             self.hotkey.resume();
         }
+    }
+
+    /// Gives up on a recording that has heard nothing for
+    /// [`RECORDING_TIMEOUT`] by `now`: the shortcuts are taken back and the
+    /// row says what probably happened. Returns how long is left otherwise.
+    fn expire_recording(&mut self, now: Instant) -> Option<Duration> {
+        let since = self.recording_since?;
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed < RECORDING_TIMEOUT {
+            return Some(RECORDING_TIMEOUT - elapsed);
+        }
+        let action = self.recording.clone();
+        self.cancel_recording();
+        if let Some(action) = action {
+            self.notice = Some(Notice {
+                action,
+                text: NOTHING_RECEIVED.to_owned(),
+            });
+        }
+        None
     }
 
     fn is_recording(&self, action: &ShortcutAction) -> bool {
@@ -292,6 +351,8 @@ impl OverlayState {
                 refuse(self, text);
             }
             Err(AssignError::Unavailable) => refuse(self, SHORTCUT_UNAVAILABLE.to_owned()),
+            Err(AssignError::NoModifier) => refuse(self, MODIFIER_REQUIRED.to_owned()),
+            Err(AssignError::Failed) => refuse(self, SHORTCUTS_UNREACHABLE.to_owned()),
         }
     }
 
@@ -309,12 +370,15 @@ impl OverlayState {
     /// it reports an error. While the recorder listens for that row, its own
     /// feedback; otherwise, a combination the system refused.
     fn notice_for(&self, action: &ShortcutAction) -> Option<&str> {
+        if let Some(notice) = self
+            .notice
+            .as_ref()
+            .filter(|notice| &notice.action == action)
+        {
+            return Some(notice.text.as_str());
+        }
         if self.is_recording(action) {
-            return self
-                .notice
-                .as_ref()
-                .filter(|notice| &notice.action == action)
-                .map(|notice| notice.text.as_str());
+            return None;
         }
         (self.hotkey.status(action) == Status::Refused).then_some(SHORTCUT_UNAVAILABLE)
     }
@@ -2420,6 +2484,9 @@ fn draw_shortcuts_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette,
     if state.recording.is_some() {
         read_recorded_hotkey(ui, state);
     }
+    if let Some(left) = state.expire_recording(Instant::now()) {
+        ui.ctx().request_repaint_after(left);
+    }
 
     let devices: Vec<EndpointView> = state
         .snapshot
@@ -2444,11 +2511,7 @@ fn draw_shortcuts_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette,
         .into_iter()
         .map(|endpoint| {
             let name = base_name(&endpoint.friendly_name).to_owned();
-            let detail = if endpoint.state == EndpointState::Active {
-                qualifier(&endpoint.friendly_name).map(str::to_owned)
-            } else {
-                Some("Not connected".to_owned())
-            };
+            let detail = device_detail(&endpoint.friendly_name, endpoint.can_play());
             (name, detail, endpoint)
         })
         .collect();
@@ -2481,7 +2544,7 @@ fn draw_shortcuts_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette,
                             action: ShortcutAction::SwitchTo(endpoint.id.clone()),
                             label: name,
                             detail: detail.as_deref(),
-                            present: endpoint.state == EndpointState::Active,
+                            present: endpoint.can_play(),
                             clearable: true,
                         }),
                 );
@@ -2496,6 +2559,16 @@ fn draw_shortcuts_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette,
         "Shortcuts work everywhere in Windows."
     };
     draw_footer(ui, palette, footer, note, "", true);
+}
+
+/// The quieter second line of a device's row: its hardware, which tells two
+/// devices with the same name apart, and whether it is connected.
+fn device_detail(friendly_name: &str, present: bool) -> Option<String> {
+    match (qualifier(friendly_name), present) {
+        (qualifier, true) => qualifier.map(str::to_owned),
+        (Some(qualifier), false) => Some(format!("{qualifier} · Not connected")),
+        (None, false) => Some("Not connected".to_owned()),
+    }
 }
 
 /// A titled card of shortcut rows, laid out in the scroll area's flow.
@@ -4792,6 +4865,76 @@ mod tests {
             );
             s.cancel_recording();
         }
+    }
+
+    #[test]
+    fn a_recording_for_a_device_that_disappears_ends() {
+        let (mut s, _rx, fake) = shortcuts_state();
+        s.start_recording(to("z"));
+        assert!(fake.registered().is_empty());
+
+        // The dock is forgotten: the next snapshot no longer lists it.
+        let mut snap = s.snapshot.clone().expect("a snapshot");
+        snap.known_endpoints = snap.endpoints.clone();
+        s.set_snapshot(snap);
+
+        assert!(s.recording.is_none());
+        assert_eq!(fake.registered(), vec![HotkeyConfig::default()]);
+    }
+
+    /// A combination another application registered is delivered to that
+    /// application, never to the recorder; the recorder gives up rather than
+    /// keep every shortcut released.
+    #[test]
+    fn a_recorder_that_hears_nothing_gives_up_and_says_why() {
+        let (mut s, _rx, fake) = shortcuts_state();
+        s.start_recording(ShortcutAction::CycleDevice);
+        let started = s.recording_since.expect("listening");
+
+        assert!(s
+            .expire_recording(started + Duration::from_secs(1))
+            .is_some());
+        assert!(s.recording.is_some());
+
+        assert_eq!(s.expire_recording(started + RECORDING_TIMEOUT), None);
+        assert!(s.recording.is_none());
+        assert_eq!(fake.registered(), vec![HotkeyConfig::default()]);
+        assert_eq!(
+            s.notice_for(&ShortcutAction::CycleDevice),
+            Some(NOTHING_RECEIVED)
+        );
+    }
+
+    #[test]
+    fn a_recorder_that_cannot_release_the_shortcuts_does_not_start() {
+        let fake = FakeRegistrar::default();
+        let (mut s, _rx) = state_with_registrar(fake.clone());
+        fake.set_unreachable(true);
+
+        s.start_recording(ShortcutAction::CycleDevice);
+
+        assert!(s.recording.is_none());
+        assert_eq!(
+            s.notice_for(&ShortcutAction::CycleDevice),
+            Some(SHORTCUTS_UNREACHABLE)
+        );
+    }
+
+    #[test]
+    fn a_disconnected_device_keeps_its_hardware_name() {
+        assert_eq!(
+            device_detail("Speakers (USB Dock)", false).as_deref(),
+            Some("USB Dock · Not connected")
+        );
+        assert_eq!(
+            device_detail("Speakers (Realtek)", true).as_deref(),
+            Some("Realtek")
+        );
+        assert_eq!(
+            device_detail("Dock", false).as_deref(),
+            Some("Not connected")
+        );
+        assert_eq!(device_detail("Dock", true), None);
     }
 
     #[test]
