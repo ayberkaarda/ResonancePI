@@ -302,12 +302,16 @@ impl OverlayState {
             return Some(RECORDING_TIMEOUT - elapsed);
         }
         let action = self.recording.clone();
+        // Feedback the recorder already gave — a conflict, a bare key — is
+        // about what was actually pressed, and outranks a guess.
+        let heard = self.notice.take();
         self.cancel_recording();
         if let Some(action) = action {
-            self.notice = Some(Notice {
-                action,
-                text: NOTHING_RECEIVED.to_owned(),
-            });
+            let text = match heard {
+                Some(notice) if notice.action == action => notice.text,
+                _ => NOTHING_RECEIVED.to_owned(),
+            };
+            self.notice = Some(Notice { action, text });
         }
         None
     }
@@ -2481,11 +2485,14 @@ fn draw_shortcuts_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette,
     let bar = Rect::from_min_size(panel.min, vec2(panel.width(), metrics::TITLE_BAR));
     draw_back_title(ui, state, palette, bar, "Shortcuts", View::Settings);
 
-    if state.recording.is_some() {
-        read_recorded_hotkey(ui, state);
-    }
+    // The deadline is checked first: a chord that arrives after it — queued
+    // while the window was stalled, say — must not be saved by a recorder
+    // that has already given up.
     if let Some(left) = state.expire_recording(Instant::now()) {
         ui.ctx().request_repaint_after(left);
+    }
+    if state.recording.is_some() {
+        read_recorded_hotkey(ui, state);
     }
 
     let devices: Vec<EndpointView> = state
@@ -4903,6 +4910,42 @@ mod tests {
             s.notice_for(&ShortcutAction::CycleDevice),
             Some(NOTHING_RECEIVED)
         );
+    }
+
+    /// A conflict the recorder reported is what the row keeps saying when
+    /// the deadline passes, not a guess that nothing came through.
+    #[test]
+    fn the_deadline_keeps_a_conflict_the_recorder_already_reported() {
+        let (mut s, _rx, _fake) = shortcuts_state();
+        s.start_recording(ShortcutAction::CycleDevice);
+        s.store_recorded(HotkeyConfig::default());
+        let started = s.recording_since.expect("listening");
+
+        s.expire_recording(started + RECORDING_TIMEOUT);
+
+        assert!(s.recording.is_none());
+        assert_eq!(
+            s.notice_for(&ShortcutAction::CycleDevice),
+            Some("Already used for the panel.")
+        );
+    }
+
+    /// A chord that reaches a recorder already past its deadline is not
+    /// saved.
+    #[test]
+    fn a_chord_after_the_deadline_is_not_saved() {
+        let (mut s, rx, fake) = shortcuts_state();
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        s.start_recording(ShortcutAction::CycleDevice);
+        s.recording_since = Some(Instant::now() - RECORDING_TIMEOUT);
+
+        ui.chord(&mut s, egui::Key::Num2, CTRL_SHIFT);
+
+        assert!(s.recording.is_none());
+        assert_eq!(s.hotkey.shortcuts().cycle, None);
+        assert_eq!(fake.registered(), vec![HotkeyConfig::default()]);
+        assert!(rx.try_iter().next().is_none(), "nothing was sent");
     }
 
     #[test]
