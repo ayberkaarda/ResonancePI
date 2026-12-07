@@ -618,9 +618,10 @@ impl StateManager {
                 id,
                 friendly_name,
                 flow,
+                state,
             } => {
                 let before = self.present_devices();
-                self.on_endpoint_added(id.clone(), friendly_name, flow);
+                self.on_endpoint_added(id.clone(), friendly_name, flow, state);
                 let mut dispatches = self.route_waiting_for(&id);
                 dispatches.extend(self.on_devices_changed(before, now));
                 dispatches
@@ -983,12 +984,15 @@ impl StateManager {
     /// endpoint this store has never seen before.
     ///
     /// A device that comes back after being removed is announced as added,
-    /// which lifts its removal.
+    /// which lifts its removal. It is listed in the state the core read from
+    /// it: Windows announces a device when it is installed or paired, whether
+    /// or not it is connected.
     fn on_endpoint_added(
         &mut self,
         id: EndpointId,
         friendly_name: Arc<str>,
         flow: Option<DataFlow>,
+        state: EndpointState,
     ) {
         self.correct_stored_flow(&id, flow);
         self.removed.remove(&id);
@@ -998,7 +1002,7 @@ impl StateManager {
             EndpointView {
                 id,
                 friendly_name,
-                state: EndpointState::Active,
+                state,
                 flow,
             },
         );
@@ -2840,6 +2844,7 @@ mod tests {
             id: id(endpoint),
             friendly_name: Arc::from(friendly_name),
             flow: Some(DataFlow::Render),
+            state: EndpointState::Active,
         }
     }
 
@@ -2850,6 +2855,7 @@ mod tests {
             id: id(endpoint),
             friendly_name: Arc::from(friendly_name),
             flow: Some(DataFlow::Capture),
+            state: EndpointState::Active,
         }
     }
 
@@ -3740,6 +3746,7 @@ mod tests {
             id: id("{mic}"),
             friendly_name: Arc::from("Microphone"),
             flow: Some(DataFlow::Capture),
+            state: EndpointState::Active,
         });
         m.handle_audio_event(AudioEvent::EndpointStateChanged {
             id: id("{mic2}"),
@@ -4116,6 +4123,7 @@ mod tests {
             id: id("{odd}"),
             friendly_name: Arc::from("Odd"),
             flow: None,
+            state: EndpointState::Active,
         });
         let snapshot = m.snapshot();
         assert_eq!(snapshot.endpoints.len(), 1);
@@ -5247,6 +5255,7 @@ mod tests {
             id: id("{unknown}"),
             friendly_name: Arc::from("Unknown"),
             flow: None,
+            state: EndpointState::Active,
         });
         m.handle_audio_event(session_created("{unknown}", "obs64.exe", "u1", 0.8));
         let m_before = m.store().endpoints.get(&id(MICROPHONE)).cloned();
@@ -6395,6 +6404,47 @@ mod tests {
                 resumed + ms(100),
             );
             assert_eq!(switches(&out), [HEADPHONES]);
+        }
+
+        /// Windows announces a device when it is installed or paired, not
+        /// only when it is plugged in; one announced while not connected is
+        /// no arrival, lifts no choice and is not switched to.
+        #[test]
+        fn a_device_added_while_not_connected_is_no_arrival() {
+            let now = Instant::now();
+            let mut m = started(now);
+            unplugged_usb(&mut m, now);
+            set(&mut m, DataFlow::Render, true, &[USB, SPEAKERS]);
+            m.handle_ui_command(UiCommand::SwitchEndpoint(id(HEADPHONES)));
+            feed(&mut m, roles_to(DataFlow::Render, HEADPHONES), now + ms(10));
+
+            let later = now + ms(60_000);
+            let out = m.handle_audio_event_at(
+                AudioEvent::EndpointAdded {
+                    id: id(USB),
+                    friendly_name: Arc::from("USB Headset"),
+                    flow: Some(DataFlow::Render),
+                    state: EndpointState::NotPresent,
+                },
+                later,
+            );
+            assert!(switches(&out).is_empty());
+            assert_eq!(listed(&m, DataFlow::Render)[0], (USB.to_owned(), false));
+            assert_eq!(
+                view(&m, DataFlow::Render).status,
+                PriorityStatus::Manual(id(HEADPHONES))
+            );
+
+            // Plugged in for real, it arrives.
+            let out = m.handle_audio_event_at(
+                AudioEvent::EndpointStateChanged {
+                    id: id(USB),
+                    state: EndpointState::Active,
+                    flow: Some(DataFlow::Render),
+                },
+                later + ms(5_000),
+            );
+            assert_eq!(switches(&out), [USB]);
         }
 
         /// The rule's own switch, reported by Windows, never makes it switch

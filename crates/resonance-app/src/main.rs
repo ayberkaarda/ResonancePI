@@ -661,8 +661,11 @@ fn describe_event(event: &AudioEvent) -> String {
             id,
             friendly_name,
             flow,
+            state,
         } => {
-            format!("EndpointAdded          id={id} name={friendly_name} flow={flow:?}")
+            format!(
+                "EndpointAdded          id={id} name={friendly_name} flow={flow:?} state={state:?}"
+            )
         }
         AudioEvent::EndpointRemoved(id) => format!("EndpointRemoved        id={id}"),
         AudioEvent::SessionCreated { endpoint, session } => format!(
