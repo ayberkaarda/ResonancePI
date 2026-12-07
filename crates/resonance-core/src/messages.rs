@@ -32,7 +32,7 @@ pub enum Role {
 /// `resonance-state` without that crate taking a dependency on `windows`;
 /// translating `key` to and from a native key constant is the job of
 /// whichever platform layer registers the shortcut.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HotkeyConfig {
     pub ctrl: bool,
     pub alt: bool,
@@ -204,14 +204,16 @@ impl ShortcutSet {
         if self.cycle == Some(self.open_panel) {
             self.cycle = None;
         }
-        let mut taken: Vec<HotkeyConfig> =
+        // Sets, not lists: an imported or hand-edited document may hold
+        // thousands of bindings, and this runs on the reducer.
+        let mut taken: std::collections::HashSet<HotkeyConfig> =
             std::iter::once(self.open_panel).chain(self.cycle).collect();
-        let mut seen: Vec<EndpointId> = Vec::new();
+        let mut seen: std::collections::HashSet<EndpointId> = std::collections::HashSet::new();
         self.devices.retain(|device| {
             let keep = !taken.contains(&device.hotkey) && !seen.contains(&device.endpoint_id);
             if keep {
-                taken.push(device.hotkey);
-                seen.push(device.endpoint_id.clone());
+                taken.insert(device.hotkey);
+                seen.insert(device.endpoint_id.clone());
             }
             keep
         });
@@ -596,10 +598,11 @@ pub enum UiCommand {
     /// [`PRUNE_DAYS_MIN`]`..=`[`PRUNE_DAYS_MAX`].
     SetPruneAfterDays(u32),
     /// Write the saved profiles as an export document and send it back on
-    /// `reply`.
+    /// `reply`; refused with [`ImportProblem::TooLarge`] when the document
+    /// could not be imported again.
     ExportProfiles {
         include_settings: bool,
-        reply: Sender<String>,
+        reply: Sender<Result<String, ImportProblem>>,
     },
     /// Read an export (or a bare backup) and say what importing it would do,
     /// without changing anything.
@@ -608,7 +611,8 @@ pub enum UiCommand {
         reply: Sender<Result<ImportSummary, ImportProblem>>,
     },
     /// Import an export (or a bare backup), store the result at once and say
-    /// what it did.
+    /// what it did once the store has been written; a write that fails is
+    /// answered with [`ImportProblem::NotSaved`].
     ImportProfiles {
         document: Arc<str>,
         mode: ImportMode,
@@ -626,6 +630,10 @@ pub const PRUNE_DAYS_MIN: u32 = 7;
 pub const PRUNE_DAYS_MAX: u32 = 365;
 /// `prune_after_days` that turns the cleanup off.
 pub const PRUNE_DAYS_OFF: u32 = 0;
+
+/// The largest export document, in bytes, that is written or read. Shared
+/// by both directions, so whatever is exported can be imported again.
+pub const MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Brings a cleanup age into bounds. Zero, which turns the cleanup off, is
 /// kept.
@@ -655,6 +663,8 @@ pub struct ImportSummary {
     pub new_entries: usize,
     pub replaced_entries: usize,
     pub has_settings: bool,
+    /// Applications whose preferred output the import would change.
+    pub changed_routes: usize,
 }
 
 /// Why a document cannot be imported.
@@ -663,7 +673,13 @@ pub enum ImportProblem {
     NotJson,
     WrongFormat,
     UnsupportedVersion(u32),
+    /// Nothing in the document could be used.
     Empty,
+    /// More than a profile document can hold: too many bytes, devices,
+    /// entries or rules.
+    TooLarge,
+    /// The import was applied but the store could not be written.
+    NotSaved,
 }
 
 /// The settings an import put into effect, for the interface to apply to
@@ -746,11 +762,18 @@ pub struct Snapshot {
     /// cleanup is off.
     pub prune_after_days: u32,
     /// Every saved entry, on every device present or not, by when it was last
-    /// seen (seconds since the Unix epoch; zero when unknown). Enough to count
-    /// what a cleanup would remove.
+    /// seen (seconds since the Unix epoch). Zero when that is unknown or the
+    /// entry is never removed by a cleanup (it is locked, its application has
+    /// rules, or it is playing). Enough to count what a cleanup would remove.
     pub stored_entries: Arc<[u64]>,
     /// How many devices hold at least one saved entry.
     pub stored_devices: usize,
+    /// The settings the last import put into effect, for the interface to
+    /// apply to what it holds itself (shortcuts, theme, corner icon).
+    pub imported_settings: Option<Arc<ImportedSettings>>,
+    /// Moves each time an import puts settings into effect; the interface
+    /// applies `imported_settings` when it sees it move.
+    pub settings_sequence: u64,
     pub revision: u64,
 }
 
@@ -865,6 +888,25 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The conflict check runs on the reducer over whatever a document
+    /// holds; thousands of bindings must not take quadratic time.
+    #[test]
+    fn thousands_of_device_shortcuts_are_checked_at_once() {
+        let mut shortcuts = ShortcutSet {
+            devices: (0..40_000u32)
+                .map(|i| DeviceHotkey {
+                    endpoint_id: Arc::from(format!("device-{}", i % 30_000)),
+                    hotkey: combo(1_000 + i % 20_000),
+                })
+                .collect(),
+            ..ShortcutSet::default()
+        };
+        let started = std::time::Instant::now();
+        assert!(shortcuts.drop_conflicts());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(shortcuts.devices.len(), 20_000, "one per combination");
+    }
 
     #[test]
     fn cleanup_ages_are_kept_in_bounds_and_zero_stays_off() {
@@ -1057,6 +1099,8 @@ mod tests {
             prune_after_days: 90,
             stored_entries: Arc::from(Vec::new()),
             stored_devices: 0,
+            imported_settings: None,
+            settings_sequence: 0,
             revision: 1,
         }
     }
