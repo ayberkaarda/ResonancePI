@@ -187,14 +187,28 @@ reported back and shown in the panel. A newly recorded combination the
 system refuses is never bound; the shortcut it was meant to replace keeps
 working. While the panel's recorder listens every combination is released,
 so pressing one this application already uses reaches the recorder and is
-reported as taken instead of firing.
+reported as taken instead of firing. A combination another application
+registered never reaches the recorder at all, so it gives up after ten
+seconds, says so and takes the shortcuts back; it also stops when its
+device's row disappears. A combination without a modifier is never bound,
+and one found in a stored document is dropped. A post to the hotkey, toast
+or widget thread that fails is retried briefly and then reported, never
+taken for delivered; such a thread is joined only once it has been told to
+quit, and only for a bounded time.
 
-A device shortcut resolves its device against the newest snapshot. A device
-that is not present is left alone; the cycle goes to the next present
-device in the panel's tab order (a quick second press goes on from the
-device the first one asked for, before the snapshot has caught up). In
+A device shortcut resolves its device against the newest snapshot. Only
+playback endpoints count: endpoint events and views carry their flow, read
+from the device on the core thread, and the reducer drops recording
+devices. A device that is not present is left alone; the cycle goes to the
+next present device in the panel's tab order. A device counts as already
+the default only when every role a switch changes (`Settings.switch_roles`)
+is on it, so the snapshot carries the default for each role. A requested
+switch stays pending until a snapshot shows every configured role on the
+device — unrelated snapshots leave it pending, and a quick second press of
+the cycle goes on from it — and fails if none does within 2.5 s. In
 profile-only mode nothing is switched. Each outcome is confirmed by a
-toast: the brand mark, a caption and the device's name, in the active
+toast — a switch only once it is confirmed, and a failed one without
+naming the device it never reached: the brand mark, a caption and the device's name, in the active
 preset and accent, held for 1.2 s and then faded (at once when Windows'
 animation effects are off). It is drawn with GDI like the widget — the
 painting plumbing both share is `layered.rs` — centred above the widget
