@@ -196,7 +196,9 @@ and one found in a stored document is dropped. A post to the hotkey, toast
 or widget thread that fails is retried briefly and then reported, never
 taken for delivered; such a thread is joined only once it has been told to
 quit, and only for a bounded time. A shortcut change the hotkey thread has
-not taken in time is withdrawn, so it is never applied late.
+not taken in time is withdrawn, so it is never applied late; one it has
+taken is waited for only a bounded time, and if it may still land the
+wanted state is queued behind it.
 
 A device shortcut resolves its device against the newest snapshot. Only
 playback endpoints count: endpoint events and views carry their flow, read
@@ -214,10 +216,14 @@ each role; a role Windows did not report at startup stays unknown. Presses,
 snapshots and the confirmation deadline are handled by one state machine on
 the snapshot bridge thread (`switching.rs`): a press is followed before its
 command leaves, each snapshot is published before it settles the pending
-switch, and the latest press always replaces a pending one. A switch is
-confirmed by a snapshot with every configured role on the device; after
-2.5 s without one it is reported as partly done if some roles moved, and
-as failed otherwise. In profile-only mode nothing is switched. Each outcome is confirmed by a
+switch, the latest press always replaces a pending one, and a deadline that
+has passed is settled before the next press. A switch is confirmed only by
+a snapshot whose `role_sequence` (which moves only when Windows reports a
+new default for a role) is newer than the request and has every configured
+role on the device; after 2.5 s without one it is reported as partly done
+if at least one role moved to the device during the request, and as failed
+otherwise. The widget, the panel and the reducer all refuse to switch to a
+device whose flow is unknown. In profile-only mode nothing is switched. Each outcome is confirmed by a
 toast — a switch only once it is confirmed, and a failed one without
 naming the device it never reached: the brand mark, a caption and the device's name, in the active
 preset and accent, held for 1.2 s and then faded (at once when Windows'
