@@ -3184,15 +3184,47 @@ fn draw_footer(ui: &Ui, palette: &Palette, rect: Rect, left: &str, right: &str, 
 
 // --------------------------------------------------------- settings view
 
+/// The settings: shortcuts and profiles, then startup and appearance. The
+/// cards scroll when they are taller than the panel.
 fn draw_settings_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, panel: Rect) {
     let bar = Rect::from_min_size(panel.min, vec2(panel.width(), metrics::TITLE_BAR));
     draw_back_title(ui, state, palette, bar, "Settings", View::Apps);
 
-    let left = panel.left() + 10.0;
-    let right = panel.right() - 10.0;
+    // The cards stop short of the panel's edge when they scroll, rather
+    // than running into its border.
+    let body = Rect::from_min_max(
+        pos2(panel.left(), bar.bottom()),
+        pos2(panel.right(), panel.bottom() - 6.0),
+    );
+    ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("settings-scroll")
+            .auto_shrink([false, false])
+            .max_height(body.height())
+            .show(ui, |ui| {
+                let top = ui.cursor().min.y;
+                let bottom =
+                    draw_settings_cards(ui, state, palette, body.left(), body.right(), top);
+                let width = ui.available_width();
+                ui.allocate_exact_size(vec2(width, bottom + 10.0 - top), Sense::hover());
+            });
+    });
+}
+
+/// The settings view's cards, from `top`. Returns the bottom of the last.
+fn draw_settings_cards(
+    ui: &mut Ui,
+    state: &mut OverlayState,
+    palette: &Palette,
+    panel_left: f32,
+    panel_right: f32,
+    top: f32,
+) -> f32 {
+    let left = panel_left + 10.0;
+    let right = panel_right - 10.0;
 
     // Shortcuts and the saved profiles, each a view of its own.
-    let y = section_label(ui, palette, left, bar.bottom(), "General");
+    let y = section_label(ui, palette, left, top, "General");
     let card = Rect::from_min_max(pos2(left, y), pos2(right, y + 80.0));
     paint_card(ui, palette, state, card, 2);
     let rows = card_rows(card, 2);
@@ -3246,6 +3278,7 @@ fn draw_settings_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, 
         // Per-pixel transparency is decided when the window is created.
         state.restart_requested = true;
     }
+    card.bottom()
 }
 
 /// Splits a card into `count` rows of 40.
@@ -3327,7 +3360,11 @@ fn setting_switch(
         ),
         vec2(metrics::SWITCH_WIDTH, metrics::SWITCH_HEIGHT),
     );
-    switch(ui, palette, rect, id, label, on).clicked()
+    let response = switch(ui, palette, rect, id, label, on);
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    response.clicked()
 }
 
 /// The settings view's way into the shortcuts view: the panel's
@@ -3348,6 +3385,9 @@ fn shortcuts_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, r
 
     let hit = row.shrink2(vec2(4.0, 3.0));
     let response = ui.interact(hit, ui.id().with("shortcuts-nav"), Sense::click());
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
     if std::mem::take(&mut state.focus_shortcuts_row) {
         response.request_focus();
     }
@@ -3755,6 +3795,9 @@ fn theme_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, row: 
     let theme = state.shared.appearance.theme();
     let hit = row.shrink2(vec2(4.0, 3.0));
     let response = ui.interact(hit, ui.id().with("theme-nav"), Sense::click());
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
     if std::mem::take(&mut state.focus_theme_row) {
         response.request_focus();
     }
@@ -4325,6 +4368,9 @@ fn profiles_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, ro
 
     let hit = row.shrink2(vec2(4.0, 3.0));
     let response = ui.interact(hit, ui.id().with("profiles-nav"), Sense::click());
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
     if std::mem::take(&mut state.focus_profiles_row) {
         response.request_focus();
     }
@@ -5842,7 +5888,9 @@ mod tests {
             ..Default::default()
         };
         let icons = &mut ui.icons;
-        let output = ui.ctx.run_ui(raw, |egui_ui| draw(egui_ui, state, icons));
+        let mut output = ui.ctx.run_ui(raw, |egui_ui| draw(egui_ui, state, icons));
+        // Text never laid out before adds glyphs to the font atlas.
+        output.textures_delta.clear();
         let mut texts = Vec::new();
         for clipped in &output.shapes {
             collect(&clipped.shape, &mut texts);
