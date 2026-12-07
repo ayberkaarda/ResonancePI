@@ -1203,11 +1203,15 @@ fn paint_into(hwnd: HWND, screen_dc: HDC, frame: &Frame) -> Result<(), String> {
 /// The face the widget's text is drawn in: Segoe UI Variable where Windows
 /// ships it, Segoe UI otherwise — the same choice the overlay panel makes.
 fn font_face() -> PCWSTR {
-    let has_variable = std::env::var_os("WINDIR").is_some_and(|windows| {
-        std::path::Path::new(&windows)
-            .join("Fonts")
-            .join("SegUIVar.ttf")
-            .exists()
+    // Looked up once: the answer cannot change while the process runs.
+    static HAS_VARIABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let has_variable = *HAS_VARIABLE.get_or_init(|| {
+        std::env::var_os("WINDIR").is_some_and(|windows| {
+            std::path::Path::new(&windows)
+                .join("Fonts")
+                .join("SegUIVar.ttf")
+                .exists()
+        })
     });
     if has_variable {
         w!("Segoe UI Variable Text")
