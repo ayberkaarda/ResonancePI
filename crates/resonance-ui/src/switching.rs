@@ -95,7 +95,7 @@ mod tests {
                 id: Arc::from(id),
                 friendly_name: Arc::from(id.to_uppercase()),
                 state: EndpointState::Active,
-                flow: DataFlow::Render,
+                flow: Some(DataFlow::Render),
             })
             .collect();
         Snapshot {

@@ -965,7 +965,7 @@ mod tests {
             id: Arc::from(id),
             friendly_name: Arc::from(name),
             state,
-            flow: resonance_core::messages::DataFlow::Render,
+            flow: Some(resonance_core::messages::DataFlow::Render),
         }
     }
 
