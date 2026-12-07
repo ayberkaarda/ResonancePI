@@ -49,7 +49,7 @@ use resonance_core::messages::{
 use app::{lock, ResonanceApp};
 use hotkey::HotkeyControl;
 use overlay::{overlay_viewport, OverlayState};
-use switching::{Effect, Switcher};
+use switching::{Effect, PriorityTracker, Switcher};
 use theme::Appearance;
 use toast::Toast;
 
@@ -610,6 +610,7 @@ fn spawn_snapshot_bridge(context: BridgeContext) {
         .spawn(move || {
             let mut switcher = Switcher::new(latest_snapshot);
             let mut settings = ImportedTracker { seen: 0 };
+            let mut priority = PriorityTracker::default();
             loop {
                 let deadline = match switcher.deadline() {
                     Some(at) => crossbeam_channel::at(at),
@@ -626,7 +627,11 @@ fn spawn_snapshot_bridge(context: BridgeContext) {
                             newest = later;
                         }
                         settings.snapshot(&imported, &newest);
-                        let effects = switcher.snapshot(newest, Instant::now());
+                        // A switch a priority rule made is confirmed with
+                        // the same toast a shortcut's is, worded for it.
+                        let ruled = priority.snapshot(&newest).map(Effect::Toast);
+                        let mut effects = switcher.snapshot(newest, Instant::now());
+                        effects.extend(ruled);
                         wake(&waker);
                         effects
                     },
