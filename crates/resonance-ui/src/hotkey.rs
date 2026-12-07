@@ -798,6 +798,19 @@ impl HotkeyControl {
         Ok(changed)
     }
 
+    /// Puts a whole set of shortcuts in effect at once, as an import of the
+    /// settings does: each stays bound whether or not the system takes it,
+    /// and one it refuses is shown as unavailable, as at startup. The set
+    /// has already been checked for conflicts by the backend.
+    pub(crate) fn replace(&self, shortcuts: ShortcutSet) {
+        let mut control = lock(&self.control);
+        control.shortcuts = shortcuts;
+        control.paused = false;
+        self.suspended.store(false, Ordering::Release);
+        control.sync_current();
+        control.started = true;
+    }
+
     /// Releases every combination until [`HotkeyControl::resume`], so the
     /// recorder can hear one this application already uses. Returns whether
     /// they were released; when they could not be, nothing is paused.

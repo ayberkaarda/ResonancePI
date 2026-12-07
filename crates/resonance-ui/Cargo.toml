@@ -27,6 +27,11 @@ egui = { version = "0.36.2", default-features = false }
 
 tray-icon = "0.25.0"
 
+# The overlay window's handle, so the Save and Open dialogs of the Profiles
+# view can be owned by it and stay above the always-on-top panel. Already
+# part of the build through eframe; named here only to read the handle.
+raw-window-handle = "0.6"
+
 # Used to register a system-wide keyboard shortcut, and to create and draw the
 # corner widget's layered window, each on its own dedicated message-pump
 # thread. No audio or COM interface is touched here; those live entirely in the
@@ -39,6 +44,10 @@ tray-icon = "0.25.0"
 # WM_MOUSELEAVE is declared, which is how the widget learns the pointer has
 # left it and that it should collapse again.
 #
+# `Win32_UI_Shell_Common` holds the file type filters of the common item
+# dialogs the Profiles view saves and opens files with, and
+# `Win32_System_SystemInformation` the local date its export is named by.
+#
 # `Win32_System_Registry` reads Windows' light/dark app mode for the theme.
 # `Win32_System_Com`, `Win32_UI_Shell` and `Win32_Storage_Packaging_Appx` are
 # what the overlay's application icons need: the shell's image factory, and
@@ -50,9 +59,11 @@ windows = { version = "=0.62.2", features = [
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Controls",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
