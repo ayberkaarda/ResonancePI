@@ -114,6 +114,13 @@ marked *pending* still need a pass on real hardware with the release build.
 | Text tokens keep their contrast on the panel ground and on raised cards, both variants | `theme::tests` (WCAG ratios: primary ≥ 7, secondary ≥ 4.5) | Passing |
 | A document written before `theme_mode` existed still loads, everything else intact | `store::tests::profile_store_from_document_without_theme_mode_loads` | Passing |
 | Unknown `theme_mode` value degrades to System instead of rejecting the document | `store::tests` | Passing |
+| Presets resolve to their own tables; an accent override replaces the accent, derives its tint and on-accent, and leaves every other token alone; every accent keeps 3:1 on every preset's surface | `theme::tests`, `theme_presets::tests` | Passing |
+| Documents without `theme_id` / `accent_override` load with Violet and the preset's accent; unknown or malformed values fall back the same way | `store::tests` | Passing |
+| `SetTheme` / `SetAccent` update the stored settings | `manager::tests` | Passing |
+| Appearance view: a click on a swatch or an accent dot sends the command; presets, accents and the Follow Windows switch are reachable by Tab; Light/Dark are inert while following Windows; Escape returns to Settings | `overlay::tests` (headless egui) | Passing |
+| Widget and tray mark draw in the active preset and accent | `widget::tests`, `icon::tests` | Passing |
+| Every preset in light and dark: panel, Appearance view, widget | Offscreen renders | Matches the design |
+| Picking a preset or accent repaints the tray icon at once | Manual | *pending* |
 | Snapshot lists saved entries for present endpoints, never a pid placeholder; Forget publishes a new revision | `manager::tests` | Passing |
 | Icon handle → RGBA (alpha icons, mask-only legacy icons, premultiplied shell bitmaps) | `app_icon::tests`, including a real `CreateIconIndirect` round trip | Passing |
 | Widget geometry: 48 px badge, 32 px rows, hit zones, profile-only rows not clickable, every composed frame premultiplied | `widget::tests` | Passing |

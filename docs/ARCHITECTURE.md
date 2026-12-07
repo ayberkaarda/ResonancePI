@@ -167,18 +167,28 @@ token-based theme module (`resonance-ui/src/theme.rs`):
 - A `Palette` of thirteen colour tokens (surface, surface.raised,
   fill.hover, fill.pressed, track, hairline, ink.primary/secondary/disabled,
   accent, accent.tint, on-accent, danger). A theme is a pair of static
-  light and dark tables reached through `ThemeId`; only the default Violet
-  theme exists, and further presets are additional tables, not code.
+  light and dark tables reached through `ThemeId`: Violet (the default) in
+  `theme.rs`, and Midnight, Graphite, Sakura, Ember and Forest in
+  `theme_presets.rs`. Presets are tables, not code.
+- An optional accent override (`Settings.accent_override`, one of seven
+  `ACCENTS`) replaces the preset's accent; the tint is derived from it (12%
+  light, 18% dark) and on-accent is whichever of white and the theme's dark
+  ink has more contrast against it.
 - `metrics`: radii, the spacing and type scales, and component sizes (panel
   340 x 420, title bar 40, device tab 28, app row 58, icon buttons 28,
   switches 32 x 18, widget 48 at rest with 32 px rows).
 - `Settings.theme_mode` (System, Light or Dark; `UiCommand::SetThemeMode`)
   is resolved against Windows' `AppsUseLightTheme` value when following
-  the system. The resolved state is shared between the panel, the widget
-  and the tray; the widget, being the one window that always exists,
-  listens for `WM_SETTINGCHANGE` and refreshes it for the panel too. The
-  tray icon's ink follows the taskbar's own `SystemUsesLightTheme`; the
-  tray thread hears the same broadcast through a hidden window of its own.
+  the system. `Settings.theme_id` and `Settings.accent_override`
+  (`UiCommand::SetTheme`, `UiCommand::SetAccent`) are picked in the panel's
+  Appearance view. All of it lives in one shared `Appearance` read by the
+  panel, the widget and the tray; the widget, being the one window that
+  always exists, listens for `WM_SETTINGCHANGE` and refreshes it for the
+  panel too. The widget and tray threads register with `Appearance` and
+  are posted a thread message when the user changes the mode, preset or
+  accent, so they redraw at once. The tray icon is drawn from the active
+  preset's table for the taskbar's own `SystemUsesLightTheme`; the tray
+  thread hears that broadcast through a hidden window of its own.
   The tray's process-wide event handlers hold only weak references, so the
   shortcut and the shared settings are released when the interface ends.
 - One font cut: Segoe UI Variable read from the Windows font folder when
@@ -252,7 +262,8 @@ Single source of truth: `crates/resonance-core/src/messages.rs`.
   a session's volume, switch the default endpoint, resync, or shut down).
 - `UiCommand` — issued by the UI/tray/hotkey/widget, consumed by the
   reducer (switch endpoint, set a session's volume/mute, forget a saved
-  entry, set the hotkey, set autostart, set the theme mode, set the corner
+  entry, set the hotkey, set autostart, set the theme mode, preset or
+  accent, set the corner
   widget's visibility or position, toggle the overlay, quit).
 - `Snapshot` — an owned, cheaply-cloneable read model published by the
   reducer after each step; the only thing the UI thread ever sees of the
@@ -261,11 +272,13 @@ Single source of truth: `crates/resonance-core/src/messages.rs`.
   endpoints present and whether switching is available — reported by the
   audio core at startup, false in a build without the `switching`
   feature, which is what puts the UI into profile-only mode.
-- `HotkeyConfig` / `RoleSet` / `ThemeMode` — small platform-neutral value
-  types persisted as part of `Settings` (in `resonance-state`) via
-  hand-written serde shims, since none derives `Serialize`/`Deserialize` in
-  `resonance-core` itself. `ThemeMode` is stored as a lower-case string,
-  and an unknown value degrades to following the system.
+- `HotkeyConfig` / `RoleSet` / `ThemeMode` / `ThemeId` / `AccentId` — small
+  platform-neutral value types persisted as part of `Settings` (in
+  `resonance-state`) via hand-written serde shims, since none derives
+  `Serialize`/`Deserialize` in `resonance-core` itself. `ThemeMode`,
+  `ThemeId` and `AccentId` are stored as lower-case names; an unknown value
+  degrades to following the system, the Violet preset and the preset's own
+  accent respectively.
 
 COM callback implementations hold nothing but a cloned event sender (and,
 for session events, the session's instance id); they never call a COM
