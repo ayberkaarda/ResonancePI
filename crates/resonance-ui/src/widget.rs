@@ -32,7 +32,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::Sender;
-use resonance_core::messages::{EndpointId, EndpointState, Snapshot, UiCommand};
+use resonance_core::messages::{EndpointId, Snapshot, UiCommand};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -623,19 +623,15 @@ fn zone_at(rows: usize, profile_only: bool, y: i32) -> Option<Zone> {
 /// that is unplugged or disabled would fail, and listing it invites exactly
 /// that. An empty list becomes one unclickable placeholder row, which is
 /// clearer than a panel with nothing in it.
-fn read_rows(context: &Context) -> (Vec<Row>, ListInfo) {
-    // The guard is released at the end of this statement, before anything is
-    // drawn: the snapshot is shared with the thread that produces it, and no
-    // drawing or Win32 call happens while it is held.
-    let current = lock(&context.snapshot).clone();
-
-    let mut rows: Vec<Row> = current
-        .as_ref()
+/// The rows the list offers: present devices known to play, never one whose
+/// flow could not be read (it may be a microphone), or a placeholder.
+fn rows_for(snapshot: Option<&Snapshot>) -> Vec<Row> {
+    let mut rows: Vec<Row> = snapshot
         .map(|snapshot| {
             snapshot
                 .endpoints
                 .iter()
-                .filter(|endpoint| endpoint.state == EndpointState::Active)
+                .filter(|endpoint| endpoint.can_play())
                 .take(MAX_ROWS)
                 .map(|endpoint| Row {
                     id: Some(Arc::clone(&endpoint.id)),
@@ -653,6 +649,16 @@ fn read_rows(context: &Context) -> (Vec<Row>, ListInfo) {
             is_default: false,
         });
     }
+    rows
+}
+
+fn read_rows(context: &Context) -> (Vec<Row>, ListInfo) {
+    // The guard is released at the end of this statement, before anything is
+    // drawn: the snapshot is shared with the thread that produces it, and no
+    // drawing or Win32 call happens while it is held.
+    let current = lock(&context.snapshot).clone();
+
+    let rows = rows_for(current.as_ref());
 
     let info = ListInfo {
         // Until the first snapshot arrives nothing is known; offering the
@@ -1940,6 +1946,35 @@ mod tests {
             assert!(value >= previous, "step {progress} went backwards");
             previous = value;
         }
+    }
+
+    #[test]
+    fn only_devices_known_to_play_are_offered() {
+        use resonance_core::messages::{DataFlow, EndpointState, EndpointView};
+        let endpoint = |id: &str, flow| EndpointView {
+            id: Arc::from(id),
+            friendly_name: Arc::from(id),
+            state: EndpointState::Active,
+            flow,
+        };
+        let snapshot = Snapshot {
+            endpoints: Arc::from(vec![
+                endpoint("speakers", Some(DataFlow::Render)),
+                endpoint("unknown", None),
+            ]),
+            known_endpoints: Arc::from(Vec::new()),
+            default_endpoint: None,
+            role_defaults: Default::default(),
+            role_sequence: 0,
+            switch_roles: resonance_core::messages::RoleSet::all(),
+            live_sessions: Arc::from(Vec::new()),
+            saved: Arc::from(Vec::new()),
+            switching_available: true,
+            revision: 1,
+        };
+        let rows = rows_for(Some(&snapshot));
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, ["speakers"]);
     }
 
     #[test]

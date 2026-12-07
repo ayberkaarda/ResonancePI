@@ -1635,7 +1635,7 @@ fn draw_device_line(
             120.0,
         );
         right = draw_right(ui.painter(), text, right, y).left() - 8.0;
-    } else if snapshot.switching_available {
+    } else if snapshot.switching_available && endpoint.can_play() {
         let text = line(
             ui,
             "Make default",
@@ -3476,6 +3476,7 @@ mod tests {
             endpoints: endpoints.into(),
             default_endpoint: default.map(Arc::from),
             role_defaults: all_roles(default),
+            role_sequence: 0,
             switch_roles: resonance_core::messages::RoleSet::all(),
             live_sessions: sessions.into(),
             saved: Arc::from(Vec::new()),
@@ -4978,6 +4979,39 @@ mod tests {
             Some("Not connected")
         );
         assert_eq!(device_detail("Dock", true), None);
+    }
+
+    /// An active device whose flow could not be read may be a microphone:
+    /// the panel never offers to make it the default.
+    #[test]
+    fn a_device_of_unknown_flow_is_never_offered_as_default() {
+        let (mut s, _rx) = state_with_channel();
+        let mut unknown = endpoint("u", "Unknown");
+        unknown.flow = None;
+        s.set_snapshot(snapshot(
+            vec![endpoint("a", "Speakers"), unknown],
+            Some("a"),
+            vec![],
+        ));
+        s.selected_endpoint = Some(Arc::from("u"));
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        assert!(!ui.tab_to(&mut s, "Make default"));
+
+        s.selected_endpoint = None;
+        let (mut s2, _rx2) = state_with_channel();
+        s2.set_snapshot(snapshot(
+            vec![endpoint("a", "Speakers"), endpoint("b", "Headphones")],
+            Some("a"),
+            vec![],
+        ));
+        s2.selected_endpoint = Some(Arc::from("b"));
+        let mut ui = Headless::new();
+        ui.frame(&mut s2, Vec::new());
+        assert!(
+            ui.tab_to(&mut s2, "Make default"),
+            "a playback device is offered"
+        );
     }
 
     #[test]
