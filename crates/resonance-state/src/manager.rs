@@ -109,6 +109,9 @@ pub struct StateManager {
     store: ProfileStore,
     /// Current default render endpoint. Not persisted (see module docs).
     default_endpoint: Option<EndpointId>,
+    /// Current default capture endpoint (multimedia role), likewise not
+    /// persisted.
+    capture_default: Option<EndpointId>,
     /// The default render endpoint per role, as Windows last reported it.
     /// Only multimedia drives restores; all three tell whether a switch to a
     /// device still has something to do.
@@ -265,6 +268,7 @@ impl StateManager {
         let mut manager = Self {
             store,
             default_endpoint: None,
+            capture_default: None,
             role_defaults: RoleDefaults::default(),
             role_sequence: 0,
             live_endpoints: HashMap::new(),
@@ -374,8 +378,16 @@ impl StateManager {
     /// identical: `HashMap` iteration order is not stable, and an unstable
     /// order would make the overlay's rows jump on every repaint.
     pub fn snapshot(&self) -> Snapshot {
-        let mut endpoints: Vec<EndpointView> = self.live_endpoints.values().cloned().collect();
+        // Recording devices are listed apart; a device whose flow is unknown
+        // stays with the playback ones, where it is shown but never used.
+        let (mut capture_endpoints, mut endpoints): (Vec<EndpointView>, Vec<EndpointView>) = self
+            .live_endpoints
+            .values()
+            .cloned()
+            .partition(|endpoint| endpoint.flow == Some(DataFlow::Capture));
         endpoints.sort_by(|a, b| a.friendly_name.cmp(&b.friendly_name).then(a.id.cmp(&b.id)));
+        capture_endpoints
+            .sort_by(|a, b| a.friendly_name.cmp(&b.friendly_name).then(a.id.cmp(&b.id)));
 
         let mut live_sessions: Vec<SessionView> = self.live_sessions.values().cloned().collect();
         live_sessions.sort_by(|a, b| a.process.cmp(&b.process).then(a.instance.cmp(&b.instance)));
@@ -488,8 +500,10 @@ impl StateManager {
 
         Snapshot {
             endpoints: endpoints.into(),
+            capture_endpoints: capture_endpoints.into(),
             known_endpoints: known_endpoints.into(),
             default_endpoint: self.default_endpoint.clone(),
+            capture_default: self.capture_default.clone(),
             role_defaults: self.role_defaults.clone(),
             role_sequence: self.role_sequence,
             switch_roles: self.store.settings.switch_roles,
