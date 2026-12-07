@@ -121,6 +121,11 @@ impl LoopGuard {
         Reapply::Allowed
     }
 
+    /// When the cooldown running now ends, if one is.
+    pub(crate) fn paused_until(&self) -> Option<Instant> {
+        self.paused_until
+    }
+
     /// Forgets every count and any cooldown: the rule starts afresh.
     pub(crate) fn reset(&mut self) {
         self.recent.clear();

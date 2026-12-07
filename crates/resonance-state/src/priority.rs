@@ -146,6 +146,16 @@ impl PriorityRule {
         }
     }
 
+    /// The cooldown is over at `now`: a rule that stood aside drops its
+    /// pause. Returns whether it did, so the rule can apply again.
+    pub(crate) fn resume(&mut self, now: Instant) -> bool {
+        let over = self.stood_aside && self.guard.paused_until().is_none_or(|until| now >= until);
+        if over {
+            self.stood_aside = false;
+        }
+        over
+    }
+
     /// What to do with `target` at `now` — the device the rule keeps the
     /// default on: the one chosen by hand while that choice holds, else the
     /// first connected device of the list — and `held` when it already holds
@@ -231,6 +241,26 @@ mod tests {
         assert_eq!(rule.choice, Some(id("b")));
         rule.devices_changed(now, true);
         assert_eq!(rule.choice, None);
+    }
+
+    #[test]
+    fn a_pause_ends_with_its_cooldown_and_not_before() {
+        let start = Instant::now();
+        let mut rule = PriorityRule::default();
+        assert!(!rule.resume(start), "nothing to resume");
+        for i in 0..=PRIORITY_SWITCH_LIMIT {
+            rule.decide(Some(&id("a")), false, start + PRIORITY_PENDING * i);
+        }
+        let paused = start + PRIORITY_PENDING * PRIORITY_SWITCH_LIMIT;
+        assert!(rule.stood_aside);
+        assert!(!rule.resume(paused + PRIORITY_COOLDOWN - Duration::from_millis(1)));
+        assert!(rule.resume(paused + PRIORITY_COOLDOWN));
+        assert!(!rule.stood_aside);
+        assert!(!rule.resume(paused + PRIORITY_COOLDOWN), "once");
+        assert_eq!(
+            rule.decide(Some(&id("a")), false, paused + PRIORITY_COOLDOWN),
+            Decision::Switch(id("a"))
+        );
     }
 
     #[test]
