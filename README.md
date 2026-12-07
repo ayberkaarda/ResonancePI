@@ -71,6 +71,12 @@ of the normal user workflow.
   volumes automatically when *you* switch the default device through
   Windows' own UI, it just can't switch the device *for* you from its own
   overlay.
+- **Choosing an application's output depends on another undocumented
+  interface** (`Windows.Media.Internal.AudioPolicyConfig`, the one
+  Windows Settings' app volume page uses). Resonance checks it at startup;
+  if it is missing, the "Play on" choice in an application's rules is shown
+  disabled and everything else keeps working. A stream that is already
+  playing may need to restart before Windows moves it.
 - **One profile entry per executable, not per session.** An application
   that opens more than one simultaneous audio session (rare, but it
   happens) shares a single saved volume/mute entry across all of them —

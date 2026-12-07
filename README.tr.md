@@ -74,6 +74,13 @@ normal kullanıcı akışının parçası değildir.
   cihazı *siz* Windows'un kendi arayüzünden değiştirdiğinizde sesleri yine
   otomatik olarak geri yükler, yalnızca cihazı kendi overlay'inden *sizin
   yerinize* değiştiremez.
+- **Bir uygulamanın çıkışını seçmek başka bir belgelenmemiş arayüze
+  bağlıdır** (`Windows.Media.Internal.AudioPolicyConfig`, Windows
+  Ayarlar'ın uygulama ses sayfasının kullandığı arayüz). Resonance bunu
+  başlangıçta kontrol eder; arayüz yoksa uygulama kurallarındaki "Play on"
+  seçimi devre dışı gösterilir ve geri kalan her şey çalışmaya devam eder.
+  Zaten çalan bir akışın, Windows onu taşımadan önce yeniden başlaması
+  gerekebilir.
 - **Oturum başına değil, çalıştırılabilir dosya başına tek profil girdisi.**
   Aynı anda birden fazla ses oturumu açan bir uygulama (nadir ama olur) bunların
   hepsi için tek bir kayıtlı ses/sessize alma girdisini paylaşır — Resonance

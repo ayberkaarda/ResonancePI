@@ -142,8 +142,32 @@ marked *pending* still need a pass on real hardware with the release build.
 | Tray check items stay in sync after changes from the panel and the widget | Manual | *pending* |
 | Packaged (Store) applications show their package logo | Manual, with a Store app playing audio | *pending* |
 
+## Per-app rules (volume lock, preferred output)
+
+Verified by automated tests and offscreen renders only. Live routing goes
+through an undocumented interface (ADR-0006) and must be exercised on real
+Windows on both IIDs before it can be called verified.
+
+| Check | Method | Status |
+|---|---|---|
+| `locked` and the `apps` rules load leniently: absent, `null`, wrong-typed, `pid:` keys and empty ids fall back to no rule and keep every profile | `store::tests` | Passing |
+| A locked level moved by another application is put back; rounding and our own echo are not fought; the panel still moves it | `manager::tests` | Passing |
+| A fighting application gets at most four re-applies a second per session, then the lock stands aside for 30 s and one notice is logged | `rules::tests`, `manager::tests` | Passing |
+| A preference routes each live process once, a new session as it appears, and one waiting for its device when it returns; clearing releases the live processes or marks the release pending | `manager::tests` | Passing |
+| Without routing nothing is stored, sent or shown as in effect; pid-keyed sessions and pid 0 never get a route | `manager::tests` | Passing |
+| Device-interface path wrapping and its inverse (render only, exact markers) | `app_routing::tests` (`--features app-routing`) | Passing |
+| Rules card: opens from the keyboard, Lock volume and Play on reachable by Tab with focus rings, Escape closes the list, then the card, then the panel; routing unavailable shows the choice disabled with a note | `overlay::tests` (headless egui) | Passing |
+| Apps view with rules closed, open, with the outputs listed and with routing unavailable, Violet dark and Forest light | Offscreen renders (`rules_previews`, run by hand) | Matches the design |
+| Startup probe reports routing available on Windows 11 / Windows 10 21H2+ (`ab3d4648-…` IID) | `resonance-app --dump-events` on the release build | *pending* |
+| Startup probe falls back to the downlevel IID on Windows 10 before 21H2 (`2a59116d-…`) | `resonance-app --dump-events` on such a build | *pending* |
+| Live set / read / clear round trip on a playing process, modern IID: the stream moves to the chosen device and back to the default | Manual, release build, both roles checked in Settings › Volume mixer | *pending* |
+| Live set / read / clear round trip on a playing process, downlevel IID | Manual, release build on Windows 10 before 21H2 | *pending* |
+| With the factory unavailable, sessions, profiles, the lock and switching keep working and the panel explains | Manual, build without `app-routing` | *pending* |
+| Volume lock against a real application changing its own level (and against the Windows volume mixer) | Manual | *pending* |
+
 ## Known limitations carried into the release
 
 See `README.md`'s "Known limitations" section: `IPolicyConfig` dependency
-for switching, one profile entry per executable rather than per session,
-and protected/UWP sessions not persisting a profile entry.
+for switching, the `AudioPolicyConfig` dependency for per-app output, one
+profile entry per executable rather than per session, and protected/UWP
+sessions not persisting a profile entry.
