@@ -69,10 +69,13 @@ pub(crate) fn install_fonts(ctx: &egui::Context) {
 
 pub(crate) struct ResonanceApp {
     state: Arc<Mutex<OverlayState>>,
-    /// Newest snapshot handed over by the bridge thread, if one arrived since
-    /// the last tick. Also carries whatever arrived while the overlay was
-    /// closed, so a freshly opened overlay is up to date immediately.
+    /// Newest snapshot handed over by the bridge thread, including whatever
+    /// arrived while the overlay was closed, so a freshly opened overlay is up
+    /// to date immediately. Shared with the corner widget, which reads the
+    /// same cell, so the overlay copies from it and never empties it.
     latest_snapshot: Arc<Mutex<Option<Snapshot>>>,
+    /// Revision of the snapshot this window last copied.
+    applied_revision: Option<u64>,
     /// Shared with the loop that waits while the overlay is closed. Whichever
     /// of the two is listening receives a signal; they are never both
     /// listening at once.
@@ -106,6 +109,7 @@ impl ResonanceApp {
             exit_flags,
             icons,
             applied_variant: None,
+            applied_revision: None,
         }
     }
 
@@ -151,9 +155,10 @@ impl ResonanceApp {
     }
 
     fn apply_pending_snapshot(&mut self) {
-        let Some(snapshot) = lock(&self.latest_snapshot).take() else {
+        let Some(snapshot) = newer_snapshot(&self.latest_snapshot, self.applied_revision) else {
             return;
         };
+        self.applied_revision = Some(snapshot.revision);
         self.state().set_snapshot(snapshot);
     }
 
@@ -236,6 +241,18 @@ impl Drop for ResonanceApp {
     }
 }
 
+/// A copy of the shared snapshot if it is not the revision already applied.
+///
+/// The cell is left as it is: the corner widget reads the same one, and
+/// emptying it would leave the widget's list blank until the backend happened
+/// to publish again. Cloning a snapshot only bumps reference counts.
+fn newer_snapshot(cell: &Mutex<Option<Snapshot>>, applied: Option<u64>) -> Option<Snapshot> {
+    lock(cell)
+        .as_ref()
+        .filter(|snapshot| Some(snapshot.revision) != applied)
+        .cloned()
+}
+
 /// Takes the lock, recovering the value if a previous holder panicked.
 ///
 /// The guarded values are plain presentation state with no invariant that a
@@ -245,4 +262,42 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(revision: u64) -> Snapshot {
+        Snapshot {
+            endpoints: Arc::from(Vec::new()),
+            default_endpoint: None,
+            live_sessions: Arc::from(Vec::new()),
+            saved: Arc::from(Vec::new()),
+            switching_available: false,
+            revision,
+        }
+    }
+
+    /// The overlay must leave the shared snapshot in place for the widget.
+    #[test]
+    fn reading_the_snapshot_leaves_it_for_the_widget() {
+        let cell = Mutex::new(Some(snapshot(3)));
+
+        let copied = newer_snapshot(&cell, None).expect("a new revision");
+        assert_eq!(copied.revision, 3);
+        assert!(lock(&cell).is_some(), "the widget's copy is still there");
+    }
+
+    #[test]
+    fn an_applied_revision_is_not_copied_again() {
+        let cell = Mutex::new(Some(snapshot(3)));
+        assert!(newer_snapshot(&cell, Some(3)).is_none());
+
+        *lock(&cell) = Some(snapshot(4));
+        assert_eq!(newer_snapshot(&cell, Some(3)).map(|s| s.revision), Some(4));
+
+        let empty: Mutex<Option<Snapshot>> = Mutex::new(None);
+        assert!(newer_snapshot(&empty, None).is_none());
+    }
 }
