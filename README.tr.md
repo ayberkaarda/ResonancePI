@@ -68,6 +68,31 @@ ikonuna ve tepsi ikonuna anında uygulanır.
 Yukarıdaki ekran görüntüleri güncel görsel tasarımdan öncesine aittir ve
 yenilenecektir.
 
+## Cihaz önceliği
+
+Ayarlar › Device priority varsayılan cihazı sizin yerinize değiştirir.
+Çıkışlar için bir liste, girişler için bir liste tutun (görünümün başlık
+çubuğundaki **Output / Input** anahtarı), her birinde en çok istediğiniz
+cihaz en üstte olsun, ve "Switch outputs automatically" (ya da inputs)
+seçeneğini açın. Listedeki bir cihaz takıldığında, kullanılabilir hale
+geldiğinde ya da varsayılan cihaz gittiğinde, listedeki bağlı ilk cihaz
+varsayılan olur ve küçük bir bildirim bunu söyler. İki liste de siz açana
+kadar kapalıdır.
+
+- Resonance'ın bildiği herhangi bir cihazı, bağlı olsun ya da olmasın,
+  ekleyebilirsiniz; satırları okları ile (ya da Ctrl+Yukarı / Ctrl+Aşağı)
+  taşıyıp × ile çıkarabilirsiniz. Takılı olmayan bir cihaz yerini korur ve
+  "Not connected" olarak işaretlenir.
+- Kendi seçtiğiniz bir cihaz — Resonance'ta, Windows ses ayarlarında ya da
+  başka bir uygulamada — listedeki bir cihaz takılana ya da çıkarılana
+  kadar varsayılan kalır; sonra liste yeniden uygulanır.
+- Bir şey varsayılanı sürekli geri değiştiriyorsa, liste onunla
+  çekişmek yerine bir dakika kenara çekilir ve bunu söyler.
+- Resonance başladığında açık olan her liste bir kez uygulanır.
+- Listeler ayarların parçasıdır, bu yüzden ayarlarla birlikte dışa
+  aktarılır. Cihaz önceliği cihaz değiştirmeye dayandığı için
+  yalnızca-profil modunda sunulmaz.
+
 ## Yedekleme ve geri yükleme
 
 Ayarlar › Profiles kayıtlı seviyeleri güvende ve düzenli tutar:
