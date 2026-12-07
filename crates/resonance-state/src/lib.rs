@@ -4,6 +4,7 @@
 
 pub mod json_repository;
 pub mod manager;
+pub mod priority;
 pub mod profile_transfer;
 pub mod repository;
 pub mod rules;

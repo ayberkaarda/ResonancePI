@@ -335,6 +335,7 @@ mod tests {
             stored_devices: 0,
             imported_settings: None,
             settings_sequence: 0,
+            priority: Default::default(),
             revision,
         }
     }

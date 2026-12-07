@@ -604,6 +604,14 @@ fn log_rule_notices(state: &mut StateManager) {
                 cooldown_secs = cooldown.as_secs(),
                 "an application keeps moving its locked level; the lock stands aside for a while"
             ),
+            RuleNotice::PrioritySwitch { flow, endpoint } => {
+                info!(?flow, %endpoint, "device priority: switching the default");
+            }
+            RuleNotice::PriorityPaused { flow, cooldown } => warn!(
+                ?flow,
+                cooldown_secs = cooldown.as_secs(),
+                "device priority: the default keeps changing; the rule stands aside for a while"
+            ),
         }
     }
 }
