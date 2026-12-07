@@ -186,7 +186,7 @@ impl OverlayState {
         Some((snapshot.revision, live))
     }
 
-    pub(crate) fn palette(&self) -> &'static Palette {
+    pub(crate) fn palette(&self) -> Palette {
         self.shared.appearance.palette()
     }
 
@@ -463,11 +463,11 @@ pub(crate) fn draw(ui: &mut Ui, state: &mut OverlayState, icons: &mut IconLoader
     handle_escape(ui, state);
 
     let palette = state.palette();
-    let panel = paint_panel(ui, state, palette);
+    let panel = paint_panel(ui, state, &palette);
 
     match state.view {
-        View::Apps => draw_apps_view(ui, state, icons, palette, panel),
-        View::Settings => draw_settings_view(ui, state, palette, panel),
+        View::Apps => draw_apps_view(ui, state, icons, &palette, panel),
+        View::Settings => draw_settings_view(ui, state, &palette, panel),
     }
 }
 
@@ -2438,7 +2438,11 @@ mod tests {
     fn state_with_channel() -> (OverlayState, crossbeam_channel::Receiver<UiCommand>) {
         let (tx, rx) = unbounded();
         let hotkey = HotkeyControl::new(HotkeyConfig::default(), || {});
-        let shared = Arc::new(SharedSettings::new(false, true, ThemeMode::Dark));
+        let shared = Arc::new(SharedSettings::new(
+            false,
+            true,
+            theme::Appearance::new(ThemeMode::Dark, theme::ThemeId::Violet, None),
+        ));
         (OverlayState::new(tx, hotkey, shared), rx)
     }
 
@@ -2800,7 +2804,7 @@ mod tests {
         fn new() -> Self {
             let ctx = egui::Context::default();
             crate::app::install_embedded_font(&ctx);
-            let palette = theme::ThemeId::Violet.palette(theme::Variant::Dark);
+            let palette = theme::preset_palette(theme::ThemeId::Violet, theme::Variant::Dark);
             theme::apply_style(&ctx, palette, theme::Variant::Dark);
             Self {
                 ctx,

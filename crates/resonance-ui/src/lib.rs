@@ -26,6 +26,7 @@ mod hotkey;
 mod icon;
 mod overlay;
 mod theme;
+mod theme_presets;
 mod tray;
 mod widget;
 
@@ -33,7 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::{Receiver, Sender};
-use resonance_core::messages::{HotkeyConfig, Snapshot, ThemeMode, UiCommand};
+use resonance_core::messages::{AccentId, HotkeyConfig, Snapshot, ThemeId, ThemeMode, UiCommand};
 
 use app::{lock, ResonanceApp};
 use hotkey::HotkeyControl;
@@ -73,6 +74,10 @@ pub struct InitialSettings {
     pub widget_position: Option<(f32, f32)>,
     /// Light, dark, or following Windows.
     pub theme_mode: ThemeMode,
+    /// The colour preset.
+    pub theme_id: ThemeId,
+    /// An accent that replaces the preset's own, if the user picked one.
+    pub accent_override: Option<AccentId>,
 }
 
 /// Settings that more than one of the interface's threads reads and changes:
@@ -87,9 +92,9 @@ pub(crate) struct SharedSettings {
 }
 
 impl SharedSettings {
-    pub(crate) fn new(autostart: bool, widget_visible: bool, theme_mode: ThemeMode) -> Self {
+    pub(crate) fn new(autostart: bool, widget_visible: bool, appearance: Appearance) -> Self {
         Self {
-            appearance: Appearance::new(theme_mode),
+            appearance,
             autostart: AtomicBool::new(autostart),
             widget_visible: AtomicBool::new(widget_visible),
         }
@@ -157,7 +162,11 @@ pub fn run(
     let shared = Arc::new(SharedSettings::new(
         initial.autostart,
         initial.widget_visible,
-        initial.theme_mode,
+        Appearance::new(
+            initial.theme_mode,
+            initial.theme_id,
+            initial.accent_override,
+        ),
     ));
 
     spawn_snapshot_bridge(

@@ -13,7 +13,7 @@ use resonance_core::messages::{Snapshot, UiCommand};
 
 use crate::app_icon::IconLoader;
 use crate::overlay::{self, OverlayState};
-use crate::theme::{self, Variant};
+use crate::theme::{self, Palette, Variant};
 use crate::{ExitFlags, UiSignal, Waker};
 
 /// Upper bound placed on the font atlas texture's width and height.
@@ -100,8 +100,8 @@ pub(crate) struct ResonanceApp {
     /// Application icons for this window's rows. Owned by the window, so the
     /// textures are released with it.
     icons: IconLoader,
-    /// The light/dark variant the egui style was last built for.
-    applied_variant: Option<Variant>,
+    /// The variant and palette the egui style was last built for.
+    applied_theme: Option<(Variant, Palette)>,
 }
 
 impl ResonanceApp {
@@ -122,7 +122,7 @@ impl ResonanceApp {
             waker,
             exit_flags,
             icons,
-            applied_variant: None,
+            applied_theme: None,
             applied_revision: None,
         }
     }
@@ -138,17 +138,19 @@ impl ResonanceApp {
         self
     }
 
-    /// Rebuilds the egui style when the variant to draw has changed: the user
-    /// picked another mode, or Windows switched between light and dark.
+    /// Rebuilds the egui style when what is drawn has changed: the user
+    /// picked another mode, preset or accent, or Windows switched between
+    /// light and dark.
     fn apply_theme(&mut self, ctx: &egui::Context) {
-        let (variant, palette) = {
+        let applied = {
             let state = self.state();
             let appearance = &state.shared().appearance;
             (appearance.variant(), appearance.palette())
         };
-        if self.applied_variant != Some(variant) {
-            theme::apply_style(ctx, palette, variant);
-            self.applied_variant = Some(variant);
+        if self.applied_theme != Some(applied) {
+            let (variant, palette) = applied;
+            theme::apply_style(ctx, &palette, variant);
+            self.applied_theme = Some(applied);
         }
     }
 
