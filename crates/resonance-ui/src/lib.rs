@@ -26,6 +26,7 @@ mod hotkey;
 mod icon;
 mod layered;
 mod overlay;
+mod pump;
 mod theme;
 mod theme_presets;
 mod toast;
