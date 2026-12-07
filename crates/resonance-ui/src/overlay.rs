@@ -133,17 +133,51 @@ enum PriorityControl {
     Add,
 }
 
-/// A priority list sent to the backend and shown until a snapshot carries
-/// it, so a second move right after the first starts from the first's
-/// result.
+/// A rule's switch and its devices in order: what a `SetDevicePriority`
+/// carries.
+type PriorityList = (bool, Vec<EndpointId>);
+
+/// The priority lists of one flow sent to the backend and not yet carried
+/// by a snapshot. The newest is shown, so an edit right after another
+/// builds on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PrioritySent {
-    flow: DataFlow,
-    enabled: bool,
-    devices: Vec<EndpointId>,
-    /// The list as the snapshot had it when this was sent. A snapshot whose
-    /// list differs from it has seen the change, whatever it made of it.
-    before: (bool, Vec<EndpointId>),
+    /// Oldest first; never empty.
+    sent: Vec<PriorityList>,
+    /// The list as the snapshot had it before the oldest was sent.
+    before: PriorityList,
+}
+
+impl PrioritySent {
+    /// Follows a snapshot showing `now`. Returns whether anything is still
+    /// waiting: the backend has not got to the newest list yet. A snapshot
+    /// that shows a list sent earlier drops it and those before it; one that
+    /// shows something neither sent nor the list before has had the change
+    /// made of it something else, and nothing is shown over it.
+    fn carried(&mut self, now: &PriorityList) -> bool {
+        if self.sent.last() == Some(now) {
+            return false;
+        }
+        if *now == self.before {
+            return true;
+        }
+        match self.sent.iter().position(|list| list == now) {
+            Some(at) => {
+                self.sent.drain(..=at);
+                self.before = now.clone();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Where a flow's state sits in a pair kept per flow.
+fn flow_slot(flow: DataFlow) -> usize {
+    match flow {
+        DataFlow::Render => 0,
+        DataFlow::Capture => 1,
+    }
 }
 
 /// One line of feedback about the shortcut being recorded.
@@ -224,7 +258,8 @@ pub(crate) struct OverlayState {
     /// Which list the device priority view shows.
     priority_flow: DataFlow,
     /// The priority list last sent, shown until a snapshot carries it.
-    priority_sent: Option<PrioritySent>,
+    /// Per flow (see [`flow_slot`]).
+    priority_sent: [Option<PrioritySent>; 2],
     /// The same as `focus_theme_row`, for the device priority view's row.
     focus_priority_row: bool,
     /// The control of a priority row to give keyboard focus to next frame.
@@ -264,7 +299,7 @@ impl OverlayState {
             cleanup_confirm: None,
             prune_days_sent: None,
             priority_flow: DataFlow::Render,
-            priority_sent: None,
+            priority_sent: [None, None],
             focus_priority_row: false,
             priority_focus: None,
         }
@@ -284,10 +319,11 @@ impl OverlayState {
         if self.prune_days_sent == Some(snapshot.prune_after_days) {
             self.prune_days_sent = None;
         }
-        if let Some(sent) = &self.priority_sent {
-            let now = list_of(snapshot.priority.view(sent.flow));
-            if now != sent.before || now == (sent.enabled, sent.devices.clone()) {
-                self.priority_sent = None;
+        for flow in [DataFlow::Render, DataFlow::Capture] {
+            let slot = &mut self.priority_sent[flow_slot(flow)];
+            let now = list_of(snapshot.priority.view(flow));
+            if slot.as_mut().is_some_and(|sent| !sent.carried(&now)) {
+                *slot = None;
             }
         }
         self.snapshot = Some(snapshot);
@@ -669,24 +705,26 @@ impl OverlayState {
     fn priority_view(&self, flow: DataFlow) -> Option<PriorityView> {
         let snapshot = self.snapshot.as_ref()?;
         let view = snapshot.priority.view(flow);
-        let Some(sent) = self.priority_sent.as_ref().filter(|sent| sent.flow == flow) else {
+        let Some((enabled, sent)) = self.priority_sent[flow_slot(flow)]
+            .as_ref()
+            .and_then(|sent| sent.sent.last())
+        else {
             return Some(view.clone());
         };
         let known: Vec<&PriorityDevice> = view.devices.iter().chain(&view.others).collect();
         let devices: Vec<PriorityDevice> = sent
-            .devices
             .iter()
             .filter_map(|id| known.iter().find(|device| &device.id == id))
             .map(|device| (*device).clone())
             .collect();
         let mut others: Vec<PriorityDevice> = known
             .into_iter()
-            .filter(|device| !sent.devices.contains(&device.id))
+            .filter(|device| !sent.contains(&device.id))
             .cloned()
             .collect();
         others.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         Some(PriorityView {
-            enabled: sent.enabled,
+            enabled: *enabled,
             devices,
             others,
             status: view.status.clone(),
@@ -694,17 +732,22 @@ impl OverlayState {
     }
 
     /// Sends `flow`'s whole rule, and shows it until a snapshot carries it.
+    /// The rule sent is built from the one shown, so it includes every edit
+    /// still waiting for the backend.
     fn send_priority(&mut self, flow: DataFlow, enabled: bool, devices: Vec<EndpointId>) {
         let Some(snapshot) = self.snapshot.as_ref() else {
             return;
         };
-        let before = list_of(snapshot.priority.view(flow));
-        self.priority_sent = Some(PrioritySent {
-            flow,
-            enabled,
-            devices: devices.clone(),
-            before,
-        });
+        let list = (enabled, devices.clone());
+        match &mut self.priority_sent[flow_slot(flow)] {
+            Some(waiting) => waiting.sent.push(list),
+            slot @ None => {
+                *slot = Some(PrioritySent {
+                    sent: vec![list],
+                    before: list_of(snapshot.priority.view(flow)),
+                });
+            }
+        }
         self.send(UiCommand::SetDevicePriority {
             flow,
             enabled,
@@ -793,7 +836,7 @@ impl OverlayState {
 
 /// A rule's switch and its devices in order: what a `SetDevicePriority`
 /// carries.
-fn list_of(view: &PriorityView) -> (bool, Vec<EndpointId>) {
+fn list_of(view: &PriorityView) -> PriorityList {
     (
         view.enabled,
         view.devices
@@ -8986,7 +9029,66 @@ mod tests {
         ];
         carried.priority = Arc::new(priority);
         s.set_snapshot(carried);
-        assert!(s.priority_sent.is_none());
+        assert!(s.priority_sent.iter().all(Option::is_none));
+    }
+
+    /// Two edits sent before either is carried: the snapshot carrying the
+    /// first does not hide the second, and a third edit builds on it.
+    #[test]
+    fn quick_edits_build_on_each_other_until_the_last_is_carried() {
+        let (mut s, rx, _ui) = priority_state(true);
+        let with_outputs = |devices: Vec<PriorityDevice>| {
+            let mut snap = priority_snapshot(true);
+            let mut priority = (*snap.priority).clone();
+            priority.outputs.devices = devices;
+            snap.priority = Arc::new(priority);
+            snap
+        };
+        let (u, b, a) = (
+            device("u", "USB Headset (Logitech G Pro X)", false),
+            device("b", "Headphones (WH-1000XM4)", true),
+            device("a", "Speakers (Realtek(R) Audio)", true),
+        );
+        s.move_priority(DataFlow::Render, &Arc::from("u"), 1);
+        s.move_priority(DataFlow::Render, &Arc::from("u"), 1);
+        assert_eq!(
+            sent_list(&rx),
+            Some((DataFlow::Render, true, ids(&["b", "a", "u"])))
+        );
+
+        // The backend has handled the first edit only.
+        s.set_snapshot(with_outputs(vec![b.clone(), u.clone(), a.clone()]));
+        let shown = |s: &OverlayState| {
+            let (_, devices) = list_of(&s.priority_view(DataFlow::Render).unwrap());
+            devices.iter().map(|d| d.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&s), ids(&["b", "a", "u"]));
+        s.remove_priority(DataFlow::Render, &Arc::from("b"));
+        assert_eq!(
+            sent_list(&rx),
+            Some((DataFlow::Render, true, ids(&["a", "u"])))
+        );
+
+        // Carried at last: the snapshot takes over.
+        s.set_snapshot(with_outputs(vec![a, u]));
+        assert_eq!(shown(&s), ids(&["a", "u"]));
+        assert!(s.priority_sent.iter().all(Option::is_none));
+    }
+
+    /// A snapshot showing a list that was neither sent nor there before
+    /// means the backend made something else of the edit: it is shown as
+    /// the backend has it.
+    #[test]
+    fn a_list_the_backend_changed_otherwise_is_shown_as_it_is() {
+        let (mut s, _rx, _ui) = priority_state(true);
+        s.move_priority(DataFlow::Render, &Arc::from("u"), 1);
+        let mut other = priority_snapshot(true);
+        let mut priority = (*other.priority).clone();
+        priority.outputs.devices.truncate(1);
+        other.priority = Arc::new(priority);
+        s.set_snapshot(other);
+        assert!(s.priority_sent.iter().all(Option::is_none));
+        assert_eq!(s.priority_view(DataFlow::Render).unwrap().devices.len(), 1);
     }
 
     #[test]
