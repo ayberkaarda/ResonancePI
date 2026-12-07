@@ -1118,6 +1118,7 @@ mod tests {
         SessionView {
             instance: Arc::from(instance),
             process: Arc::from(process),
+            pid: 0,
             endpoint: Arc::from(endpoint),
             volume: 0.5,
             muted: false,
@@ -1134,6 +1135,8 @@ mod tests {
             endpoints: endpoints.into(),
             default_endpoint: default.map(Arc::from),
             live_sessions: sessions.into(),
+            saved: Arc::from(Vec::new()),
+            switching_available: true,
             revision: 1,
         }
     }

@@ -108,6 +108,9 @@ pub struct CoreStartup {
     pub endpoints: Vec<EndpointView>,
     /// Default render endpoint for the console role, if one exists.
     pub default_render: Option<EndpointId>,
+    /// Whether `CoreCommand::SetDefaultEndpoint` can take effect: the
+    /// `switching` feature is compiled in and its startup check succeeded.
+    pub switching_available: bool,
 }
 
 /// Handle to the running audio core thread.
@@ -356,9 +359,15 @@ impl AudioCore {
     fn bootstrap_snapshot(&mut self) -> Result<CoreStartup, CoreError> {
         let endpoints = self.active_render_endpoints()?;
         let default_render = self.default_render_endpoint();
+        #[cfg(feature = "switching")]
+        let switching_available = self.policy.is_some();
+        #[cfg(not(feature = "switching"))]
+        let switching_available = false;
+
         Ok(CoreStartup {
             endpoints,
             default_render,
+            switching_available,
         })
     }
 
@@ -1120,6 +1129,7 @@ fn hook_session(
     let info = SessionInfo {
         instance,
         process,
+        pid,
         endpoint: endpoint.clone(),
         volume: level,
         muted,
