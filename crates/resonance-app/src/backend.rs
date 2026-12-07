@@ -36,6 +36,11 @@ use resonance_state::{
 /// actually dirty.
 const PERSIST_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// How long shutdown waits for the writes already handed to the persistence
+/// thread, an import's among them, before it gives up on their answers. The
+/// thread still writes every request it was given before it ends.
+const SHUTDOWN_WRITE_WAIT: Duration = Duration::from_secs(5);
+
 /// Everything that can stop the backend from starting. Every variant is
 /// something a caller can report to the user; nothing here panics.
 #[derive(Debug)]
@@ -127,6 +132,9 @@ pub struct BackendHandles {
     pub initial_theme_id: ThemeId,
     /// The accent override as loaded from the profile store, likewise.
     pub initial_accent_override: Option<AccentId>,
+    /// The profile store's own files, which an export must never write
+    /// over.
+    pub store_files: Vec<std::path::PathBuf>,
 
     core: CoreThread,
     reducer: JoinHandle<()>,
@@ -239,6 +247,7 @@ pub fn spawn_backend() -> Result<BackendHandles, BackendError> {
     let initial_theme_id = state_manager.settings().theme_id;
     let initial_accent_override = state_manager.settings().accent_override;
     let save_repo = JsonFileRepository::new(store_path);
+    let store_files = save_repo.own_files();
 
     let (cmd_tx, cmd_rx) = unbounded::<CoreCommand>();
     let (ev_tx, ev_rx) = unbounded::<AudioEvent>();
@@ -288,6 +297,7 @@ pub fn spawn_backend() -> Result<BackendHandles, BackendError> {
         initial_theme_mode,
         initial_theme_id,
         initial_accent_override,
+        store_files,
         core,
         reducer,
         persistence,
@@ -374,8 +384,12 @@ fn seed_startup_state(
 /// reducer thread's doing as it returns from `reducer_thread_main`. Any
 /// request already queued at that point is still delivered by `iter()`
 /// before the loop ends, so a request sent just before shutdown is not lost.
-fn persistence_thread_main(
-    repo: JsonFileRepository,
+///
+/// Every request is written, in order, even once nobody is left to hear the
+/// result: a write queued behind another (an import behind an earlier save)
+/// must not be dropped because the reducer stopped listening first.
+fn persistence_thread_main<R: ProfileRepository>(
+    repo: R,
     persist_rx: Receiver<PersistRequest>,
     result_tx: Sender<PersistResult>,
 ) {
@@ -390,10 +404,9 @@ fn persistence_thread_main(
                 PersistResult::Failed(err)
             }
         };
-        if result_tx.send(result).is_err() {
-            // Reducer thread is gone; nothing left to report to.
-            break;
-        }
+        // The reducer may be gone; the remaining requests are written all
+        // the same.
+        let _ = result_tx.send(result);
     }
 }
 
@@ -507,7 +520,7 @@ fn handle_audio_event(ch: &mut ReducerChannels, event: AudioEvent) {
 /// debounce has elapsed, or at once after an import or a cleanup. The
 /// repository rotates the previous document into `.bak` on every write.
 fn send_due_persist_request(ch: &mut ReducerChannels) {
-    if let Some(request) = ch.state.take_persist_request(Instant::now()) {
+    while let Some(request) = ch.state.take_persist_request(Instant::now()) {
         let _ = ch.persist_tx.send(request);
     }
 }
@@ -593,10 +606,11 @@ fn drain_persist_results(state: &mut StateManager, persist_result_rx: &Receiver<
 
 /// Unconditional, blocking flush used only on the shutdown path.
 ///
-/// `StateManager::flush_persist_request` ignores the debounce window, so
-/// whatever is dirty right now is sent immediately; this function then waits
-/// for the persistence thread to confirm the write before returning, which
-/// is what makes the flush synchronous from the reducer's point of view.
+/// Every pending write is handed over in order (a write queued ahead of an
+/// import first), then this waits, for at most [`SHUTDOWN_WRITE_WAIT`] in
+/// all, until the persistence thread has answered every request it holds —
+/// the ones sent before shutdown too, so an import queued behind an earlier
+/// save is written and answered before the reducer stops.
 fn flush_synchronously(
     state: &mut StateManager,
     persist_tx: &Sender<PersistRequest>,
@@ -604,16 +618,24 @@ fn flush_synchronously(
 ) {
     drain_persist_results(state, persist_result_rx);
 
-    let Some(request) = state.flush_persist_request() else {
-        return;
-    };
-    if persist_tx.send(request).is_err() {
-        warn!("persistence thread gone, could not flush pending profile write");
-        return;
+    while let Some(request) = state.flush_persist_request() {
+        if persist_tx.send(request).is_err() {
+            warn!("persistence thread gone, could not flush pending profile write");
+            return;
+        }
     }
-    match persist_result_rx.recv() {
-        Ok(result) => state.on_persist_result(result),
-        Err(_) => warn!("persistence thread gone before confirming the flush"),
+    let deadline = Instant::now() + SHUTDOWN_WRITE_WAIT;
+    while state.persist_in_flight() > 0 {
+        match persist_result_rx.recv_deadline(deadline) {
+            Ok(result) => state.on_persist_result(result),
+            Err(_) => {
+                warn!(
+                    pending = state.persist_in_flight(),
+                    "gave up waiting for profile writes at shutdown"
+                );
+                return;
+            }
+        }
     }
 }
 
@@ -671,5 +693,84 @@ fn log_audio_event(event: &AudioEvent) {
             debug!(%instance, ?reason, "SessionDisconnected");
         }
         AudioEvent::CoreError(err) => warn!(error = %describe_core_error(err), "CoreError"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use resonance_state::ProfileStore;
+    use std::sync::{Arc, Mutex};
+
+    /// A repository that takes its time and remembers what it wrote.
+    struct SlowRepository {
+        written: Arc<Mutex<Vec<u32>>>,
+    }
+
+    impl ProfileRepository for SlowRepository {
+        fn load(&self) -> Result<ProfileStore, RepoError> {
+            Ok(ProfileStore::default())
+        }
+
+        fn save(&self, store: &ProfileStore) -> Result<(), RepoError> {
+            thread::sleep(Duration::from_millis(30));
+            self.written
+                .lock()
+                .unwrap()
+                .push(store.settings.prune_after_days);
+            Ok(())
+        }
+    }
+
+    fn request(marker: u32) -> PersistRequest {
+        let mut store = ProfileStore::default();
+        store.settings.prune_after_days = marker;
+        PersistRequest(Arc::new(store))
+    }
+
+    /// The reducer stopping to listen must not cost a write still queued:
+    /// an import behind an earlier save is written all the same, in order.
+    #[test]
+    fn every_queued_write_is_made_after_the_reducer_stops_listening() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let repo = SlowRepository {
+            written: Arc::clone(&written),
+        };
+        let (persist_tx, persist_rx) = unbounded();
+        let (result_tx, result_rx) = unbounded();
+        let writer = thread::spawn(move || persistence_thread_main(repo, persist_rx, result_tx));
+
+        persist_tx.send(request(10)).unwrap();
+        persist_tx.send(request(20)).unwrap();
+        drop(result_rx);
+        drop(persist_tx);
+        writer.join().unwrap();
+
+        assert_eq!(*written.lock().unwrap(), vec![10, 20]);
+    }
+
+    /// Shutdown waits for the writes handed out before it, not only its own.
+    #[test]
+    fn shutdown_waits_for_writes_already_in_flight() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let repo = SlowRepository {
+            written: Arc::clone(&written),
+        };
+        let (persist_tx, persist_rx) = unbounded();
+        let (result_tx, result_rx) = unbounded();
+        let writer = thread::spawn(move || persistence_thread_main(repo, persist_rx, result_tx));
+
+        let mut state = StateManager::from_store(ProfileStore::default());
+        state.handle_ui_command(UiCommand::SetPruneAfterDays(30));
+        let first = state.flush_persist_request().unwrap();
+        persist_tx.send(first).unwrap();
+        state.handle_ui_command(UiCommand::SetPruneAfterDays(60));
+
+        flush_synchronously(&mut state, &persist_tx, &result_rx);
+
+        assert_eq!(state.persist_in_flight(), 0);
+        assert_eq!(*written.lock().unwrap(), vec![30, 60]);
+        drop(persist_tx);
+        writer.join().unwrap();
     }
 }

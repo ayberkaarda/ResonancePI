@@ -299,6 +299,7 @@ fn overlay_mode() -> ExitCode {
             theme_mode: handles.initial_theme_mode,
             theme_id: handles.initial_theme_id,
             accent_override: handles.initial_accent_override,
+            protected_files: handles.store_files.clone(),
         },
     );
     handles.shutdown();
