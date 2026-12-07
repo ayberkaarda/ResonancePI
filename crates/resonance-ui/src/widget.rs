@@ -30,7 +30,6 @@
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 
 use crossbeam_channel::Sender;
 use resonance_core::messages::{EndpointId, EndpointState, Snapshot, UiCommand};
@@ -50,17 +49,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, GetWindowRect, KillTimer, LoadCursorW,
-    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW, SetForegroundWindow,
-    SetTimer, ShowWindow, TrackPopupMenuEx, TranslateMessage, UnregisterClassW, IDC_ARROW,
-    MF_STRING, MSG, SW_HIDE, SW_SHOWNA, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_DESTROY,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, ShowWindow,
+    TrackPopupMenuEx, TranslateMessage, UnregisterClassW, IDC_ARROW, MF_STRING, MSG, SW_HIDE,
+    SW_SHOWNA, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::app::lock;
 use crate::hotkey::{self, HotkeyControl};
 use crate::icon::{widget_badge, Canvas};
 use crate::layered::{paint, rgba, work_area, Frame, TextRun};
+use crate::pump::PumpThread;
 use crate::theme::{metrics, Palette, WM_THEME_CHANGED};
 use crate::{wake, SharedSettings, UiSignal, Waker};
 
@@ -334,11 +334,11 @@ fn command(context: &Context, command: UiCommand) {
 /// A running corner widget. Dropping it stops the thread, which destroys the
 /// window and takes the icon off the screen.
 pub(crate) struct Widget {
-    thread_id: u32,
+    /// The widget's thread; dropping it stops the thread.
+    pump: PumpThread,
     /// The window, as a raw handle, for the toast to sit next to. Only ever
     /// read from other threads, never used to change the window.
     window: isize,
-    handle: Option<JoinHandle<()>>,
 }
 
 impl Widget {
@@ -359,32 +359,9 @@ impl Widget {
     }
 
     fn post(&self, message: u32) {
-        // SAFETY: Posting to the widget thread's message queue. The id was
-        // captured on that thread, and that thread is joined only in `drop`,
-        // which takes `&mut self` and so cannot overlap with this call; the id
-        // therefore cannot have been recycled. No pointer crosses the call.
-        let posted = unsafe { PostThreadMessageW(self.thread_id, message, WPARAM(0), LPARAM(0)) };
-
-        if posted.is_err() {
-            tracing::warn!(message, "could not signal the widget thread");
-        }
-    }
-}
-
-impl Drop for Widget {
-    fn drop(&mut self) {
-        // SAFETY: Posting WM_QUIT to the widget thread's queue. The id was
-        // captured on that thread and the thread is still alive because we are
-        // about to join it, so the id cannot have been recycled yet.
-        let posted = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
-
-        if posted.is_err() {
-            tracing::warn!("could not signal the widget thread to stop");
-        }
-
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        // A failure is logged by the pump; the widget simply keeps the state
+        // it had, and the next show or hide tries again.
+        self.pump.post(message);
     }
 }
 
@@ -410,10 +387,14 @@ pub(crate) fn spawn(widget: WidgetContext) -> Result<Widget, String> {
     } = widget;
     let visible = shared.widget_visible.load(Ordering::Relaxed);
     let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<(u32, isize), String>>(1);
+    let (exit_tx, exit_rx) = crossbeam_channel::bounded::<()>(0);
 
     let handle = std::thread::Builder::new()
         .name("resonance-widget".into())
         .spawn(move || {
+            // Held for the thread's whole life; its drop tells the pump the
+            // thread has ended.
+            let _exit = exit_tx;
             // SAFETY: GetCurrentThreadId reads the calling thread's own id and
             // cannot fail or touch memory we own.
             let thread_id = unsafe { GetCurrentThreadId() };
@@ -465,9 +446,8 @@ pub(crate) fn spawn(widget: WidgetContext) -> Result<Widget, String> {
 
     match ready_rx.recv() {
         Ok(Ok((thread_id, window))) => Ok(Widget {
-            thread_id,
+            pump: PumpThread::new(thread_id, handle, exit_rx, "widget"),
             window,
-            handle: Some(handle),
         }),
         Ok(Err(err)) => {
             let _ = handle.join();
