@@ -94,6 +94,15 @@ impl JsonFileRepository {
         sibling_with_suffix(&self.path, BAK_SUFFIX)
     }
 
+    /// Every file this repository writes: the store, its backup and its
+    /// staging file. Nothing else may write over them.
+    pub fn own_files(&self) -> Vec<PathBuf> {
+        [Ok(self.path.clone()), self.backup_path(), self.temp_path()]
+            .into_iter()
+            .filter_map(Result::ok)
+            .collect()
+    }
+
     /// Path of the staging file (`<store file>.tmp`).
     fn temp_path(&self) -> Result<PathBuf, RepoError> {
         sibling_with_suffix(&self.path, TMP_SUFFIX)

@@ -9,6 +9,7 @@ license.workspace = true
 resonance-core = { path = "../resonance-core", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+# The reply channels of the profile transfer commands.
+crossbeam-channel = "0.5"
 
 [dev-dependencies]
-crossbeam-channel = "0.5"
