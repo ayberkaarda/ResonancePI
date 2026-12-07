@@ -370,7 +370,7 @@ impl OverlayState {
             }
         }
 
-        if let Some(default) = snapshot.default_for(self.flow) {
+        if let Some(default) = snapshot.default_holder(self.flow) {
             if devices.iter().any(|e| &e.id == default) {
                 return Some(default.clone());
             }
@@ -1819,7 +1819,9 @@ fn draw_device_tabs(
     let available = panel.width() - 20.0;
     let flow = state.flow;
     let devices = snapshot.devices(flow);
-    let is_default = |endpoint: &EndpointView| snapshot.default_for(flow) == Some(&endpoint.id);
+    // The device holding the roles a switch changes, so the mark and the
+    // device line always name the same device.
+    let is_default = |endpoint: &EndpointView| snapshot.default_holder(flow) == Some(&endpoint.id);
 
     let labels: Vec<String> = devices.iter().map(|e| tab_label(e, devices)).collect();
     let widths: Vec<f32> = devices
@@ -1984,7 +1986,7 @@ fn draw_device_line(
     let is_default = if snapshot.switching_available {
         snapshot.holds_roles(flow, &endpoint.id)
     } else {
-        snapshot.default_for(flow) == Some(&endpoint.id)
+        snapshot.default_holder(flow) == Some(&endpoint.id)
     };
     let y = rect.center().y;
 
@@ -6722,6 +6724,35 @@ mod tests {
         s.set_flow(DataFlow::Render);
         ui.frame(&mut s, Vec::new());
         assert!(!drawn_texts(&mut ui, &mut s).contains(&"Default output".to_owned()));
+    }
+
+    /// With calls the only role a switch changes, the panel opens on the
+    /// microphone that holds them, marks it, and its line says it is the
+    /// default; the multimedia default is just another microphone.
+    #[test]
+    fn the_mark_and_the_line_agree_on_the_default_input() {
+        let (mut s, _rx) = state_with_channel();
+        let mut snap = input_snapshot();
+        snap.switch_roles = resonance_core::messages::RoleSet {
+            console: false,
+            multimedia: false,
+            communications: true,
+        };
+        snap.capture_role_defaults = all_roles(Some("m1"));
+        snap.capture_role_defaults.communications = Some(Arc::from("m2"));
+        s.set_snapshot(snap);
+        s.set_flow(DataFlow::Capture);
+        let snapshot = s.snapshot.clone().unwrap();
+        assert_eq!(s.resolved_selection(&snapshot).as_deref(), Some("m2"));
+
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        assert!(drawn_texts(&mut ui, &mut s).contains(&"Default input".to_owned()));
+        s.select(Arc::from("m1"));
+        ui.frame(&mut s, Vec::new());
+        let texts = drawn_texts(&mut ui, &mut s);
+        assert!(!texts.contains(&"Default input".to_owned()), "{texts:?}");
+        assert!(texts.contains(&"Make default".to_owned()), "{texts:?}");
     }
 
     /// No microphone at all says so rather than showing an empty list.

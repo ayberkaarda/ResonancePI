@@ -326,6 +326,11 @@ pub(crate) fn problem_text(problem: ImportProblem) -> String {
     match problem {
         ImportProblem::NotJson => "This file is not valid JSON.".to_owned(),
         ImportProblem::WrongFormat => "This is not a Resonance profile file.".to_owned(),
+        // A version number that could not be read at all is reported as
+        // the largest one; there is no format number worth showing.
+        ImportProblem::UnsupportedVersion(u32::MAX) => {
+            "This file needs a newer Resonance.".to_owned()
+        }
         ImportProblem::UnsupportedVersion(version) => {
             format!("This file needs a newer Resonance (format {version}).")
         }
@@ -541,6 +546,20 @@ pub(crate) fn cleanup_step(days: u32, up: bool) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A version that names a format says which; one that could not be
+    /// read says only that a newer Resonance is needed.
+    #[test]
+    fn an_unreadable_version_is_not_shown_as_a_number() {
+        assert_eq!(
+            problem_text(ImportProblem::UnsupportedVersion(2)),
+            "This file needs a newer Resonance (format 2)."
+        );
+        assert_eq!(
+            problem_text(ImportProblem::UnsupportedVersion(u32::MAX)),
+            "This file needs a newer Resonance."
+        );
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir =

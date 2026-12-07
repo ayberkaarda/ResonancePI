@@ -926,7 +926,20 @@ impl Snapshot {
     /// role configured, the multimedia default. This is where "next device"
     /// moves on from, whichever roles are configured.
     pub fn switch_holder(&self) -> Option<&EndpointId> {
+        self.default_holder(DataFlow::Render)
+    }
+
+    /// The device of `flow` that holds the roles a switch changes, the way
+    /// [`Snapshot::switch_holder`] picks it: the default for the first
+    /// configured role Windows has reported, multimedia first, else the
+    /// multimedia default. This is the device a panel marks as the default,
+    /// so the mark and the device line never name two different devices.
+    pub fn default_holder(&self, flow: DataFlow) -> Option<&EndpointId> {
         let roles = self.switch_roles;
+        let defaults = match flow {
+            DataFlow::Render => &self.role_defaults,
+            DataFlow::Capture => &self.capture_role_defaults,
+        };
         [
             (roles.multimedia, Role::Multimedia),
             (roles.console, Role::Console),
@@ -934,8 +947,8 @@ impl Snapshot {
         ]
         .into_iter()
         .filter(|(selected, _)| *selected)
-        .find_map(|(_, role)| self.role_defaults.get(role))
-        .or(self.default_endpoint.as_ref())
+        .find_map(|(_, role)| defaults.get(role))
+        .or(self.default_for(flow))
     }
 
     /// The device the "next device" shortcut moves to from the default. See
@@ -1279,6 +1292,19 @@ mod tests {
             "the multimedia default"
         );
         assert!(!snap.holds_roles(DataFlow::Capture, &Arc::from("n")));
+        assert_eq!(snap.default_holder(DataFlow::Capture), Some(&m));
+
+        // With calls the only role a switch changes, the device holding
+        // them is the one marked, and the one that holds the roles.
+        snap.switch_roles = RoleSet {
+            console: false,
+            multimedia: false,
+            communications: true,
+        };
+        let n: EndpointId = Arc::from("n");
+        assert_eq!(snap.default_holder(DataFlow::Capture), Some(&n));
+        assert!(snap.holds_roles(DataFlow::Capture, &n));
+        assert!(!snap.holds_roles(DataFlow::Capture, &m));
     }
 
     /// Recording devices are a list of their own, with their own default,
