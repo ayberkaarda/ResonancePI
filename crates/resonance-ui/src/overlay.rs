@@ -74,6 +74,11 @@ const SHORTCUTS_UNREACHABLE: &str = "Could not update the shortcuts. Try again."
 /// Shown under "Play on" when per-app output cannot be set from here.
 const ROUTING_UNAVAILABLE: &str = "Not available on this version of Windows.";
 
+/// What the disabled "Play on" choice reads while routing is unavailable.
+/// Not "Default": Windows may still hold an output chosen earlier, and this
+/// application cannot tell.
+const ROUTING_UNKNOWN: &str = "Unavailable";
+
 /// How long the recorder listens before it gives up and takes the shortcuts
 /// back.
 const RECORDING_TIMEOUT: Duration = Duration::from_secs(10);
@@ -105,6 +110,18 @@ enum View {
 struct Notice {
     action: ShortcutAction,
     text: String,
+}
+
+/// A row that can show its rules: a live session, keyed by its own instance
+/// so two sessions of one program open their own cards, or a saved level of
+/// an application that is not playing.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum RulesRow {
+    Session(SessionInstanceId),
+    Saved {
+        endpoint: EndpointId,
+        process: ProcessKey,
+    },
 }
 
 /// Presentation state that survives the overlay window being destroyed and
@@ -139,9 +156,8 @@ pub(crate) struct OverlayState {
     focus_theme_row: bool,
     /// The same, for the shortcuts view and its row.
     focus_shortcuts_row: bool,
-    /// The application row whose rules are open, by device and process. One
-    /// at a time.
-    rules_open: Option<(EndpointId, ProcessKey)>,
+    /// The row whose rules are open. One at a time.
+    rules_open: Option<RulesRow>,
     /// Whether the open rules show the list of outputs to play on.
     output_list_open: bool,
 }
@@ -452,19 +468,45 @@ impl OverlayState {
     }
 
     /// Opens one row's rules, or closes them if they are the ones open.
-    fn toggle_rules(&mut self, endpoint: &EndpointId, process: &ProcessKey) {
-        let open = self
-            .rules_open
-            .as_ref()
-            .is_some_and(|(e, p)| e == endpoint && p == process);
-        self.rules_open = (!open).then(|| (endpoint.clone(), process.clone()));
+    fn toggle_rules(&mut self, row: RulesRow) {
+        let open = self.rules_open.as_ref() == Some(&row);
+        self.rules_open = (!open).then_some(row);
         self.output_list_open = false;
     }
 
-    fn rules_are_open(&self, endpoint: &EndpointId, process: &ProcessKey) -> bool {
-        self.rules_open
-            .as_ref()
-            .is_some_and(|(e, p)| e == endpoint && p == process)
+    fn rules_are_open(&self, row: &RulesRow) -> bool {
+        self.rules_open.as_ref() == Some(row)
+    }
+
+    /// Closes the rules card if its row is no longer on screen: the session
+    /// ended, the saved level went or started playing, or another device's
+    /// tab is showing. Otherwise Escape would close a card nobody can see.
+    fn prune_rules(&mut self) {
+        let Some(row) = &self.rules_open else {
+            return;
+        };
+        let shown = self.snapshot.as_ref().is_some_and(|snapshot| {
+            let Some(selected) = self.resolved_selection(snapshot) else {
+                return false;
+            };
+            match row {
+                RulesRow::Session(instance) => snapshot.live_sessions.iter().any(|s| {
+                    &s.instance == instance && s.endpoint == selected && has_stable_name(&s.process)
+                }),
+                RulesRow::Saved { endpoint, process } => {
+                    *endpoint == selected
+                        && is_saved(snapshot, endpoint, process)
+                        && !snapshot
+                            .live_sessions
+                            .iter()
+                            .any(|s| &s.endpoint == endpoint && &s.process == process)
+                }
+            }
+        });
+        if !shown {
+            self.rules_open = None;
+            self.output_list_open = false;
+        }
     }
 
     fn send(&self, command: UiCommand) {
@@ -688,6 +730,7 @@ fn handle_escape(ui: &Ui, state: &mut OverlayState) {
         return;
     }
 
+    state.prune_rules();
     match state.view {
         View::Appearance => {
             state.view = View::Settings;
@@ -1400,6 +1443,7 @@ fn draw_apps_view(
 
     draw_device_tabs(ui, state, palette, &snapshot, &selected, panel, y);
     y += metrics::DEVICE_TAB;
+    state.prune_rules();
 
     let device_line = Rect::from_min_size(
         pos2(panel.left(), y),
@@ -1419,7 +1463,7 @@ fn draw_apps_view(
         .collect();
 
     if sessions.is_empty() {
-        draw_empty_state(ui, state, palette, list, &label, &saved_here);
+        draw_empty_state(ui, state, palette, &snapshot, list, (&label, &saved_here));
     } else {
         let offline = offline_saved(&snapshot, &selected, &sessions);
         let rows = SessionRows {
@@ -1835,7 +1879,7 @@ fn draw_session_list(
                     draw_left(ui.painter(), heading, rect.left() + 14.0, rect.center().y);
                     ui.spacing_mut().item_spacing.y = 2.0;
                     for entry in rows.offline {
-                        draw_saved_row(ui, state, palette, entry);
+                        draw_saved_row(ui, state, palette, rows.snapshot, entry);
                     }
                 }
             });
@@ -1931,7 +1975,8 @@ fn draw_session_row(
     let mark = saved_mark(&session.process, saved);
     // Only a named program gets rules: a pid is not an identity.
     let has_rules = mark != SavedMark::NoStableName;
-    let rules_open = has_rules && state.rules_are_open(endpoint, &session.process);
+    let row_key = RulesRow::Session(session.instance.clone());
+    let rules_open = has_rules && state.rules_are_open(&row_key);
     let card_height = if rules_open {
         rules_card_height(row.snapshot, state.output_list_open) + RULES_CARD_GAP
     } else {
@@ -2004,7 +2049,7 @@ fn draw_session_row(
         right = rules_rect.left() - metrics::SPACE_ICON_GAP;
         let label = format!("Rules for {name}");
         if rules_button(ui, palette, rules_rect, (id, "rules"), &label, rules_open).clicked() {
-            state.toggle_rules(endpoint, &session.process);
+            state.toggle_rules(row_key.clone());
         }
     }
 
@@ -2135,6 +2180,7 @@ fn draw_session_row(
             endpoint,
             process: &session.process,
             locked,
+            salt: ui.id().with(("rules", &row_key)),
         };
         draw_rules_card(ui, state, palette, &rules, card);
     }
@@ -2191,6 +2237,8 @@ struct RulesCard<'a> {
     endpoint: &'a EndpointId,
     process: &'a ProcessKey,
     locked: bool,
+    /// Unique to the row, so two cards never share a control's id.
+    salt: egui::Id,
 }
 
 /// The rules of one application on one device: "Lock volume", and "Play on"
@@ -2212,7 +2260,7 @@ fn draw_rules_card(
     );
     let left = card.left() + metrics::SPACE_CARD_PAD;
     let right = card.right() - 10.0;
-    let id = ("rules", rules.endpoint.as_ref(), rules.process.as_ref());
+    let id = rules.salt;
 
     // Lock volume.
     let lock_y = card.top() + RULES_LINE / 2.0;
@@ -2277,7 +2325,7 @@ fn draw_rules_card(
     let shown = if available {
         current_label.as_str()
     } else {
-        "Default"
+        ROUTING_UNKNOWN
     };
     let label_ink = if available {
         palette.ink_primary
@@ -2583,9 +2631,9 @@ fn draw_empty_state(
     ui: &mut Ui,
     state: &mut OverlayState,
     palette: &Palette,
+    snapshot: &Snapshot,
     list: Rect,
-    device: &str,
-    saved: &[&SavedEntryView],
+    (device, saved): (&str, &[&SavedEntryView]),
 ) {
     let center_x = list.center().x;
     let circle_center = pos2(center_x, list.top() + 22.0 + 26.0);
@@ -2657,64 +2705,83 @@ fn draw_empty_state(
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for entry in saved {
-                    draw_saved_row(ui, state, palette, entry);
+                    draw_saved_row(ui, state, palette, snapshot, entry);
                 }
             });
     });
 }
 
+/// A saved level of an application that is not playing on the device: its
+/// name, lock, level, rules and forget; and its rules card while it is open,
+/// so a lock or an output can be changed before the application plays again.
 fn draw_saved_row(
     ui: &mut Ui,
     state: &mut OverlayState,
     palette: &Palette,
+    snapshot: &Snapshot,
     entry: &SavedEntryView,
 ) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-    if !ui.is_rect_visible(rect) {
+    let row_key = RulesRow::Saved {
+        endpoint: entry.endpoint.clone(),
+        process: entry.process.clone(),
+    };
+    let rules_open = state.rules_are_open(&row_key);
+    let card_height = if rules_open {
+        rules_card_height(snapshot, state.output_list_open) + RULES_CARD_GAP
+    } else {
+        0.0
+    };
+    let (full, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), SAVED_ROW + card_height),
+        Sense::hover(),
+    );
+    if !ui.is_rect_visible(full) {
         return;
+    }
+    let rect = Rect::from_min_size(full.min, vec2(full.width(), SAVED_ROW));
+    if rules_open {
+        ui.painter().rect_filled(
+            full,
+            CornerRadius::same(metrics::RADIUS_CARD),
+            palette.fill_hover,
+        );
     }
     let y = rect.center().y;
     let name = display_name(&entry.process);
+    let id = ("saved", entry.endpoint.as_ref(), entry.process.as_ref());
 
     let tile = Rect::from_min_size(pos2(rect.left() + 4.0, y - 8.0), Vec2::splat(16.0));
     paint_app_icon(ui, palette, tile, None, &name);
 
-    let forget = Rect::from_min_size(
-        pos2(
-            rect.right() - 4.0 - metrics::ROW_BUTTON,
-            y - metrics::ROW_BUTTON / 2.0,
-        ),
-        Vec2::splat(metrics::ROW_BUTTON),
-    );
-    if forget_button(
-        ui,
-        palette,
-        forget,
-        ("saved", entry.process.as_ref()),
-        false,
-    )
-    .clicked()
-    {
+    let button = |right: f32| {
+        Rect::from_min_size(
+            pos2(right - metrics::ROW_BUTTON, y - metrics::ROW_BUTTON / 2.0),
+            Vec2::splat(metrics::ROW_BUTTON),
+        )
+    };
+    let forget = button(rect.right() - 4.0);
+    if forget_button(ui, palette, forget, (id, "forget"), false).clicked() {
         state.send(UiCommand::ForgetProfileEntry {
             endpoint: entry.endpoint.clone(),
             process: entry.process.clone(),
         });
     }
+    let rules_rect = button(forget.left() - metrics::SPACE_ICON_GAP);
+    let label = format!("Rules for {name}");
+    if rules_button(ui, palette, rules_rect, (id, "rules"), &label, rules_open).clicked() {
+        state.toggle_rules(row_key.clone());
+    }
 
     let readout = level_readout(ui, palette, entry.volume, entry.muted);
-    let mut readout_rect = draw_right(ui.painter(), readout, forget.left() - 8.0, y);
+    let mut readout_rect = draw_right(ui.painter(), readout, rules_rect.left() - 8.0, y);
     if entry.locked {
         let glyph = square(
             pos2(readout_rect.left() - 6.0 - LOCK_GLYPH / 2.0, y),
             LOCK_GLYPH,
         );
         paint_lock(ui.painter(), glyph, palette.ink_secondary);
-        ui.interact(
-            glyph,
-            ui.id().with(("saved-locked", entry.process.as_ref())),
-            Sense::hover(),
-        )
-        .on_hover_text("Level locked: changes from other apps are undone");
+        ui.interact(glyph, ui.id().with((id, "locked")), Sense::hover())
+            .on_hover_text("Level locked: changes from other apps are undone");
         readout_rect = readout_rect.union(glyph);
     }
 
@@ -2727,7 +2794,25 @@ fn draw_saved_row(
         readout_rect.left() - 8.0 - name_left,
     );
     draw_left(ui.painter(), text, name_left, y);
+
+    if rules_open {
+        let card = Rect::from_min_max(
+            pos2(name_left - 8.0, rect.bottom()),
+            pos2(rect.right() - 4.0, full.bottom() - RULES_CARD_GAP),
+        );
+        let rules = RulesCard {
+            snapshot,
+            endpoint: &entry.endpoint,
+            process: &entry.process,
+            locked: entry.locked,
+            salt: ui.id().with(("rules", &row_key)),
+        };
+        draw_rules_card(ui, state, palette, &rules, card);
+    }
 }
+
+/// Height of a saved level's row, without its rules.
+const SAVED_ROW: f32 = 30.0;
 
 fn draw_footer(ui: &Ui, palette: &Palette, rect: Rect, left: &str, right: &str, rule: bool) {
     let painter = ui.painter();
@@ -5456,9 +5541,11 @@ mod tests {
             muted: false,
             locked,
         };
+        // VLC is saved, locked, and not playing.
         snap.saved = Arc::from(vec![
             saved("discord.exe", 0.8, false),
             saved("spotify.exe", 0.42, true),
+            saved("vlc.exe", 0.3, true),
         ]);
         snap.routing_available = routing;
         if routing {
@@ -5493,8 +5580,11 @@ mod tests {
 
         assert!(ui.tab_to(&mut s, "Rules for Discord"));
         ui.press(&mut s, egui::Key::Enter);
-        let (endpoint, process) = s.rules_open.clone().expect("the rules opened");
-        assert_eq!((&*endpoint, &*process), ("a", "discord.exe"));
+        assert_eq!(
+            s.rules_open,
+            Some(RulesRow::Session(Arc::from("s2"))),
+            "Discord's own session opened"
+        );
 
         assert!(ui.tab_to(&mut s, "Lock volume"));
         ui.press(&mut s, egui::Key::Enter);
@@ -5543,7 +5633,7 @@ mod tests {
     fn following_the_default_again_clears_the_preference() {
         let (mut s, rx) = rules_state(true);
         let mut ui = Headless::new();
-        s.toggle_rules(&Arc::from("a"), &Arc::from("spotify.exe"));
+        s.toggle_rules(RulesRow::Session(Arc::from("s1")));
         s.output_list_open = true;
         ui.frame(&mut s, Vec::new());
         assert!(ui.tab_to(&mut s, "Default"));
@@ -5561,7 +5651,7 @@ mod tests {
     fn without_routing_the_output_is_disabled_and_explained() {
         let (mut s, rx) = rules_state(false);
         let mut ui = Headless::new();
-        s.toggle_rules(&Arc::from("a"), &Arc::from("discord.exe"));
+        s.toggle_rules(RulesRow::Session(Arc::from("s2")));
         ui.frame(&mut s, Vec::new());
 
         let texts = drawn_texts(&mut ui, &mut s);
@@ -5619,26 +5709,126 @@ mod tests {
             endpoint: Arc::from("z"),
         }]);
         s.set_snapshot(snap);
-        s.toggle_rules(&Arc::from("a"), &Arc::from("discord.exe"));
+        s.toggle_rules(RulesRow::Session(Arc::from("s2")));
         let mut ui = Headless::new();
         ui.frame(&mut s, Vec::new());
         let texts = drawn_texts(&mut ui, &mut s);
         assert!(texts.iter().any(|text| text == "USB Dock"));
     }
 
+    /// The case the review found: two sessions of one program each open
+    /// their own card, so focus is never shared between two copies.
+    #[test]
+    fn two_sessions_of_one_program_open_their_own_cards() {
+        let (mut s, rx) = state_with_channel();
+        let mut snap = rules_snapshot(true);
+        let mut sessions = snap.live_sessions.to_vec();
+        sessions.push(SessionView {
+            pid: 201,
+            ..session("s5", "discord.exe", "a")
+        });
+        snap.live_sessions = sessions.into();
+        s.set_snapshot(snap);
+        s.toggle_rules(RulesRow::Session(Arc::from("s5")));
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        let texts = drawn_texts(&mut ui, &mut s);
+        assert_eq!(
+            texts.iter().filter(|text| *text == "Lock volume").count(),
+            1,
+            "one card open"
+        );
+        assert!(ui.tab_to(&mut s, "Lock volume"));
+        ui.press(&mut s, egui::Key::Enter);
+        assert_eq!(
+            rx.try_iter()
+                .filter(|command| matches!(command, UiCommand::SetVolumeLock { .. }))
+                .count(),
+            1
+        );
+    }
+
+    /// The case the review found: a routed application that stopped
+    /// playing can still be sent back to the default from its saved row.
+    #[test]
+    fn a_saved_row_that_is_not_playing_has_its_rules_too() {
+        let (mut s, rx) = rules_state(true);
+        let mut snap = rules_snapshot(true);
+        snap.routes = Arc::from(vec![resonance_core::messages::AppRoute {
+            process: Arc::from("vlc.exe"),
+            endpoint: Arc::from("b"),
+        }]);
+        s.set_snapshot(snap);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        assert!(ui.tab_to(&mut s, "Rules for Vlc"));
+        ui.press(&mut s, egui::Key::Enter);
+        assert!(matches!(s.rules_open, Some(RulesRow::Saved { .. })));
+        assert!(ui.tab_to(&mut s, "Play on, Headphones"));
+        ui.press(&mut s, egui::Key::Enter);
+        assert!(ui.tab_to(&mut s, "Default"));
+        ui.press(&mut s, egui::Key::Enter);
+        assert!(rx.try_iter().any(|command| matches!(
+            command,
+            UiCommand::SetPreferredEndpoint { ref process, endpoint: None }
+                if &**process == "vlc.exe"
+        )));
+    }
+
+    /// The case the review found: without routing the panel cannot know
+    /// what Windows holds, so it does not claim "Default".
+    #[test]
+    fn the_unavailable_choice_does_not_claim_default() {
+        let (mut s, _rx) = rules_state(false);
+        s.toggle_rules(RulesRow::Session(Arc::from("s1")));
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        let texts = drawn_texts(&mut ui, &mut s);
+        assert!(texts.iter().any(|text| text == ROUTING_UNKNOWN));
+        assert!(!texts.iter().any(|text| text == "Default"));
+    }
+
+    /// The case the review found: after switching tabs, Escape closed an
+    /// invisible card instead of the panel.
+    #[test]
+    fn a_card_whose_row_is_gone_does_not_swallow_escape() {
+        let (mut s, _rx) = rules_state(true);
+        s.toggle_rules(RulesRow::Session(Arc::from("s1")));
+        s.selected_endpoint = Some(Arc::from("b"));
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        assert!(s.rules_open.is_none(), "closed with its row");
+        ui.press(&mut s, egui::Key::Escape);
+        assert!(s.take_close_request());
+
+        // The same when the session ends while the card is open.
+        let (mut s, _rx) = rules_state(true);
+        s.toggle_rules(RulesRow::Session(Arc::from("s1")));
+        let mut snap = rules_snapshot(true);
+        snap.live_sessions = snap
+            .live_sessions
+            .iter()
+            .filter(|session| &*session.instance != "s1")
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        s.set_snapshot(snap);
+        ui.press(&mut s, egui::Key::Escape);
+        assert!(s.take_close_request());
+    }
+
     #[test]
     fn one_rules_card_is_open_at_a_time() {
         let mut s = state();
-        let a: EndpointId = Arc::from("a");
-        let spotify: ProcessKey = Arc::from("spotify.exe");
-        let discord: ProcessKey = Arc::from("discord.exe");
-        s.toggle_rules(&a, &spotify);
+        let spotify = RulesRow::Session(Arc::from("s1"));
+        let discord = RulesRow::Session(Arc::from("s2"));
+        s.toggle_rules(spotify.clone());
         s.output_list_open = true;
-        s.toggle_rules(&a, &discord);
-        assert!(s.rules_are_open(&a, &discord));
-        assert!(!s.rules_are_open(&a, &spotify));
+        s.toggle_rules(discord.clone());
+        assert!(s.rules_are_open(&discord));
+        assert!(!s.rules_are_open(&spotify));
         assert!(!s.output_list_open);
-        s.toggle_rules(&a, &discord);
+        s.toggle_rules(discord);
         assert!(s.rules_open.is_none());
     }
 
@@ -5683,19 +5873,26 @@ mod tests {
             s.shared.appearance.set_accent(accent);
             s.set_snapshot(rules_snapshot(true));
             let mut preview = Preview::new(&s);
-            let spotify: ProcessKey = Arc::from("spotify.exe");
-            let discord: ProcessKey = Arc::from("discord.exe");
-            let a: EndpointId = Arc::from("a");
 
             let shot = |s: &mut OverlayState, preview: &mut Preview, name: &str| {
                 preview.write(s, backdrop, &dir.join(format!("{name}-{theme_name}.bmp")));
             };
             shot(&mut s, &mut preview, "rules-closed");
-            s.toggle_rules(&a, &spotify);
+            s.toggle_rules(RulesRow::Session(Arc::from("s1")));
             shot(&mut s, &mut preview, "rules-open");
             s.output_list_open = true;
             shot(&mut s, &mut preview, "rules-outputs");
-            s.toggle_rules(&a, &discord);
+            // Only Spotify playing, so VLC's saved row and its card show.
+            let mut quiet = rules_snapshot(true);
+            quiet.live_sessions = quiet.live_sessions[..1].to_vec().into();
+            s.set_snapshot(quiet);
+            s.toggle_rules(RulesRow::Saved {
+                endpoint: Arc::from("a"),
+                process: Arc::from("vlc.exe"),
+            });
+            shot(&mut s, &mut preview, "rules-offline");
+            s.set_snapshot(rules_snapshot(true));
+            s.toggle_rules(RulesRow::Session(Arc::from("s2")));
             s.set_snapshot(rules_snapshot(false));
             shot(&mut s, &mut preview, "rules-unavailable");
         }
