@@ -167,6 +167,20 @@ impl OverlayState {
         }
     }
 
+    /// The sessions the latest snapshot lists, by process id and key.
+    pub(crate) fn live_sessions(&self) -> Vec<(u32, ProcessKey)> {
+        self.snapshot
+            .as_ref()
+            .map(|snapshot| {
+                snapshot
+                    .live_sessions
+                    .iter()
+                    .map(|session| (session.pid, session.process.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub(crate) fn palette(&self) -> &'static Palette {
         self.shared.appearance.palette()
     }
@@ -1548,7 +1562,12 @@ fn draw_session_row(
         pos2(rect.left() + 10.0, line_y - metrics::APP_ICON / 2.0),
         Vec2::splat(metrics::APP_ICON),
     );
-    let texture = icons.icon(session.pid, ui.ctx().pixels_per_point(), metrics::APP_ICON);
+    let texture = icons.icon(
+        session.pid,
+        &session.process,
+        ui.ctx().pixels_per_point(),
+        metrics::APP_ICON,
+    );
     paint_app_icon(ui, palette, icon_rect, texture, &name);
 
     // Right-hand controls, from the edge inwards.
