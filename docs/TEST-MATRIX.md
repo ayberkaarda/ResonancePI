@@ -172,6 +172,28 @@ Windows on both IIDs before it can be called verified.
 | With the factory unavailable, sessions, profiles, the lock and switching keep working and the panel explains | Manual, build without `app-routing` | *pending* |
 | Volume lock against a real application changing its own level (and against the Windows volume mixer) | Manual | *pending* |
 
+## Profiles: export, import and cleanup
+
+Rows marked *passing* are covered by the automated suites; the native file
+dialogs are replaced by a stand-in there and never shown, so everything that
+needs the real dialogs or a real desktop is *pending*.
+
+| Test | Method | Result |
+|---|---|---|
+| An export round-trips the store, with or without settings, including locks and preferred outputs | `profile_transfer::tests`, `manager::tests` | Passing |
+| A preview counts devices, entries, new and replaced against the store and changes nothing | `manager::tests` | Passing |
+| Merge keeps other entries, replace keeps only the file's, settings only when asked and present; the playing application takes its imported level; the write skips the debounce | `manager::tests` | Passing |
+| Imported shortcuts that collide keep the first; an unreadable, foreign, newer or empty file is refused and changes nothing | `manager::tests` | Passing |
+| An app that loses its preferred output in an import is marked for release; an imported preference routes the playing application | `profile_transfer::tests`, `manager::tests` | Passing |
+| A new cleanup age is brought into 7..=365 (zero is off), prunes at once and is written at once; a stored age out of bounds is read into them | `manager::tests`, `store::tests`, `messages::tests` | Passing |
+| Seeing an application again refreshes its time, so a level in daily use is never removed; startup prunes after the bootstrap sessions | `manager::tests` | Passing |
+| Profiles view: reachable and left by keyboard; export path chosen, cancelled or the dialog failing; import preview, merge or replace, settings applied to theme, shortcuts, autostart and widget; refused and unreadable files; cleanup confirmation | `overlay::tests` (headless, dialogs stubbed) | Passing |
+| The Save dialog opens owned by the panel, above it, suggests `resonance-profiles-YYYY-MM-DD.json` for the local date, and writes the file | Manual, release build | *pending* |
+| The Open dialog opens owned by the panel, filters `*.json`, and a picked export shows its preview | Manual, release build | *pending* |
+| The panel keeps drawing while a dialog is open, and closing the panel by its shortcut with a dialog up leaves nothing stuck | Manual, release build | *pending* |
+| An import with settings applies the theme, shortcuts, autostart (registry) and corner icon at once | Manual, release build, `HKCU\...\Run` checked | *pending* |
+| Startup cleanup on a real `profiles.json`: only levels of applications not seen for the chosen age are removed, and `profiles.json.bak` holds the document before it | Manual, release build | *pending* |
+
 ## Known limitations carried into the release
 
 See `README.md`'s "Known limitations" section: `IPolicyConfig` dependency
