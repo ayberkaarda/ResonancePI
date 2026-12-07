@@ -2256,11 +2256,29 @@ fn draw_rules_card(
     let play_y = card.top() + RULES_LINE + 1.0 + RULES_LINE / 2.0;
     let current = rules.snapshot.route_for(rules.process).cloned();
     let choices = output_choices(rules.snapshot);
-    let current_label = current
-        .as_ref()
-        .and_then(|id| choices.iter().find(|(choice, _)| choice == id))
-        .map_or("Default", |(_, label)| label.as_str());
-    let shown = if available { current_label } else { "Default" };
+    // A preferred device that is unplugged keeps its name here, so the
+    // choice does not read as "Default" while it waits for the device.
+    let current_label = current.as_ref().map_or_else(
+        || "Default".to_owned(),
+        |id| {
+            choices
+                .iter()
+                .find(|(choice, _)| choice == id)
+                .map(|(_, label)| label.clone())
+                .or_else(|| {
+                    rules
+                        .snapshot
+                        .endpoint_name(id)
+                        .map(|name| base_name(&name).to_owned())
+                })
+                .unwrap_or_else(|| "Default".to_owned())
+        },
+    );
+    let shown = if available {
+        current_label.as_str()
+    } else {
+        "Default"
+    };
     let label_ink = if available {
         palette.ink_primary
     } else {
@@ -5582,6 +5600,30 @@ mod tests {
         let snap = rules_snapshot(true);
         assert!(snap.is_locked(&Arc::from("a"), "spotify.exe"));
         assert!(!snap.is_locked(&Arc::from("a"), "discord.exe"));
+    }
+
+    #[test]
+    fn a_preferred_device_that_is_unplugged_is_still_named() {
+        let (mut s, _rx) = state_with_channel();
+        let mut snap = rules_snapshot(true);
+        let mut known = snap.endpoints.to_vec();
+        known.push(EndpointView {
+            id: Arc::from("z"),
+            friendly_name: Arc::from("USB Dock (USB Audio Device)"),
+            state: EndpointState::NotPresent,
+            flow: Some(resonance_core::messages::DataFlow::Render),
+        });
+        snap.known_endpoints = known.into();
+        snap.routes = Arc::from(vec![resonance_core::messages::AppRoute {
+            process: Arc::from("discord.exe"),
+            endpoint: Arc::from("z"),
+        }]);
+        s.set_snapshot(snap);
+        s.toggle_rules(&Arc::from("a"), &Arc::from("discord.exe"));
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        let texts = drawn_texts(&mut ui, &mut s);
+        assert!(texts.iter().any(|text| text == "USB Dock"));
     }
 
     #[test]
