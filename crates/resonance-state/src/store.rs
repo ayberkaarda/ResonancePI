@@ -26,6 +26,8 @@
 //! - `ThemeId` (`Settings::theme_id`) and `AccentId`
 //!   (`Settings::accent_override`): the same again, encoded as lower-case
 //!   names by [`theme_id`] and [`accent_override`].
+//! - `DataFlow` (`EndpointProfile::flow`): encoded as `"render"` or
+//!   `"capture"` by [`data_flow`].
 //! - `DeviceHotkey` (`Settings::device_hotkeys`) and the optional
 //!   `Settings::cycle_hotkey`: built from `HotkeyConfig`, so [`device_hotkeys`]
 //!   and [`cycle_hotkey`] reuse the [`hotkey_config`] shape.
@@ -34,8 +36,8 @@
 //! cannot be read is dropped on its own and never rejects the document.
 
 use resonance_core::messages::{
-    AccentId, DeviceHotkey, EndpointId, HotkeyConfig, ProcessKey, RoleSet, ShortcutSet, ThemeId,
-    ThemeMode,
+    AccentId, DataFlow, DeviceHotkey, EndpointId, HotkeyConfig, ProcessKey, RoleSet, ShortcutSet,
+    ThemeId, ThemeMode,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -47,7 +49,14 @@ use std::time::SystemTime;
 /// playing on the device or its level last set. A store of version 1 only
 /// knew the latter; it is brought forward when it is loaded (see
 /// `StateManager::from_store`).
-pub const SCHEMA_VERSION: u32 = 2;
+///
+/// 3: every device carries its flow (`EndpointProfile::flow`), since levels
+/// are saved for recording devices too. A store of version 2 or older only
+/// ever held playback devices, and its devices read as such.
+pub const SCHEMA_VERSION: u32 = 3;
+
+/// The first schema version whose entry times mean "last seen".
+pub const SEEN_SCHEMA_VERSION: u32 = 2;
 
 /// Authoritative on-disk state, persisted as a whole on every write.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -101,10 +110,27 @@ impl AppRules {
     }
 }
 
+/// What is remembered of one device: its name, when it was last seen, and
+/// the level of each application on it.
+///
+/// The map key is the endpoint id, and Windows gives a playback device and
+/// a recording device different ids even when they are one physical headset,
+/// so an application's level on its microphone and its level on its output
+/// are two entries that never touch. `flow` records which of the two the
+/// device is, so a device that is not present can still be told apart.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EndpointProfile {
     /// Display only; the endpoint id is the map key.
     pub friendly_name: String,
+    /// Playback or recording. Absent from documents written before recording
+    /// devices were supported, which only ever held playback devices; read
+    /// leniently, so anything but `"capture"` is playback.
+    #[serde(
+        default,
+        serialize_with = "data_flow::serialize",
+        deserialize_with = "lenient::flow"
+    )]
+    pub flow: DataFlow,
     #[serde(with = "unix_time")]
     pub last_seen: SystemTime,
     pub sessions: HashMap<ProcessKey, SessionEntry>,
@@ -368,6 +394,26 @@ mod role_set {
     }
 }
 
+/// `DataFlow` <-> `"render"` or `"capture"` for serde.
+mod data_flow {
+    use resonance_core::messages::DataFlow;
+    use serde::Serializer;
+
+    pub(super) fn name(flow: DataFlow) -> &'static str {
+        match flow {
+            DataFlow::Render => "render",
+            DataFlow::Capture => "capture",
+        }
+    }
+
+    pub fn serialize<S>(flow: &DataFlow, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(name(*flow))
+    }
+}
+
 /// `HotkeyConfig` <-> its five public fields for serde.
 ///
 /// `resonance_core::messages::HotkeyConfig` does not derive `Serialize`/
@@ -608,8 +654,8 @@ mod accent_override {
 /// cost the user the saved profiles stored beside it.
 mod lenient {
     use resonance_core::messages::{
-        clamp_prune_days, has_stable_identity, AccentId, DeviceHotkey, EndpointId, HotkeyConfig,
-        ProcessKey, RoleSet, ThemeId, ThemeMode,
+        clamp_prune_days, has_stable_identity, AccentId, DataFlow, DeviceHotkey, EndpointId,
+        HotkeyConfig, ProcessKey, RoleSet, ThemeId, ThemeMode,
     };
     use serde::{Deserialize, Deserializer};
     use serde_json::Value;
@@ -700,6 +746,21 @@ mod lenient {
         read(d, super::accent_override::deserialize, || None)
     }
 
+    /// A device's flow: `"capture"` is a recording device; anything else,
+    /// a value of the wrong type included, reads as playback, which is what
+    /// every device stored before the flow existed was.
+    pub fn flow<'de, D: Deserializer<'de>>(d: D) -> Result<DataFlow, D::Error> {
+        let read_flow = |value: Value| -> Result<DataFlow, serde_json::Error> {
+            let name = String::deserialize(value)?;
+            Ok(if name == super::data_flow::name(DataFlow::Capture) {
+                DataFlow::Capture
+            } else {
+                DataFlow::Render
+            })
+        };
+        read(d, read_flow, DataFlow::default)
+    }
+
     /// A rule's on/off flag: anything but a boolean reads as off.
     pub fn flag<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
         read(d, bool::deserialize, || false)
@@ -748,9 +809,65 @@ mod tests {
     fn profile_store_default_has_the_current_schema_version() {
         let store = ProfileStore::default();
         assert_eq!(store.schema_version, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 2);
+        assert_eq!(SCHEMA_VERSION, 3);
         assert!(store.endpoints.is_empty());
         assert_eq!(store.settings, Settings::default());
+    }
+
+    /// A device's flow is written by name and read back; a document from
+    /// before the flow existed, or one holding something unusable there,
+    /// reads as a playback device and keeps its entries.
+    #[test]
+    fn a_device_flow_round_trips_and_defaults_to_playback() {
+        let profile = |flow| EndpointProfile {
+            friendly_name: "Microphone".to_string(),
+            flow,
+            last_seen: SystemTime::UNIX_EPOCH,
+            sessions: HashMap::new(),
+        };
+        for flow in [DataFlow::Render, DataFlow::Capture] {
+            let json = serde_json::to_value(profile(flow)).expect("serialize");
+            assert_eq!(
+                json["flow"],
+                match flow {
+                    DataFlow::Render => "render",
+                    DataFlow::Capture => "capture",
+                }
+            );
+            let decoded: EndpointProfile = serde_json::from_value(json).expect("deserialize");
+            assert_eq!(decoded.flow, flow);
+        }
+
+        for (stored, read) in [
+            (None, DataFlow::Render),
+            (Some(r#""capture""#), DataFlow::Capture),
+            (Some(r#""render""#), DataFlow::Render),
+            (Some(r#""Capture""#), DataFlow::Render),
+            (Some(r#""loopback""#), DataFlow::Render),
+            (Some("null"), DataFlow::Render),
+            (Some("1"), DataFlow::Render),
+            (Some("{}"), DataFlow::Render),
+        ] {
+            let flow = stored.map_or(String::new(), |value| format!(r#""flow": {value},"#));
+            let json = format!(
+                r#"{{
+                    "friendly_name": "Microphone",
+                    {flow}
+                    "last_seen": {{ "secs": 1726000000, "nanos": 0 }},
+                    "sessions": {{
+                        "obs64.exe": {{
+                            "volume": 0.6,
+                            "muted": false,
+                            "updated_at": {{ "secs": 1726000000, "nanos": 0 }}
+                        }}
+                    }}
+                }}"#
+            );
+            let decoded: EndpointProfile = serde_json::from_str(&json)
+                .unwrap_or_else(|err| panic!("flow {stored:?} rejected the device: {err}"));
+            assert_eq!(decoded.flow, read, "flow {stored:?}");
+            assert_eq!(decoded.sessions.len(), 1, "flow {stored:?}: entry kept");
+        }
     }
 
     #[test]
@@ -1431,6 +1548,7 @@ mod tests {
             EndpointId::from("{endpoint-guid}"),
             EndpointProfile {
                 friendly_name: "Speakers".to_string(),
+                flow: DataFlow::Render,
                 last_seen: SystemTime::now(),
                 sessions,
             },

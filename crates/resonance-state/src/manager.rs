@@ -31,7 +31,9 @@
 use crate::profile_transfer::{self, ImportError, ImportPreview, MergeMode};
 use crate::repository::{ProfileRepository, RepoError};
 use crate::rules::{LockGuard, Reapply, RuleNotice, LOCK_COOLDOWN, LOCK_TOLERANCE};
-use crate::store::{EndpointProfile, ProfileStore, SessionEntry, Settings, SCHEMA_VERSION};
+use crate::store::{
+    EndpointProfile, ProfileStore, SessionEntry, Settings, SCHEMA_VERSION, SEEN_SCHEMA_VERSION,
+};
 use crossbeam_channel::Sender;
 use resonance_core::messages::{
     clamp_prune_days, has_stable_identity, AppRoute, AudioEvent, CoreCommand, DataFlow, EndpointId,
@@ -244,16 +246,22 @@ impl StateManager {
     /// first of each, so nothing downstream ever sees two shortcuts competing
     /// for one combination.
     ///
-    /// A store written before entry times meant "last seen" (an older schema
-    /// version) only knows when each level was last set. Every entry is
-    /// counted as seen now instead, and nothing is pruned in this run, so the
-    /// first start of this version never removes a level in daily use.
+    /// A store written before entry times meant "last seen" (schema 1) only
+    /// knows when each level was last set. Every entry is counted as seen
+    /// now instead, and nothing is pruned in this run, so the first start of
+    /// this version never removes a level in daily use.
+    ///
+    /// A store written before recording devices were supported (schema 2 or
+    /// older) only ever held playback devices: each of its devices is one.
+    ///
+    /// A store brought forward is written back at the current version.
     pub fn from_store(mut store: ProfileStore) -> Self {
         let mut shortcuts = store.settings.shortcuts();
         if shortcuts.drop_conflicts() {
             store.settings.set_shortcuts(shortcuts);
         }
-        let upgraded = store.schema_version < SCHEMA_VERSION;
+        let version = store.schema_version;
+        let upgraded = version < SEEN_SCHEMA_VERSION;
         if upgraded {
             let now = SystemTime::now();
             for entry in store
@@ -262,6 +270,11 @@ impl StateManager {
                 .flat_map(|profile| profile.sessions.values_mut())
             {
                 entry.updated_at = now;
+            }
+        }
+        if version < SCHEMA_VERSION {
+            for profile in store.endpoints.values_mut() {
+                profile.flow = DataFlow::Render;
             }
             store.schema_version = SCHEMA_VERSION;
         }
@@ -296,7 +309,7 @@ impl StateManager {
             imported_settings: None,
             settings_sequence: 0,
         };
-        if upgraded {
+        if version < SCHEMA_VERSION {
             manager.mark_dirty();
         }
         manager
@@ -2014,6 +2027,7 @@ impl StateManager {
             .entry(endpoint.clone())
             .or_insert_with(|| EndpointProfile {
                 friendly_name: String::new(),
+                flow: DataFlow::Render,
                 last_seen: now,
                 sessions: HashMap::new(),
             });
@@ -3155,6 +3169,7 @@ mod tests {
             id(HEADPHONES),
             EndpointProfile {
                 friendly_name: "Headphones".to_owned(),
+                flow: DataFlow::Render,
                 last_seen: SystemTime::now(),
                 sessions,
             },
@@ -3226,6 +3241,7 @@ mod tests {
                 id(endpoint),
                 EndpointProfile {
                     friendly_name: endpoint.to_string(),
+                    flow: DataFlow::Render,
                     last_seen: ancient,
                     sessions: HashMap::new(),
                 },
@@ -3251,6 +3267,7 @@ mod tests {
             id("{old}"),
             EndpointProfile {
                 friendly_name: String::new(),
+                flow: DataFlow::Render,
                 last_seen: SystemTime::UNIX_EPOCH,
                 sessions: HashMap::new(),
             },
@@ -3790,6 +3807,7 @@ mod tests {
                 id(endpoint),
                 EndpointProfile {
                     friendly_name: String::new(),
+                    flow: DataFlow::Render,
                     last_seen: SystemTime::now(),
                     sessions: HashMap::from([(
                         ProcessKey::from("pid:77"),
@@ -3954,6 +3972,7 @@ mod tests {
             id(SPEAKERS),
             EndpointProfile {
                 friendly_name: "Speakers".to_owned(),
+                flow: DataFlow::Render,
                 last_seen: SystemTime::now(),
                 sessions: HashMap::from([(
                     ProcessKey::from("pid:77"),
@@ -4035,6 +4054,7 @@ mod tests {
     fn profile(entries: &[(&str, SessionEntry)]) -> EndpointProfile {
         EndpointProfile {
             friendly_name: "Speakers".into(),
+            flow: DataFlow::Render,
             last_seen: SystemTime::now(),
             sessions: entries
                 .iter()
@@ -4393,6 +4413,46 @@ mod tests {
         assert!(!current.is_dirty());
     }
 
+    /// A store written before recording devices were supported is brought
+    /// forward as playback devices only, and written back; its entry times
+    /// already meant "last seen", so its startup cleanup still runs.
+    #[test]
+    fn a_store_from_before_recording_devices_is_brought_forward() {
+        let mut store = ProfileStore {
+            schema_version: 2,
+            ..ProfileStore::default()
+        };
+        store.settings.prune_after_days = 7;
+        store.endpoints.insert(
+            id(SPEAKERS),
+            profile(&[
+                ("old.exe", entry_at(0.3, days_ago(200))),
+                ("fresh.exe", entry_at(0.6, days_ago(1))),
+            ]),
+        );
+        // A hand-edited schema 2 file cannot claim a recording device: every
+        // device that version knew was a playback one.
+        let mut claimed = profile(&[("obs64.exe", entry_at(0.5, days_ago(1)))]);
+        claimed.flow = DataFlow::Capture;
+        store.endpoints.insert(id(HEADPHONES), claimed);
+
+        let mut m = StateManager::from_store(store);
+        assert_eq!(m.store().schema_version, SCHEMA_VERSION);
+        assert!(m.is_dirty(), "the upgrade is written");
+        assert!(m
+            .store()
+            .endpoints
+            .values()
+            .all(|profile| profile.flow == DataFlow::Render));
+        let fresh = stored(&m, SPEAKERS, "fresh.exe").unwrap().updated_at;
+        assert!(
+            SystemTime::now().duration_since(fresh).unwrap() > Duration::from_secs(3_600),
+            "entry times are kept: they already meant last seen"
+        );
+        assert_eq!(m.prune_at_startup(SystemTime::now()), 1, "old.exe goes");
+        assert!(stored(&m, SPEAKERS, "fresh.exe").is_some());
+    }
+
     #[test]
     fn locked_entries_and_apps_with_rules_are_never_pruned() {
         let mut m = aged_manager(&[("locked.exe", 300), ("routed.exe", 300), ("plain.exe", 300)]);
@@ -4695,6 +4755,7 @@ mod tests {
             id(SPEAKERS),
             EndpointProfile {
                 friendly_name: "Speakers".into(),
+                flow: DataFlow::Render,
                 last_seen: now,
                 sessions: entries
                     .into_iter()

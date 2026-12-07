@@ -1,7 +1,7 @@
 //! Profile export, import, and pruning without I/O.
 
 use crate::store::{AppRules, EndpointProfile, ProfileStore, Settings};
-use resonance_core::messages::{EndpointId, ProcessKey, MAX_DOCUMENT_BYTES};
+use resonance_core::messages::{DataFlow, EndpointId, ProcessKey, MAX_DOCUMENT_BYTES};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -350,6 +350,7 @@ pub fn apply_import(
             .entry(id.clone())
             .or_insert_with(|| EndpointProfile {
                 friendly_name: source.friendly_name.clone(),
+                flow: DataFlow::Render,
                 last_seen: source.last_seen,
                 sessions: HashMap::new(),
             });
@@ -454,6 +455,7 @@ mod tests {
     fn endpoint(sessions: &[(&str, SessionEntry)]) -> EndpointProfile {
         EndpointProfile {
             friendly_name: "Speakers".into(),
+            flow: DataFlow::Render,
             last_seen: UNIX_EPOCH + Duration::from_secs(1),
             sessions: sessions
                 .iter()

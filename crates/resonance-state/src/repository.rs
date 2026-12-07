@@ -88,7 +88,7 @@ impl ProfileRepository for InMemoryRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_core::messages::EndpointId;
+    use resonance_core::messages::{DataFlow, EndpointId};
     use std::collections::HashMap;
 
     #[test]
@@ -106,6 +106,7 @@ mod tests {
             EndpointId::from("{endpoint-guid}"),
             crate::store::EndpointProfile {
                 friendly_name: "Headphones".to_string(),
+                flow: DataFlow::Render,
                 last_seen: std::time::SystemTime::now(),
                 sessions: HashMap::new(),
             },
