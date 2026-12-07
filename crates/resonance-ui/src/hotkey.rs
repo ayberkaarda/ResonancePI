@@ -240,17 +240,31 @@ const WM_HOTKEY_SYNC: u32 = WM_APP + 1;
 /// to shared libraries.
 const MAX_HOTKEY_ID: i32 = 0xBFFF;
 
-/// How long a change waits for the listener thread before it counts as
-/// failed. The thread answers in microseconds unless something is wrong.
+/// How long a change waits for the listener thread to take it before it is
+/// withdrawn. The thread answers in microseconds unless something is wrong.
 const SYNC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How much longer a change the thread has taken is waited for. Past this the
+/// interface stops waiting — it never blocks for good — and the change may
+/// still land.
+const APPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A combination and what pressing it does.
 pub(crate) type Binding = (ShortcutAction, HotkeyConfig);
 
-/// The listener thread could not be reached, so nothing is known about what
-/// is registered.
+/// A change the listener thread did not confirm in time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SyncFailed;
+pub(crate) struct SyncFailed {
+    /// The thread took the change and may still apply it, late. What is
+    /// registered is then unknown until the wanted state is queued again
+    /// behind it.
+    pub(crate) may_apply: bool,
+}
+
+impl SyncFailed {
+    /// The change was never taken, and never will be.
+    pub(crate) const WITHDRAWN: Self = Self { may_apply: false };
+}
 
 /// Takes combinations from the system and gives them back.
 ///
@@ -264,6 +278,11 @@ pub(crate) trait Registrar: Send {
     /// A combination registered before and still wanted is kept as it is
     /// rather than released and taken again, so it never lapses.
     fn sync(&mut self, wanted: &[Binding]) -> Result<Vec<HotkeyConfig>, SyncFailed>;
+
+    /// Hands `wanted` over without waiting for it, to be applied after
+    /// whatever the thread is applying now. Used to put things right behind
+    /// a change that may still land late.
+    fn queue(&mut self, wanted: &[Binding]);
 }
 
 /// One registration on the listener thread.
@@ -382,10 +401,22 @@ impl Listener {
             // Never woken, and the request is withdrawn before it could be
             // applied. (If the thread took it anyway, its answer is awaited
             // as usual.)
-            return Err(SyncFailed);
+            return Err(SyncFailed::WITHDRAWN);
         }
 
-        await_answer(&self.slot, &answer, SYNC_TIMEOUT)
+        await_answer(&self.slot, &answer, SYNC_TIMEOUT, APPLY_TIMEOUT)
+    }
+
+    fn queue(&self, wanted: &[Binding]) {
+        // Nobody waits for the answer; the thread's reply goes nowhere.
+        let (reply, _) = crossbeam_channel::bounded(1);
+        *lock(&self.slot) = Some(SyncRequest {
+            wanted: wanted.to_vec(),
+            reply,
+        });
+        if !self.pump.post(WM_HOTKEY_SYNC) {
+            tracing::warn!("could not queue a correction for the hotkey thread");
+        }
     }
 }
 
@@ -395,22 +426,24 @@ impl Listener {
 /// can never be applied later — a pause applied after it was given up on
 /// would leave every shortcut released with nothing to take them back. One
 /// the thread has already taken is being applied right now, and its answer
-/// is waited for: only then is it known what is registered.
+/// is waited for a further `apply` — but no longer: past that the answer is
+/// given up on and reported as one that may still land.
 fn await_answer(
     slot: &Slot,
     answer: &Receiver<Vec<HotkeyConfig>>,
-    timeout: Duration,
+    take: Duration,
+    apply: Duration,
 ) -> Result<Vec<HotkeyConfig>, SyncFailed> {
-    if let Ok(refused) = answer.recv_timeout(timeout) {
+    if let Ok(refused) = answer.recv_timeout(take) {
         return Ok(refused);
     }
     if lock(slot).take().is_some() {
         tracing::warn!("the hotkey thread did not take a change in time; withdrawn");
-        return Err(SyncFailed);
+        return Err(SyncFailed::WITHDRAWN);
     }
-    answer.recv().map_err(|_| {
-        tracing::warn!("the hotkey thread stopped while applying a change");
-        SyncFailed
+    answer.recv_timeout(apply).map_err(|_| {
+        tracing::warn!("the hotkey thread is still applying a change; not waiting longer");
+        SyncFailed { may_apply: true }
     })
 }
 
@@ -512,8 +545,14 @@ impl Registrar for ThreadRegistrar {
             Some(listener) => listener.sync(wanted),
             None => {
                 tracing::warn!("could not start the hotkey thread");
-                Err(SyncFailed)
+                Err(SyncFailed::WITHDRAWN)
             }
+        }
+    }
+
+    fn queue(&mut self, wanted: &[Binding]) {
+        if let Some(listener) = &self.listener {
+            listener.queue(wanted);
         }
     }
 }
@@ -558,6 +597,8 @@ struct Control {
     /// recorder — where it is reported as a conflict — instead of firing.
     paused: bool,
     registrar: Box<dyn Registrar>,
+    /// A change was given up on but may still land; see [`Control::settle`].
+    unsettled: bool,
 }
 
 impl Control {
@@ -574,10 +615,31 @@ impl Control {
     /// to work.
     fn sync_current(&mut self) {
         let wanted = self.wanted(&self.shortcuts);
-        self.refused = self
-            .registrar
-            .sync(&wanted)
-            .unwrap_or_else(|SyncFailed| wanted.iter().map(|(_, combo)| *combo).collect());
+        self.refused = match self.sync(&wanted) {
+            Ok(refused) => refused,
+            Err(_) => wanted.iter().map(|(_, combo)| *combo).collect(),
+        };
+        self.settle();
+    }
+
+    /// Asks the registrar for `wanted`, remembering when a change it gave up
+    /// on may still land.
+    fn sync(&mut self, wanted: &[Binding]) -> Result<Vec<HotkeyConfig>, SyncFailed> {
+        let outcome = self.registrar.sync(wanted);
+        if let Err(SyncFailed { may_apply: true }) = outcome {
+            self.unsettled = true;
+        }
+        outcome
+    }
+
+    /// After a change that may still land late, queues the state actually
+    /// wanted behind it, so the late change can never be the last word — a
+    /// late pause would otherwise leave every shortcut released.
+    fn settle(&mut self) {
+        if std::mem::take(&mut self.unsettled) {
+            let wanted = self.wanted(&self.shortcuts);
+            self.registrar.queue(&wanted);
+        }
     }
 }
 
@@ -634,6 +696,7 @@ impl HotkeyControl {
                 started: false,
                 paused: false,
                 registrar,
+                unsettled: false,
             }),
             suspended,
         })
@@ -711,16 +774,17 @@ impl HotkeyControl {
             return Ok(false);
         }
 
-        let outcome = control.registrar.sync(&next.bindings());
+        let outcome = control.sync(&next.bindings());
         let refused = match outcome {
             Ok(refused) if !combo.is_some_and(|combo| refused.contains(&combo)) => refused,
             failed => {
                 let previous = control.wanted(&control.shortcuts);
-                if control.registrar.sync(&previous).is_err() {
+                if control.sync(&previous).is_err() {
                     tracing::warn!("could not restore the shortcuts after a failed change");
                 }
+                control.settle();
                 return Err(match failed {
-                    Err(SyncFailed) => AssignError::Failed,
+                    Err(_) => AssignError::Failed,
                     Ok(_) => AssignError::Unavailable,
                 });
             }
@@ -743,9 +807,12 @@ impl HotkeyControl {
             return true;
         }
         self.suspended.store(true, Ordering::Release);
-        if control.registrar.sync(&[]).is_err() {
+        if control.sync(&[]).is_err() {
             tracing::warn!("could not release the shortcuts for recording");
             self.suspended.store(false, Ordering::Release);
+            // Not paused: if the release still lands, the shortcuts are
+            // queued to be taken back right behind it.
+            control.settle();
             return false;
         }
         control.paused = true;
@@ -1025,9 +1092,14 @@ mod tests {
         let slot: Slot = Arc::new(Mutex::new(None));
         let answer = request(&slot);
 
-        let outcome = await_answer(&slot, &answer, Duration::from_millis(10));
+        let outcome = await_answer(
+            &slot,
+            &answer,
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+        );
 
-        assert_eq!(outcome, Err(SyncFailed));
+        assert_eq!(outcome, Err(SyncFailed::WITHDRAWN));
         assert!(
             lock(&slot).is_none(),
             "nothing is left for the thread to apply"
@@ -1049,10 +1121,52 @@ mod tests {
         });
         taken_rx.recv().expect("taken");
 
-        let outcome = await_answer(&slot, &answer, Duration::from_millis(10));
+        let outcome = await_answer(
+            &slot,
+            &answer,
+            Duration::from_millis(10),
+            Duration::from_secs(10),
+        );
 
         assert_eq!(outcome, Ok(vec![config(0x31)]));
         listener.join().expect("listener");
+    }
+
+    /// A request the thread took and then stalled on is not waited for
+    /// forever: the wait ends, reporting that the change may still land.
+    #[test]
+    fn a_stalled_request_ends_the_wait_at_its_deadline() {
+        let slot: Slot = Arc::new(Mutex::new(None));
+        let answer = request(&slot);
+        // Taken, and never answered while the test waits.
+        let taken = lock(&slot).take().expect("the request");
+
+        let started = std::time::Instant::now();
+        let outcome = await_answer(
+            &slot,
+            &answer,
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+        );
+
+        assert_eq!(outcome, Err(SyncFailed { may_apply: true }));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(taken);
+    }
+
+    /// A pause given up on that may still land is followed by the state
+    /// actually wanted, so a late release can never be the last word.
+    #[test]
+    fn a_late_pause_is_followed_by_the_shortcuts_being_queued_back() {
+        let fake = FakeRegistrar::default();
+        let control = HotkeyControl::with_registrar(ShortcutSet::default(), Box::new(fake.clone()));
+        control.start();
+        fake.set_late(true);
+
+        assert!(!control.pause());
+
+        assert_eq!(fake.queued(), vec![vec![HotkeyConfig::default()]]);
+        assert_eq!(control.status(&ShortcutAction::OpenPanel), Status::Active);
     }
 
     #[test]
@@ -1132,6 +1246,10 @@ struct FakeState {
     syncs: usize,
     /// Every sync fails as if the thread could not be reached.
     unreachable: bool,
+    /// Every sync fails as if the thread took it and stalled.
+    late: bool,
+    /// What was queued without waiting, in order.
+    queued: Vec<Vec<HotkeyConfig>>,
 }
 
 #[cfg(test)]
@@ -1151,6 +1269,14 @@ impl FakeRegistrar {
     pub(crate) fn set_unreachable(&self, unreachable: bool) {
         lock(&self.state).unreachable = unreachable;
     }
+
+    pub(crate) fn set_late(&self, late: bool) {
+        lock(&self.state).late = late;
+    }
+
+    pub(crate) fn queued(&self) -> Vec<Vec<HotkeyConfig>> {
+        lock(&self.state).queued.clone()
+    }
 }
 
 #[cfg(test)]
@@ -1159,7 +1285,10 @@ impl Registrar for FakeRegistrar {
         let mut state = lock(&self.state);
         state.syncs += 1;
         if state.unreachable {
-            return Err(SyncFailed);
+            return Err(SyncFailed::WITHDRAWN);
+        }
+        if state.late {
+            return Err(SyncFailed { may_apply: true });
         }
         let (refused, accepted): (Vec<HotkeyConfig>, Vec<HotkeyConfig>) = wanted
             .iter()
@@ -1167,5 +1296,12 @@ impl Registrar for FakeRegistrar {
             .partition(|combo| state.refused.contains(combo));
         state.registered = accepted;
         Ok(refused)
+    }
+
+    fn queue(&mut self, wanted: &[Binding]) {
+        let combos: Vec<HotkeyConfig> = wanted.iter().map(|(_, combo)| *combo).collect();
+        let mut state = lock(&self.state);
+        state.queued.push(combos.clone());
+        state.registered = combos;
     }
 }
