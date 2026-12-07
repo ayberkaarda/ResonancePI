@@ -18,7 +18,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 
 use crossbeam_channel::Sender;
@@ -58,17 +58,26 @@ thread_local! {
     static ICON_LIGHT: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Asks the tray thread, if it is running, to redraw its icon should the
-/// taskbar have switched between light and dark.
-pub(crate) fn notify_theme_change(shared: &SharedSettings) {
-    let thread_id = shared.tray_thread.load(Ordering::Relaxed);
-    if thread_id == 0 {
-        return;
+/// What the tray's event handlers reach the rest of the interface through.
+///
+/// The handlers are process-wide and the icon library keeps the first one set
+/// for the life of the process — setting `None` later is silently ignored —
+/// so they hold only weak references. Once the interface shuts down, the
+/// shared settings and the shortcut (with its system registration) go away
+/// with it, and the handlers find nothing to act on.
+#[derive(Clone)]
+struct Links {
+    shared: Weak<SharedSettings>,
+    hotkey: Weak<HotkeyControl>,
+}
+
+impl Links {
+    fn new(shared: &Arc<SharedSettings>, hotkey: &Arc<HotkeyControl>) -> Self {
+        Self {
+            shared: Arc::downgrade(shared),
+            hotkey: Arc::downgrade(hotkey),
+        }
     }
-    // SAFETY: Posting a parameterless message to the tray thread's queue. The
-    // id is cleared before that thread ends (see `spawn`), and a stale id at
-    // worst makes the post fail, which is ignored.
-    let _ = unsafe { PostThreadMessageW(thread_id, WM_TRAY_THEME, WPARAM(0), LPARAM(0)) };
 }
 
 /// The taskbar's mode; dark is the Windows default and the guess when the
@@ -100,11 +109,15 @@ fn open_label(hotkey: &HotkeyControl) -> String {
     }
 }
 
-/// Brings the live items up to date with the shared settings.
-fn sync_items(shared: &SharedSettings, hotkey: &HotkeyControl) {
+/// Brings the live items up to date with the shared settings, while the
+/// interface they belong to still exists.
+fn sync_items(links: &Links) {
+    let (Some(shared), Some(hotkey)) = (links.shared.upgrade(), links.hotkey.upgrade()) else {
+        return;
+    };
     LIVE_ITEMS.with(|items| {
         if let Some(items) = items.borrow().as_ref() {
-            items.open.set_text(open_label(hotkey));
+            items.open.set_text(open_label(&hotkey));
             items
                 .show_widget
                 .set_checked(shared.widget_visible.load(Ordering::Relaxed));
@@ -157,17 +170,17 @@ pub(crate) fn spawn(
                 }
             };
 
-            shared.tray_thread.store(thread_id, Ordering::Relaxed);
-            install_handlers(signal_tx, waker, Arc::clone(&shared), hotkey);
-            pump_messages(&tray);
-            shared.tray_thread.store(0, Ordering::Relaxed);
+            install_handlers(signal_tx, waker, Links::new(&shared, &hotkey));
+            // Only weak links outlive this point in the handlers; these are
+            // the thread's own strong references, released when it ends.
+            drop(hotkey);
+            drop(shared);
 
-            // The handlers are process-wide and hold the shared settings and
-            // the shortcut; clearing them lets those go — and the shortcut's
-            // registration with them — when the interface shuts down, rather
-            // than at process exit.
-            MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
-            TrayIconEvent::set_event_handler(None::<fn(TrayIconEvent)>);
+            let listener = theme_listener::create();
+            pump_messages(&tray);
+            if let Some(listener) = listener {
+                theme_listener::destroy(listener);
+            }
             LIVE_ITEMS.with(|items| items.borrow_mut().take());
         })
         .map_err(|e| e.to_string())?;
@@ -252,6 +265,104 @@ fn refresh_icon(tray: &tray_icon::TrayIcon) {
     }
 }
 
+/// A hidden window whose only job is to hear Windows' settings broadcasts on
+/// the tray thread, so the icon follows the taskbar's light/dark mode without
+/// depending on any other window of ours existing. It is never shown.
+mod theme_listener {
+    use windows::core::w;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, PostThreadMessageW, RegisterClassExW,
+        UnregisterClassW, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    use super::WM_TRAY_THEME;
+
+    const CLASS: windows::core::PCWSTR = w!("ResonanceTrayThemeListener");
+
+    pub(super) struct Listener {
+        instance: HINSTANCE,
+        hwnd: HWND,
+    }
+
+    /// Creates the window, or `None` if the system refuses; the icon then
+    /// simply keeps the look it started with.
+    pub(super) fn create() -> Option<Listener> {
+        // SAFETY: A null module name returns this executable's own handle,
+        // which needs no release.
+        let instance = HINSTANCE::from(unsafe { GetModuleHandleW(None) }.ok()?);
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        // SAFETY: `class` is fully initialised and only holds static pointers;
+        // the system copies it.
+        if unsafe { RegisterClassExW(&class) } == 0 {
+            return None;
+        }
+        // SAFETY: Static class and title, no parent, menu or parameter; a
+        // zero-sized popup that is never shown. A top-level window rather than
+        // a message-only one, because only top-level windows receive
+        // broadcasts.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                CLASS,
+                w!("Resonance"),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+        };
+        match hwnd {
+            Ok(hwnd) => Some(Listener { instance, hwnd }),
+            Err(_) => {
+                // SAFETY: Releasing the class registered just above.
+                let _ = unsafe { UnregisterClassW(CLASS, Some(instance)) };
+                None
+            }
+        }
+    }
+
+    pub(super) fn destroy(listener: Listener) {
+        // SAFETY: Destroying the window this thread created, then releasing
+        // its class, on the same thread.
+        unsafe {
+            let _ = DestroyWindow(listener.hwnd);
+            let _ = UnregisterClassW(CLASS, Some(listener.instance));
+        }
+    }
+
+    unsafe extern "system" fn window_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_SETTINGCHANGE {
+            // Handled from the pump, which holds the icon.
+            // SAFETY: Posting a parameterless message to this thread's own
+            // queue.
+            let _ = unsafe {
+                PostThreadMessageW(GetCurrentThreadId(), WM_TRAY_THEME, WPARAM(0), LPARAM(0))
+            };
+        }
+        // SAFETY: Every message is passed on unchanged, as received.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
+
 /// Standard message pump, with one thread message of our own. Runs until
 /// `WM_QUIT` arrives, which is what the handle's drop posts.
 fn pump_messages(tray: &tray_icon::TrayIcon) {
@@ -287,16 +398,14 @@ fn pump_messages(tray: &tray_icon::TrayIcon) {
 ///
 /// These fire on this thread, from inside the pump above, so they do as little
 /// as possible: hand the signal over and wake the overlay if one is open.
-fn install_handlers(
-    signal_tx: Sender<UiSignal>,
-    waker: Waker,
-    shared: Arc<SharedSettings>,
-    hotkey: Arc<HotkeyControl>,
-) {
+fn install_handlers(signal_tx: Sender<UiSignal>, waker: Waker, links: Links) {
     let menu_tx = signal_tx.clone();
     let menu_waker = waker.clone();
-    let menu_shared = Arc::clone(&shared);
+    let menu_links = links.clone();
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        let Some(menu_shared) = menu_links.shared.upgrade() else {
+            return;
+        };
         let Some(signal) = signal_for(
             event.id.0.as_str(),
             menu_shared.widget_visible.load(Ordering::Relaxed),
@@ -326,7 +435,7 @@ fn install_handlers(
         // Every event the icon gets — the pointer entering or moving over it,
         // a click — comes before the menu a right-click opens, so the menu is
         // brought up to date on each; it is a few cheap property writes.
-        sync_items(&shared, &hotkey);
+        sync_items(&links);
 
         // Only a completed left click toggles; the right button belongs to the
         // context menu, and reacting on button-down would fire twice.
@@ -373,6 +482,25 @@ impl Drop for Tray {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_handlers_do_not_keep_the_shortcut_or_settings_alive() {
+        let hotkey = HotkeyControl::new(resonance_core::messages::HotkeyConfig::default(), || {});
+        let shared = Arc::new(SharedSettings::new(
+            false,
+            true,
+            resonance_core::messages::ThemeMode::System,
+        ));
+        let links = Links::new(&shared, &hotkey);
+
+        drop(hotkey);
+        drop(shared);
+
+        assert!(links.hotkey.upgrade().is_none());
+        assert!(links.shared.upgrade().is_none());
+        // And a late event is a no-op rather than a crash.
+        sync_items(&links);
+    }
 
     #[test]
     fn open_resonance_never_toggles_the_panel_closed() {

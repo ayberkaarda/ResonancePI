@@ -84,9 +84,6 @@ pub(crate) struct SharedSettings {
     pub(crate) appearance: Appearance,
     pub(crate) autostart: AtomicBool,
     pub(crate) widget_visible: AtomicBool,
-    /// The tray thread's id once it runs, so a Windows theme change noticed
-    /// elsewhere can ask it to redraw its icon. Zero until then.
-    pub(crate) tray_thread: std::sync::atomic::AtomicU32,
 }
 
 impl SharedSettings {
@@ -95,7 +92,6 @@ impl SharedSettings {
             appearance: Appearance::new(theme_mode),
             autostart: AtomicBool::new(autostart),
             widget_visible: AtomicBool::new(widget_visible),
-            tray_thread: std::sync::atomic::AtomicU32::new(0),
         }
     }
 }
