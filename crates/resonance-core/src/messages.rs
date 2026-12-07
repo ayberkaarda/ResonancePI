@@ -1,3 +1,4 @@
+use crossbeam_channel::Sender;
 use std::sync::Arc;
 
 pub type EndpointId = Arc<str>;
@@ -590,8 +591,101 @@ pub enum UiCommand {
     SetAccent(Option<AccentId>),
     SetWidgetVisible(bool),
     SetWidgetPosition(f32, f32),
+    /// Remove saved entries not seen for this many days, now and from then
+    /// on; zero turns the cleanup off. Other values are brought into
+    /// [`PRUNE_DAYS_MIN`]`..=`[`PRUNE_DAYS_MAX`].
+    SetPruneAfterDays(u32),
+    /// Write the saved profiles as an export document and send it back on
+    /// `reply`.
+    ExportProfiles {
+        include_settings: bool,
+        reply: Sender<String>,
+    },
+    /// Read an export (or a bare backup) and say what importing it would do,
+    /// without changing anything.
+    PreviewImport {
+        document: Arc<str>,
+        reply: Sender<Result<ImportSummary, ImportProblem>>,
+    },
+    /// Import an export (or a bare backup), store the result at once and say
+    /// what it did.
+    ImportProfiles {
+        document: Arc<str>,
+        mode: ImportMode,
+        import_settings: bool,
+        reply: Sender<Result<ImportOutcome, ImportProblem>>,
+    },
     ToggleOverlay,
     Quit,
+}
+
+/// Fewest days a saved entry is kept without being seen.
+pub const PRUNE_DAYS_MIN: u32 = 7;
+/// Most days a saved entry is kept without being seen, short of never
+/// removing it.
+pub const PRUNE_DAYS_MAX: u32 = 365;
+/// `prune_after_days` that turns the cleanup off.
+pub const PRUNE_DAYS_OFF: u32 = 0;
+
+/// Brings a cleanup age into bounds. Zero, which turns the cleanup off, is
+/// kept.
+pub fn clamp_prune_days(days: u32) -> u32 {
+    if days == PRUNE_DAYS_OFF {
+        PRUNE_DAYS_OFF
+    } else {
+        days.clamp(PRUNE_DAYS_MIN, PRUNE_DAYS_MAX)
+    }
+}
+
+/// How an import meets the profiles already saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportMode {
+    /// Add the file's entries, replacing the same application on the same
+    /// device, and keep the rest.
+    Merge,
+    /// Drop every saved entry and keep only the file's.
+    Replace,
+}
+
+/// What an import holds, counted against the profiles saved now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub endpoints: usize,
+    pub entries: usize,
+    pub new_entries: usize,
+    pub replaced_entries: usize,
+    pub has_settings: bool,
+}
+
+/// Why a document cannot be imported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportProblem {
+    NotJson,
+    WrongFormat,
+    UnsupportedVersion(u32),
+    Empty,
+}
+
+/// The settings an import put into effect, for the interface to apply to
+/// what it holds itself: the shortcuts, the theme, the corner widget.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportedSettings {
+    pub hotkey: HotkeyConfig,
+    pub cycle_hotkey: Option<HotkeyConfig>,
+    pub device_hotkeys: Vec<DeviceHotkey>,
+    pub autostart: bool,
+    pub widget_visible: bool,
+    pub theme_mode: ThemeMode,
+    pub theme_id: ThemeId,
+    pub accent_override: Option<AccentId>,
+}
+
+/// What an import did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportOutcome {
+    pub summary: ImportSummary,
+    /// The settings now in effect, when the import replaced them.
+    pub settings: Option<ImportedSettings>,
 }
 
 /// One saved profile entry: the level an application gets on an endpoint.
@@ -603,6 +697,9 @@ pub struct SavedEntryView {
     pub muted: bool,
     /// A change made outside Resonance is put back to this level.
     pub locked: bool,
+    /// When the application was last seen on the device or its level last
+    /// set, in seconds since the Unix epoch; `None` when unknown.
+    pub seen_at: Option<u64>,
 }
 
 /// An application's preferred output device.
@@ -645,6 +742,15 @@ pub struct Snapshot {
     /// (the `app-routing` feature, and Windows answering to it at startup).
     /// When it cannot, the panel shows the choice disabled.
     pub routing_available: bool,
+    /// Saved entries not seen for this many days are removed; zero when the
+    /// cleanup is off.
+    pub prune_after_days: u32,
+    /// Every saved entry, on every device present or not, by when it was last
+    /// seen (seconds since the Unix epoch; zero when unknown). Enough to count
+    /// what a cleanup would remove.
+    pub stored_entries: Arc<[u64]>,
+    /// How many devices hold at least one saved entry.
+    pub stored_devices: usize,
     pub revision: u64,
 }
 
@@ -759,6 +865,17 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_ages_are_kept_in_bounds_and_zero_stays_off() {
+        assert_eq!(clamp_prune_days(0), PRUNE_DAYS_OFF);
+        assert_eq!(clamp_prune_days(1), PRUNE_DAYS_MIN);
+        assert_eq!(clamp_prune_days(7), 7);
+        assert_eq!(clamp_prune_days(90), 90);
+        assert_eq!(clamp_prune_days(365), 365);
+        assert_eq!(clamp_prune_days(366), PRUNE_DAYS_MAX);
+        assert_eq!(clamp_prune_days(u32::MAX), PRUNE_DAYS_MAX);
+    }
 
     fn combo(key: u32) -> HotkeyConfig {
         HotkeyConfig {
@@ -937,6 +1054,9 @@ mod tests {
             switching_available: true,
             routes: Arc::from(Vec::new()),
             routing_available: false,
+            prune_after_days: 90,
+            stored_entries: Arc::from(Vec::new()),
+            stored_devices: 0,
             revision: 1,
         }
     }
@@ -1076,6 +1196,7 @@ mod tests {
             volume: 0.4,
             muted: false,
             locked: true,
+            seen_at: None,
         }]);
         assert_eq!(snap.route_for("spotify.exe").map(|id| &**id), Some("b"));
         assert_eq!(snap.route_for("discord.exe"), None);
