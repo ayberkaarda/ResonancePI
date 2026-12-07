@@ -46,6 +46,15 @@ impl Default for HotkeyConfig {
     }
 }
 
+impl HotkeyConfig {
+    /// Whether the combination holds at least one modifier key. A bare key
+    /// would be taken from every other application on the desktop, so no
+    /// shortcut may be one.
+    pub fn has_modifier(&self) -> bool {
+        self.ctrl || self.alt || self.shift || self.win
+    }
+}
+
 /// A global shortcut that makes one output device the default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceHotkey {
@@ -70,6 +79,8 @@ pub enum ShortcutAction {
 pub enum ShortcutConflict {
     /// Another shortcut of this application already uses the combination.
     TakenBy(ShortcutAction),
+    /// The combination has no modifier key; see [`HotkeyConfig::has_modifier`].
+    NoModifier,
 }
 
 /// Every global shortcut, in one value, so the rule that no two of them may
@@ -122,15 +133,18 @@ impl ShortcutSet {
     /// Binds `action` to `combo`, or with `None` unbinds it. Returns whether
     /// anything changed.
     ///
-    /// A combination another shortcut already uses is refused and nothing
-    /// changes. The panel's shortcut cannot be unbound: `None` leaves it as it
-    /// is.
+    /// A combination another shortcut already uses, or one without a
+    /// modifier, is refused and nothing changes. The panel's shortcut cannot
+    /// be unbound: `None` leaves it as it is.
     pub fn set(
         &mut self,
         action: &ShortcutAction,
         combo: Option<HotkeyConfig>,
     ) -> Result<bool, ShortcutConflict> {
         if let Some(combo) = combo {
+            if !combo.has_modifier() {
+                return Err(ShortcutConflict::NoModifier);
+            }
             if let Some(other) = self.conflict(action, combo) {
                 return Err(ShortcutConflict::TakenBy(other));
             }
@@ -163,13 +177,21 @@ impl ShortcutSet {
         Ok(true)
     }
 
-    /// Drops whatever breaks the set's rules — a second entry for one device,
-    /// or a combination already used by the panel, the cycle or an earlier
-    /// device — keeping the first of each. A stored document is only ever
-    /// written through [`ShortcutSet::set`], so this matters only for one
-    /// edited by hand. Returns whether anything was dropped.
+    /// Drops whatever breaks the set's rules — a combination without a
+    /// modifier, a second entry for one device, or a combination already used
+    /// by the panel, the cycle or an earlier device — keeping the first of
+    /// each. A bare panel shortcut falls back to the default one. A stored
+    /// document is only ever written through [`ShortcutSet::set`], so this
+    /// matters only for one edited by hand. Returns whether anything changed.
     pub fn drop_conflicts(&mut self) -> bool {
-        let before = (self.cycle, self.devices.len());
+        let before = (self.open_panel, self.cycle, self.devices.len());
+        if !self.open_panel.has_modifier() {
+            self.open_panel = HotkeyConfig::default();
+        }
+        if self.cycle.is_some_and(|cycle| !cycle.has_modifier()) {
+            self.cycle = None;
+        }
+        self.devices.retain(|device| device.hotkey.has_modifier());
         if self.cycle == Some(self.open_panel) {
             self.cycle = None;
         }
@@ -184,7 +206,7 @@ impl ShortcutSet {
             }
             keep
         });
-        before != (self.cycle, self.devices.len())
+        before != (self.open_panel, self.cycle, self.devices.len())
     }
 }
 
@@ -678,6 +700,49 @@ mod tests {
 
         // A freed combination can be bound again.
         assert_eq!(set.set(&device("b"), Some(combo(0x31))), Ok(true));
+    }
+
+    #[test]
+    fn a_combination_without_a_modifier_is_never_bound() {
+        let bare = HotkeyConfig {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            win: false,
+            key: 0x41,
+        };
+        let mut set = ShortcutSet::default();
+        for action in [
+            ShortcutAction::OpenPanel,
+            ShortcutAction::CycleDevice,
+            device("a"),
+        ] {
+            assert_eq!(
+                set.set(&action, Some(bare)),
+                Err(ShortcutConflict::NoModifier)
+            );
+        }
+
+        // A stored document holding bare combinations loses them on load.
+        let mut set = ShortcutSet {
+            open_panel: bare,
+            cycle: Some(bare),
+            devices: vec![
+                DeviceHotkey {
+                    endpoint_id: Arc::from("a"),
+                    hotkey: bare,
+                },
+                DeviceHotkey {
+                    endpoint_id: Arc::from("b"),
+                    hotkey: combo(0x31),
+                },
+            ],
+        };
+        assert!(set.drop_conflicts());
+        assert_eq!(set.open_panel, HotkeyConfig::default());
+        assert_eq!(set.cycle, None);
+        let kept: Vec<&str> = set.devices.iter().map(|d| &*d.endpoint_id).collect();
+        assert_eq!(kept, ["b"]);
     }
 
     #[test]
