@@ -100,7 +100,7 @@ flowchart LR
 | **Tray** | STA (its own Win32 message loop) | tray icon, its menu | menu clicks | `ToggleOverlay`, `Quit`, `ShowWidget`/`HideWidget`, `SetAutostart` (via a signal channel into the UI thread) |
 | **Hotkey** | STA (its own Win32 message loop, `RegisterHotKey`/`WM_HOTKEY`) | the registered global shortcut | `WM_HOTKEY` | `UiCommand::ToggleOverlay` (same signal channel) |
 | **Corner widget** | STA (its own Win32 message loop) | one layered window, `WS_EX_LAYERED \| WS_EX_TOPMOST \| WS_EX_TOOLWINDOW`: a badge at rest, a device list on hover | clicks, `WM_SETTINGCHANGE` | `ToggleOverlay` on a click on the badge or "Open panel"; `UiCommand::SwitchEndpoint` / `SetWidgetPosition` directly; `HideWidget` from its right-click "Hide icon" |
-| **Icon worker** | STA (only while the overlay is open) | nothing but the shell objects of the extraction in progress | process ids | RGBA pixels of application icons, back to the overlay |
+| **Icon worker** | STA (started the first time the overlay asks for an icon, then idle in its queue) | nothing but the shell objects of the extraction in progress | process ids | RGBA pixels of application icons, back to the overlay |
 
 The audio core is its own dedicated thread, explicitly initialized as MTA,
 because `RegisterSessionNotification` silently drops session notifications
@@ -177,20 +177,27 @@ token-based theme module (`resonance-ui/src/theme.rs`):
   the system. The resolved state is shared between the panel, the widget
   and the tray; the widget, being the one window that always exists,
   listens for `WM_SETTINGCHANGE` and refreshes it for the panel too. The
-  tray icon's ink follows the taskbar's own `SystemUsesLightTheme`.
+  tray icon's ink follows the taskbar's own `SystemUsesLightTheme`; the
+  tray thread hears the same broadcast through a hidden window of its own.
+  The tray's process-wide event handlers hold only weak references, so the
+  shortcut and the shared settings are released when the interface ends.
 - One font cut: Segoe UI Variable read from the Windows font folder when
   present, the embedded Latin face otherwise (the widget asks GDI for the
   same face by name).
 
-The overlay shows each application's real icon. While the panel is open an
-icon worker thread resolves a session's process id to its executable path
+The overlay shows each application's real icon. A single icon worker thread,
+shared by every panel the process opens, resolves a session's process id to
+its executable path
 (and, for a packaged application, its AppUserModelID), extracts the icon at
 the slot's pixel size — the package logo through the shell first, then the
 executable's embedded icon, then the shell's image for the file — and hands
 straight RGBA back; the panel uploads it once as a texture cached by
-executable path. The worker and the textures belong to the panel's window
-and are dropped with it, so none of this outlives an open panel; a process
-whose icon cannot be read keeps an initial tile.
+executable path (or package identity). The textures belong to the panel's
+window and are dropped with it, and while it is open the textures of
+programs whose sessions have ended are released at each new snapshot. The
+worker's queue is bounded and requests from a closed panel are skipped, so
+a stalled shell icon provider delays icons without piling up work; a
+process whose icon cannot be read keeps an initial tile.
 
 ## Crate layout
 
