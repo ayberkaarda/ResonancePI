@@ -904,10 +904,19 @@ impl StateManager {
             return;
         }
         let now = SystemTime::now();
+        // A new level keeps the entry's lock: locking is a choice about the
+        // entry, not about the level it holds.
+        let locked = self
+            .store
+            .endpoints
+            .get(endpoint)
+            .and_then(|profile| profile.sessions.get(process))
+            .is_some_and(|entry| entry.locked);
         let entry = SessionEntry {
             volume: clamp_volume(volume),
             muted,
             updated_at: now,
+            locked,
         };
         self.touch_endpoint(endpoint, now)
             .sessions
@@ -1997,6 +2006,7 @@ mod tests {
                     volume: 0.5,
                     muted: false,
                     updated_at: SystemTime::now(),
+                    locked: false,
                 },
             );
         }
