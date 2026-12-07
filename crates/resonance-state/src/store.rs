@@ -40,6 +40,9 @@ pub struct ProfileStore {
     /// Schema version; migrations are keyed off this. Current: 1.
     pub schema_version: u32,
     pub endpoints: HashMap<EndpointId, EndpointProfile>,
+    /// A settings object that is missing or not an object at all falls back
+    /// to the defaults instead of rejecting the profiles stored beside it.
+    #[serde(default, deserialize_with = "lenient::settings")]
     pub settings: Settings,
 }
 
@@ -83,43 +86,77 @@ pub struct SessionEntry {
 /// for `overlay_opacity` would be a nearly invisible overlay, for
 /// `prune_after_days` would prune everything immediately, and for
 /// `switch_roles` would silently switch no roles at all.
+///
+/// The same holds for a key that is present but unusable — `null`, a value
+/// of the wrong type, or one this build does not recognise: every field is
+/// read through [`lenient`], which takes any JSON value and falls back to the
+/// field's product default instead of failing the document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
-    #[serde(default = "default_switch_roles", with = "role_set")]
+    #[serde(
+        default = "default_switch_roles",
+        serialize_with = "role_set::serialize",
+        deserialize_with = "lenient::switch_roles"
+    )]
     pub switch_roles: RoleSet,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::position")]
     pub overlay_position: Option<(f32, f32)>,
-    #[serde(default = "default_overlay_opacity")]
+    #[serde(
+        default = "default_overlay_opacity",
+        deserialize_with = "lenient::overlay_opacity"
+    )]
     pub overlay_opacity: f32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::autostart")]
     pub autostart: bool,
     /// Drop entries not seen for N days (default 90).
-    #[serde(default = "default_prune_after_days")]
+    #[serde(
+        default = "default_prune_after_days",
+        deserialize_with = "lenient::prune_after_days"
+    )]
     pub prune_after_days: u32,
-    #[serde(default, with = "hotkey_config")]
+    #[serde(
+        default,
+        serialize_with = "hotkey_config::serialize",
+        deserialize_with = "lenient::hotkey"
+    )]
     pub hotkey: HotkeyConfig,
     /// Whether the corner widget is on screen (default `true`).
-    #[serde(default = "default_widget_visible")]
+    #[serde(
+        default = "default_widget_visible",
+        deserialize_with = "lenient::widget_visible"
+    )]
     pub widget_visible: bool,
     /// Where the user dragged the corner widget, or `None` to let it dock to
     /// its default corner. Same shape and same absent-key handling as
     /// `overlay_position`: `Option` already deserializes a missing key as
     /// `None`, which is the product default here.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::position")]
     pub widget_position: Option<(f32, f32)>,
     /// Light, dark, or following Windows (default). `ThemeMode::default()` is
     /// already the product default, so a bare `#[serde(default)]` is correct
     /// here: a document written before this key existed follows the system.
-    #[serde(default, with = "theme_mode")]
+    #[serde(
+        default,
+        serialize_with = "theme_mode::serialize",
+        deserialize_with = "lenient::theme_mode"
+    )]
     pub theme_mode: ThemeMode,
     /// The colour preset (default Violet). `ThemeId::default()` is the
     /// product default, so a document without this key keeps the look it
     /// had before presets existed.
-    #[serde(default, with = "theme_id")]
+    #[serde(
+        default,
+        serialize_with = "theme_id::serialize",
+        deserialize_with = "lenient::theme_id"
+    )]
     pub theme_id: ThemeId,
     /// An accent that replaces the preset's own, or `None` (default) to keep
     /// it.
-    #[serde(default, with = "accent_override")]
+    #[serde(
+        default,
+        serialize_with = "accent_override::serialize",
+        deserialize_with = "lenient::accent_override"
+    )]
     pub accent_override: Option<AccentId>,
 }
 
@@ -367,9 +404,9 @@ mod theme_id {
 /// `Option<AccentId>` <-> a lower-case name, or `null` for the theme's own
 /// accent.
 ///
-/// Anything this build does not recognise — an accent added by a later
-/// build, or a value of the wrong type — falls back to the theme's own accent
-/// rather than failing the document.
+/// A name this build does not recognise — an accent added by a later build —
+/// falls back to the theme's own accent; a value of the wrong type is caught
+/// by [`lenient`].
 mod accent_override {
     use resonance_core::messages::AccentId;
     use serde::{Deserialize, Deserializer, Serializer};
@@ -400,12 +437,82 @@ mod accent_override {
     where
         D: Deserializer<'de>,
     {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        Ok(value.as_str().and_then(|value| {
+        let value = Option::<String>::deserialize(deserializer)?;
+        Ok(value.and_then(|value| {
             AccentId::ALL
                 .into_iter()
                 .find(|accent| name(*accent) == value)
         }))
+    }
+}
+
+/// Settings readers that never fail on a value that is present.
+///
+/// Each one reads whatever JSON value the key holds, then tries to make the
+/// field from it; anything unusable — `null` where a value is expected, a
+/// value of the wrong type, a number out of range — yields the field's
+/// product default instead of an error. A malformed preference must never
+/// cost the user the saved profiles stored beside it.
+mod lenient {
+    use resonance_core::messages::{AccentId, HotkeyConfig, RoleSet, ThemeId, ThemeMode};
+    use serde::{Deserialize, Deserializer};
+    use serde_json::Value;
+
+    /// Reads one value with `read`, or returns `fallback()` if it fails.
+    fn read<'de, D, T>(
+        deserializer: D,
+        read: impl FnOnce(Value) -> Result<T, serde_json::Error>,
+        fallback: impl FnOnce() -> T,
+    ) -> Result<T, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        Ok(read(value).unwrap_or_else(|_| fallback()))
+    }
+
+    pub fn settings<'de, D: Deserializer<'de>>(d: D) -> Result<super::Settings, D::Error> {
+        read(d, super::Settings::deserialize, super::Settings::default)
+    }
+
+    pub fn switch_roles<'de, D: Deserializer<'de>>(d: D) -> Result<RoleSet, D::Error> {
+        read(d, super::role_set::deserialize, super::default_switch_roles)
+    }
+
+    pub fn position<'de, D: Deserializer<'de>>(d: D) -> Result<Option<(f32, f32)>, D::Error> {
+        read(d, Option::<(f32, f32)>::deserialize, || None)
+    }
+
+    pub fn overlay_opacity<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+        read(d, f32::deserialize, super::default_overlay_opacity)
+    }
+
+    pub fn autostart<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        read(d, bool::deserialize, || false)
+    }
+
+    pub fn prune_after_days<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+        read(d, u32::deserialize, super::default_prune_after_days)
+    }
+
+    pub fn hotkey<'de, D: Deserializer<'de>>(d: D) -> Result<HotkeyConfig, D::Error> {
+        read(d, super::hotkey_config::deserialize, HotkeyConfig::default)
+    }
+
+    pub fn widget_visible<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        read(d, bool::deserialize, super::default_widget_visible)
+    }
+
+    pub fn theme_mode<'de, D: Deserializer<'de>>(d: D) -> Result<ThemeMode, D::Error> {
+        read(d, super::theme_mode::deserialize, ThemeMode::default)
+    }
+
+    pub fn theme_id<'de, D: Deserializer<'de>>(d: D) -> Result<ThemeId, D::Error> {
+        read(d, super::theme_id::deserialize, ThemeId::default)
+    }
+
+    pub fn accent_override<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AccentId>, D::Error> {
+        read(d, super::accent_override::deserialize, || None)
     }
 }
 
@@ -715,6 +822,115 @@ mod tests {
                 .expect("deserialize");
         assert_eq!(settings.theme_id, ThemeId::Forest);
         assert_eq!(settings.accent_override, None);
+    }
+
+    /// Every settings key, holding a value it cannot be read from, falls back
+    /// to its product default and leaves the rest of the document alone.
+    #[test]
+    fn an_unusable_value_in_any_settings_key_falls_back_to_its_default() {
+        // Unusable for every key: no field is a string other than the three
+        // named ones (where "x" is an unknown name), an object of no known
+        // shape, or a three-element array.
+        let everywhere = ["null", r#""x""#, "{}", r#"{ "a": [] }"#, "[1, 2, 3]"];
+        let numeric = ["overlay_opacity", "prune_after_days"];
+        let boolean = ["autostart", "widget_visible"];
+        let keys = [
+            "switch_roles",
+            "overlay_position",
+            "overlay_opacity",
+            "autostart",
+            "prune_after_days",
+            "hotkey",
+            "widget_visible",
+            "widget_position",
+            "theme_mode",
+            "theme_id",
+            "accent_override",
+        ];
+        for key in keys {
+            let mut probes = everywhere.to_vec();
+            if !numeric.contains(&key) {
+                probes.extend(["7", "-1.5"]);
+            }
+            if !boolean.contains(&key) {
+                probes.push("true");
+            }
+            // A sibling key with a usable, non-default value must survive.
+            let (sibling, value) = if key == "prune_after_days" {
+                ("overlay_opacity", "0.5")
+            } else {
+                ("prune_after_days", "45")
+            };
+            for bad in probes {
+                let json = format!(r#"{{ "{key}": {bad}, "{sibling}": {value} }}"#);
+                let settings: Settings = serde_json::from_str(&json)
+                    .unwrap_or_else(|err| panic!("{key} = {bad} rejected the settings: {err}"));
+                let mut expected = Settings::default();
+                if key == "prune_after_days" {
+                    expected.overlay_opacity = 0.5;
+                } else {
+                    expected.prune_after_days = 45;
+                }
+                assert_eq!(settings, expected, "{key} = {bad}");
+            }
+        }
+    }
+
+    /// The case the review found: a `null` preset with no usable backup used
+    /// to reject the whole store, so the next save overwrote every profile.
+    #[test]
+    fn a_null_or_malformed_theme_never_rejects_the_profile_store() {
+        for (key, bad) in [
+            ("theme_id", "null"),
+            ("theme_id", "3"),
+            ("theme_id", r#"{ "name": "forest" }"#),
+            ("accent_override", "4"),
+            ("accent_override", "[]"),
+            ("theme_mode", "null"),
+            ("theme_mode", "false"),
+        ] {
+            let json = format!(
+                r#"{{
+                    "schema_version": 1,
+                    "endpoints": {{
+                        "{{endpoint-guid}}": {{
+                            "friendly_name": "Speakers",
+                            "last_seen": {{ "secs": 1726000000, "nanos": 0 }},
+                            "sessions": {{
+                                "spotify.exe": {{
+                                    "volume": 0.4,
+                                    "muted": false,
+                                    "updated_at": {{ "secs": 1726000000, "nanos": 0 }}
+                                }}
+                            }}
+                        }}
+                    }},
+                    "settings": {{ "{key}": {bad}, "prune_after_days": 45 }}
+                }}"#
+            );
+            let store: ProfileStore = serde_json::from_str(&json)
+                .unwrap_or_else(|err| panic!("{key} = {bad} rejected the store: {err}"));
+            assert_eq!(store.settings.theme_id, ThemeId::Violet);
+            assert_eq!(store.settings.accent_override, None);
+            assert_eq!(store.settings.theme_mode, ThemeMode::System);
+            assert_eq!(store.settings.prune_after_days, 45);
+            assert_eq!(store.endpoints.len(), 1, "{key} = {bad}: profiles kept");
+        }
+    }
+
+    #[test]
+    fn a_settings_object_that_is_not_an_object_falls_back_to_the_defaults() {
+        for bad in ["null", "3", r#""settings""#, "[]"] {
+            let json =
+                format!(r#"{{ "schema_version": 1, "endpoints": {{}}, "settings": {bad} }}"#);
+            let store: ProfileStore = serde_json::from_str(&json)
+                .unwrap_or_else(|err| panic!("settings = {bad} rejected the store: {err}"));
+            assert_eq!(store.settings, Settings::default());
+        }
+        let store: ProfileStore =
+            serde_json::from_str(r#"{ "schema_version": 1, "endpoints": {} }"#)
+                .expect("a store without settings loads");
+        assert_eq!(store.settings, Settings::default());
     }
 
     /// Omitting one key at a time must leave the other fields alone.
