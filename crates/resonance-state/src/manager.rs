@@ -552,6 +552,18 @@ impl StateManager {
                 self.mark_dirty();
                 Vec::new()
             }
+            // So are the preset and the accent; the tables they name live in
+            // the UI.
+            UiCommand::SetTheme(theme) => {
+                self.store.settings.theme_id = theme;
+                self.mark_dirty();
+                Vec::new()
+            }
+            UiCommand::SetAccent(accent) => {
+                self.store.settings.accent_override = accent;
+                self.mark_dirty();
+                Vec::new()
+            }
             // Whether the corner widget is on screen is likewise a persisted
             // preference; the native window it refers to is owned by the UI
             // layer, which shows or hides it before sending this.
@@ -1373,6 +1385,35 @@ mod tests {
         assert!(out.is_empty());
         assert_eq!(m.settings().theme_mode, ThemeMode::Dark);
         assert!(m.is_dirty());
+    }
+
+    #[test]
+    fn ui_set_theme_updates_settings_and_dirties_the_store() {
+        use resonance_core::messages::ThemeId;
+        let mut m = manager();
+        assert_eq!(m.settings().theme_id, ThemeId::Violet);
+
+        let out = m.handle_ui_command(UiCommand::SetTheme(ThemeId::Ember));
+
+        assert!(out.is_empty());
+        assert_eq!(m.settings().theme_id, ThemeId::Ember);
+        assert!(m.is_dirty());
+    }
+
+    #[test]
+    fn ui_set_accent_overrides_and_clears_and_dirties_the_store() {
+        use resonance_core::messages::AccentId;
+        let mut m = manager();
+        assert_eq!(m.settings().accent_override, None);
+
+        let out = m.handle_ui_command(UiCommand::SetAccent(Some(AccentId::Rose)));
+        assert!(out.is_empty());
+        assert_eq!(m.settings().accent_override, Some(AccentId::Rose));
+        assert!(m.is_dirty());
+
+        let out = m.handle_ui_command(UiCommand::SetAccent(None));
+        assert!(out.is_empty());
+        assert_eq!(m.settings().accent_override, None);
     }
 
     #[test]
