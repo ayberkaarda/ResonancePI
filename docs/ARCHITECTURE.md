@@ -396,8 +396,13 @@ connected becomes the default. See ADR-0008 for the policy.
   `EndpointStateChanged` and `EndpointRemoved`) opens a 5 s settling window
   and, when a listed device or the chosen one is among the changes, lifts
   a choice; a default reported for a switch role is the rule's own
-  request, Windows settling (the rule applies again) or a choice;
-  `UiCommand::SwitchEndpoint` is always a choice. A decision to switch is
+  request, Windows settling (the rule applies again, putting back the
+  chosen device while a choice holds, else the list's first) or a choice;
+  `UiCommand::SwitchEndpoint` is always a choice. `EndpointAdded` carries
+  the device's state, so a device installed or paired while not connected
+  is no arrival. A pause ends with its cooldown: the reducer thread calls
+  `StateManager::on_priority_tick` on its persistence poll, since the
+  reducer has no timer of its own. A decision to switch is
   a `SetDefaultEndpoint` with the configured roles, dispatched under the
   current switch generation like a switch from the panel. Nothing is sent
   while switching is unavailable, no role is configured, the rule is off,
