@@ -2,7 +2,11 @@
 
 ## Status
 
-Proposed
+Accepted. The module compiles against the pinned `windows` 0.62.2 with
+`--features app-routing`, and its slot table, IIDs, activation path, path
+wrapping and clear semantics were checked against the sources cited below.
+Live behaviour on both IIDs is still to be verified on real Windows; see
+TEST-MATRIX.md.
 
 ## Context
 
@@ -80,14 +84,16 @@ audio core thread when either IID activates. When the feature is disabled or
 the probe fails, the UI shows “routing unavailable” and the core continues
 handling sessions, profiles and any enabled system-wide switching.
 
-Set and clear target `eRender` for `eConsole` and `eMultimedia`, matching
-EarTrumpet's two-role policy. Attempt both writes and return the first error
-if either fails. Clear with an empty HSTRING in slot 25. Slot 27 is retained
+Set and clear target `eRender` for `eMultimedia` and then `eConsole`,
+matching EarTrumpet's two-role policy and its order. Attempt both writes and
+return the first error if either fails. Clear with an empty HSTRING in slot 25. Slot 27 is retained
 for the ABI and would clear overrides for every application. Read the
 console override first and try multimedia if console returns an empty
-HSTRING. A successful read with both values empty returns `None`. The
-getter returns the plain ID and surfaces malformed values and failed Windows
-calls as errors.
+HSTRING. (EarTrumpet reads once with the two roles OR-ed together, which is
+`eMultimedia`; reading each role in turn is a deliberate difference.) A
+successful read with both values empty returns `None`. The getter returns
+the plain ID and surfaces malformed values and failed Windows calls as
+errors. Resonance does not call the getter yet.
 
 ## Consequences
 
@@ -102,13 +108,32 @@ calls as errors.
 - Windows stores the policy for the application it resolves from the PID.
   An existing audio stream may need to reopen to pick up the new endpoint.
   The role writes are separate calls and a failure can leave a partial
-  change. SoundSwitch observes that a process without an audio session can
-  return `E_INVALIDARG`. [SoundSwitch routing](https://github.com/Belphemur/SoundSwitch/blob/dev/SoundSwitch.Audio.Manager/Interop/Client/ExtendedPolicyClient.cs), [SoundSwitch status handling](https://github.com/Belphemur/SoundSwitch/blob/dev/SoundSwitch.Audio.Manager/Interop/Client/Extended/AudioPolicyConfig.cs).
+  change. SoundSwitch treats a dedicated "process has no audio" HRESULT
+  (`PROCESS_NO_AUDIO` in its wrapper) as a soft failure for a process
+  without an audio session; Resonance only routes processes it has seen a
+  session for, and logs any failure. [SoundSwitch routing](https://github.com/Belphemur/SoundSwitch/blob/dev/SoundSwitch.Audio.Manager/Interop/Client/ExtendedPolicyClient.cs), [SoundSwitch status handling](https://github.com/Belphemur/SoundSwitch/blob/dev/SoundSwitch.Audio.Manager/Interop/Client/Extended/AudioPolicyConfig.cs).
 - The compile-time size checks cover slot counts, and the unit tests cover
   device-interface path conversion. Windows may change the ordering or ABI
   behind an existing IID. Integration needs a live set/read/clear round trip
   with an actively playing process on modern and downlevel Windows, and a
   check that the unavailable path leaves the rest of the core operational.
+
+## Integration
+
+- `AudioCore` probes `AppRouter::new()` on the audio core thread at startup
+  and reports `CoreStartup::routing_available`; the reducer publishes it in
+  the snapshot. `CoreCommand::SetProcessEndpoint` / `ClearProcessEndpoint`
+  are executed there, or logged and dropped without the feature or the
+  factory.
+- The preference is stored per application (`ProfileStore::apps`), not per
+  device entry. It is stored only while routing is available, only for a
+  present playback device and never for a `pid:` process key or pid 0. Each
+  live process of the application is routed once; a new session is routed
+  as it appears.
+- Clearing sends `ClearProcessEndpoint` for each live process. Because
+  Windows keeps the override for the application, a preference cleared
+  while the application is not running is marked `clear_pending` and
+  released at its next session.
 
 ## Alternatives considered
 

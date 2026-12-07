@@ -2,7 +2,8 @@
 
 Kept current as the implementation progresses. See ADR-0001 (language),
 ADR-0002 (the undocumented `IPolicyConfig` API), ADR-0003 (UI framework),
-ADR-0004 (the overlay memory budget) and ADR-0005 (the corner widget) for
+ADR-0004 (the overlay memory budget), ADR-0005 (the corner widget) and
+ADR-0006 (per-app routing through the undocumented `AudioPolicyConfig`) for
 the reasoning behind the choices below.
 
 ## Problem
@@ -26,6 +27,7 @@ flowchart LR
     subgraph OS["Windows Audio Stack"]
         AudioSrv[AudioSrv / WASAPI]
         Policy[IPolicyConfig - undocumented, switching feature]
+        AppPolicy[AudioPolicyConfig factory - undocumented, app-routing feature]
     end
 
     subgraph Core["Audio Core thread (MTA, CoInitializeEx COINIT_MULTITHREADED)"]
@@ -37,6 +39,7 @@ flowchart LR
         Registry[SessionRegistry: instance_id -> SessionHandle]
         Applier[VolumeApplier: ISimpleAudioVolume + own EventContext GUID]
         PolicyImpl[PolicyConfig::set_default]
+        RouterImpl[AppRouter::set/clear_process_endpoint]
     end
 
     subgraph Reducer["Reducer thread"]
@@ -83,6 +86,8 @@ flowchart LR
     Applier --> AudioSrv
     PolicyImpl --> Policy
     Manager -- CoreCommand: SetDefaultEndpoint --> PolicyImpl
+    RouterImpl --> AppPolicy
+    Manager -- CoreCommand: Set/ClearProcessEndpoint --> RouterImpl
     Manager -- Snapshot clone --> Bridge
     Bridge -- UiCommand --> Manager
     Store -- dirty --> Debounce
@@ -99,9 +104,9 @@ flowchart LR
 
 | Thread | COM apartment | Owns | Receives | Sends |
 |---|---|---|---|---|
-| **Audio Core** | MTA | All COM interface pointers, session registry, volume applier, process-wide event-context GUID, `PolicyConfig` (behind the `switching` feature) | `CoreCommand` | `AudioEvent` |
+| **Audio Core** | MTA | All COM interface pointers, session registry, volume applier, process-wide event-context GUID, `PolicyConfig` (behind the `switching` feature), `AppRouter` and its WinRT initialisation (behind the `app-routing` feature) | `CoreCommand` | `AudioEvent` |
 | **COM callback threads** (spawned by AudioSrv) | MTA | Nothing — only a cloned event sender | — | `AudioEvent` (enqueue and return immediately) |
-| **Reducer** | none | `StateManager` (the live `ProfileStore`, restore logic, `switch_generation` counter) | `AudioEvent`, `UiCommand` | `CoreCommand`, `Snapshot`, persist requests |
+| **Reducer** | none | `StateManager` (the live `ProfileStore`, restore logic, `switch_generation` counter, the volume lock's per-session loop limit, the pids routed this run) | `AudioEvent`, `UiCommand` | `CoreCommand`, `Snapshot`, persist requests |
 | **Persistence** | none | file handle, last-written hash, `.bak` rotation | persist requests | persist results (logged only) |
 | **UI (main)** | STA (winit, only while `eframe::run_native` is actually running) | egui context, the overlay window itself | `Snapshot` | `UiCommand` |
 | **Tray** | STA (its own Win32 message loop) | tray icon, its menu | menu clicks | `ToggleOverlay`, `Quit`, `ShowWidget`/`HideWidget`, `SetAutostart` (via a signal channel into the UI thread) |
@@ -236,6 +241,49 @@ activation. Its thread and window exist only once a toast has been shown,
 and no bitmap outlives the call that pushes a frame, so at rest it costs a
 thread and a hidden window handle.
 
+## Per-application rules
+
+An application row can carry two rules, opened from the row's rules button
+(two rails with knobs, next to mute) on a card under the row: "Lock volume"
+and "Play on". Only a named program gets them — a `pid:` key is not an
+identity — and the system's own sounds (pid 0) are never routed.
+
+- **Volume lock** (`SessionEntry.locked`, per device and application, like
+  the level it holds; `UiCommand::SetVolumeLock`). Locking an application
+  with no saved level saves the one it has. A change from outside Resonance
+  (`own_change: false`) that moves a locked session more than half a percent
+  away from the saved volume, or changes its mute, is not recorded: the
+  reducer sends the saved level back through the ordinary
+  `ApplySessionVolume`, whose echo is tagged as our own. The panel still
+  moves a locked level; the lock then holds the new one. Each session may be
+  put back at most four times a second (`rules.rs`); past that the lock
+  stands aside for 30 seconds, so an application that fights it cannot
+  loop, and the reducer queues a `RuleNotice` that the reducer thread logs
+  (the state crate has no logging dependency). After the pause the next
+  drift is put back again.
+- **Preferred output** (`ProfileStore.apps[process].preferred_endpoint`,
+  one per application: an application plays on one output, so a copy per
+  device entry could only disagree; `UiCommand::SetPreferredEndpoint`). The
+  audio core probes the private `AudioPolicyConfig` factory at startup
+  behind the `app-routing` feature (ADR-0006) and reports
+  `routing_available`; without it the choice is shown disabled with a note,
+  nothing is stored, and a preference kept from an earlier run is not
+  published as in effect. Only a present playback device can be chosen.
+  The reducer sends `SetProcessEndpoint` for each live process of the
+  application once (remembered by pid until the process has no session
+  left), for a new session as it appears, and for sessions waiting on their
+  device when it comes back. Choosing Default sends `ClearProcessEndpoint`
+  to the live processes; since Windows keeps the override for the
+  application itself, a preference cleared while it is not playing is
+  marked `clear_pending` and released at its next session. An existing
+  stream may need to reopen before Windows moves it.
+
+A locked row shows a padlock after its saved mark (a saved row that is not
+playing shows it before its level), and a routed row names its output in a
+caption ("on Headphones"). The card's controls are reached by Tab with the
+usual focus ring; Escape closes the list of outputs, then the card, then the
+panel.
+
 ## Visual language and themes
 
 Both renderers — the `egui` panel and the GDI widget — draw from one
@@ -308,7 +356,8 @@ resonance/
     ├── ADR-0002-ipolicyconfig.md
     ├── ADR-0003-ui-framework.md
     ├── ADR-0004-overlay-memory-budget.md
-    └── ADR-0005-corner-widget.md
+    ├── ADR-0005-corner-widget.md
+    └── ADR-0006-per-app-routing.md
 ```
 
 `resonance-state` must compile and test on any OS, with no dependency on
@@ -342,10 +391,11 @@ Single source of truth: `crates/resonance-core/src/messages.rs`.
   `IMMDeviceEnumerator::GetDevice` lookup, safe there) before the event is
   forwarded — a callback never performs that lookup itself.
 - `CoreCommand` — issued by the reducer, executed by the audio core (apply
-  a session's volume, switch the default endpoint, resync, or shut down).
+  a session's volume, switch the default endpoint, set or clear a process's
+  output, resync, or shut down).
 - `UiCommand` — issued by the UI/tray/hotkey/widget, consumed by the
   reducer (switch endpoint, set a session's volume/mute, forget a saved
-  entry, set the panel's, the cycle's or a device's shortcut, set
+  entry, lock a saved level, choose an application's output, set the panel's, the cycle's or a device's shortcut, set
   autostart, set the theme mode, preset or accent, set the corner
   widget's visibility or position, toggle the overlay, quit).
 - `Snapshot` — an owned, cheaply-cloneable read model published by the
@@ -353,9 +403,11 @@ Single source of truth: `crates/resonance-core/src/messages.rs`.
   rest of the system. Besides endpoints and live sessions (each with its
   process id, for the icon lookup) it carries every endpoint the store
   remembers (so a shortcut can name a device that is unplugged), the saved
-  entries for the endpoints present and whether switching is available — reported by the
+  entries for the endpoints present (each with its lock) and whether switching is available — reported by the
   audio core at startup, false in a build without the `switching`
-  feature, which is what puts the UI into profile-only mode.
+  feature, which is what puts the UI into profile-only mode. Likewise each
+  application's preferred output and whether routing is available, false
+  without the `app-routing` feature.
 - `ShortcutSet` / `DeviceHotkey` / `ShortcutAction` — every global shortcut
   and what it does, with the conflict rule described above.
 - `HotkeyConfig` / `RoleSet` / `ThemeMode` / `ThemeId` / `AccentId` — small
@@ -418,6 +470,9 @@ still loads instead of having the *whole* document rejected and silently
 replaced with an empty store on the next save. This was a real,
 measured failure mode once (a `hotkey` field added without a default broke
 loading of every profile file written before it), not a theoretical one.
+The per-application rules follow the same rule: `SessionEntry.locked` and
+every field of `ProfileStore.apps` read any JSON value, and a rule that
+cannot be read — or one under a `pid:` key — is dropped on its own.
 
 ## Hardening
 
