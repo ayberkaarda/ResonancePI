@@ -49,12 +49,26 @@ fn system_font() -> Option<Vec<u8>> {
 /// draws a small, fixed set of English strings and paints its icons, so one
 /// face is all it needs and all it loads.
 pub(crate) fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::empty();
-
     let data = match system_font() {
         Some(bytes) => egui::FontData::from_owned(bytes),
-        None => egui::FontData::from_static(include_bytes!("../assets/Inter-Regular.ttf")),
+        None => embedded_font(),
     };
+    install_font_data(ctx, data);
+}
+
+fn embedded_font() -> egui::FontData {
+    egui::FontData::from_static(include_bytes!("../assets/Inter-Regular.ttf"))
+}
+
+/// Installs the embedded face only, so tests lay text out the same way on
+/// every machine whatever fonts it has.
+#[cfg(test)]
+pub(crate) fn install_embedded_font(ctx: &egui::Context) {
+    install_font_data(ctx, embedded_font());
+}
+
+fn install_font_data(ctx: &egui::Context, data: egui::FontData) {
+    let mut fonts = egui::FontDefinitions::empty();
     fonts.font_data.insert(FONT_NAME.to_owned(), Arc::new(data));
 
     fonts
