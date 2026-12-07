@@ -443,7 +443,7 @@ fn reducer_thread_main(mut ch: ReducerChannels) {
     while let Ok(event) = ch.ev_rx.try_recv() {
         handle_audio_event(&mut ch, event);
     }
-    let removed = ch.state.prune(std::time::SystemTime::now());
+    let removed = ch.state.prune_at_startup(std::time::SystemTime::now());
     if removed > 0 {
         info!(
             removed,
@@ -489,7 +489,18 @@ fn reducer_thread_main(mut ch: ReducerChannels) {
             },
             recv(ch.persist_result_rx) -> message => {
                 if let Ok(result) = message {
-                    ch.state.on_persist_result(result);
+                    // An import waiting for this write may run now.
+                    let autostart = ch.state.settings().autostart;
+                    let dispatches = ch.state.on_persist_result(result);
+                    if !dispatches.is_empty() || ch.state.is_dirty() {
+                        apply_dispatches(&ch.state, dispatches, &ch.cmd_tx);
+                        let now_autostart = ch.state.settings().autostart;
+                        if now_autostart != autostart {
+                            apply_ui_side_effects(&UiCommand::SetAutostart(now_autostart));
+                        }
+                        send_due_persist_request(&mut ch);
+                        publish_snapshot(&ch.state, &ch.snapshot_tx);
+                    }
                 }
             },
             recv(persist_poll) -> _ => send_due_persist_request(&mut ch),
@@ -600,7 +611,9 @@ fn publish_snapshot(state: &StateManager, snapshot_tx: &Sender<Snapshot>) {
 /// result left over from a periodic write that raced the shutdown signal.
 fn drain_persist_results(state: &mut StateManager, persist_result_rx: &Receiver<PersistResult>) {
     while let Ok(result) = persist_result_rx.try_recv() {
-        state.on_persist_result(result);
+        // Commands an import would send are moot at shutdown; its write is
+        // still flushed below.
+        let _ = state.on_persist_result(result);
     }
 }
 
@@ -618,16 +631,23 @@ fn flush_synchronously(
 ) {
     drain_persist_results(state, persist_result_rx);
 
-    while let Some(request) = state.flush_persist_request() {
-        if persist_tx.send(request).is_err() {
-            warn!("persistence thread gone, could not flush pending profile write");
+    let deadline = Instant::now() + SHUTDOWN_WRITE_WAIT;
+    loop {
+        // An import that was waiting for a write may have run meanwhile;
+        // its own write is handed over on the next turn.
+        while let Some(request) = state.flush_persist_request() {
+            if persist_tx.send(request).is_err() {
+                warn!("persistence thread gone, could not flush pending profile write");
+                return;
+            }
+        }
+        if state.persist_in_flight() == 0 {
             return;
         }
-    }
-    let deadline = Instant::now() + SHUTDOWN_WRITE_WAIT;
-    while state.persist_in_flight() > 0 {
         match persist_result_rx.recv_deadline(deadline) {
-            Ok(result) => state.on_persist_result(result),
+            Ok(result) => {
+                let _ = state.on_persist_result(result);
+            }
             Err(_) => {
                 warn!(
                     pending = state.persist_in_flight(),
