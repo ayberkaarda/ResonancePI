@@ -381,6 +381,13 @@ fn seed_startup_state(
         default = startup.default_render.as_deref().unwrap_or("<none>"),
         "seeded the state manager from the audio core's bootstrap snapshot"
     );
+
+    // Only now may the device priority rules act: the seeding above is the
+    // machine as it already was, not devices arriving one by one. Starting
+    // applies each rule that is on once (ADR-0008).
+    let dispatches = state.start_priority_rules(Instant::now());
+    apply_dispatches(state, dispatches, cmd_tx);
+    log_rule_notices(state);
 }
 
 /// Persistence thread body: the only thread that ever calls
