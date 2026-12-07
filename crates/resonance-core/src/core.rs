@@ -41,9 +41,9 @@ use windows::Win32::Media::Audio::{
     DisconnectReasonSessionDisconnected, DisconnectReasonSessionLogoff, EDataFlow, ERole,
     IAudioSessionControl, IAudioSessionControl2, IAudioSessionEvents, IAudioSessionEvents_Impl,
     IAudioSessionManager2, IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDevice,
-    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume,
-    MMDeviceEnumerator, DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED,
-    DEVICE_STATE_NOTPRESENT, DEVICE_STATE_UNPLUGGED,
+    IMMDeviceEnumerator, IMMEndpoint, IMMNotificationClient, IMMNotificationClient_Impl,
+    ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE, DEVICE_STATE_ACTIVE,
+    DEVICE_STATE_DISABLED, DEVICE_STATE_NOTPRESENT, DEVICE_STATE_UNPLUGGED,
 };
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
 use windows::Win32::System::Com::{
@@ -61,14 +61,11 @@ use windows_core::{
 
 use crate::messages::{
     AudioEvent, CoreCommand, CoreError, DataFlow, DisconnectReason, EndpointId, EndpointState,
-    EndpointView, ProcessKey, Role, RoleSet, SessionInfo, SessionInstanceId, SessionState,
+    EndpointView, ProcessKey, Role, RoleDefaults, RoleSet, SessionInfo, SessionInstanceId,
+    SessionState,
 };
 #[cfg(feature = "switching")]
 use crate::policy_config::PolicyConfig;
-
-/// The role reported as "the" default render endpoint at startup. Windows'
-/// "Default Device" in the sound control panel maps to the console role.
-const DEFAULT_ROLE: ERole = eConsole;
 
 /// Upper bound for a process image path, in UTF-16 code units.
 ///
@@ -108,6 +105,8 @@ pub struct CoreStartup {
     pub endpoints: Vec<EndpointView>,
     /// Default render endpoint for the console role, if one exists.
     pub default_render: Option<EndpointId>,
+    /// Default render endpoint for each role, as far as Windows reports one.
+    pub role_defaults: RoleDefaults,
     /// Whether `CoreCommand::SetDefaultEndpoint` can take effect: the
     /// `switching` feature is compiled in and its startup check succeeded.
     pub switching_available: bool,
@@ -236,6 +235,9 @@ fn core_thread_main(
                 Ok(RawCoreEvent::DeviceAdded { id }) => {
                     core.on_device_added(id);
                 }
+                Ok(RawCoreEvent::DeviceStateChanged { id, state }) => {
+                    core.on_device_state_changed(id, state);
+                }
                 Err(_) => {
                     // Unreachable in practice: `core` owns a sender for this
                     // channel, so it cannot disconnect while the loop runs.
@@ -358,7 +360,12 @@ impl AudioCore {
 
     fn bootstrap_snapshot(&mut self) -> Result<CoreStartup, CoreError> {
         let endpoints = self.active_render_endpoints()?;
-        let default_render = self.default_render_endpoint();
+        let role_defaults = RoleDefaults {
+            console: self.default_render_endpoint(eConsole),
+            multimedia: self.default_render_endpoint(eMultimedia),
+            communications: self.default_render_endpoint(eCommunications),
+        };
+        let default_render = role_defaults.console.clone();
         #[cfg(feature = "switching")]
         let switching_available = self.policy.is_some();
         #[cfg(not(feature = "switching"))]
@@ -367,6 +374,7 @@ impl AudioCore {
         Ok(CoreStartup {
             endpoints,
             default_render,
+            role_defaults,
             switching_available,
         })
     }
@@ -529,28 +537,42 @@ impl AudioCore {
         // property store read can fail transiently. Neither is worth dropping
         // the event over — an endpoint listed under its id is still an endpoint
         // the user can select — and the failure is logged where it happens.
-        let friendly_name = self
-            .resolve_friendly_name(&id)
+        let device = self.lookup_device(&id);
+        let friendly_name = device
+            .as_ref()
+            .and_then(|device| {
+                friendly_name(device)
+                    .inspect_err(
+                        |err| warn!(%id, error = ?err, "could not read the endpoint display name"),
+                    )
+                    .ok()
+            })
             .unwrap_or_else(|| id.clone());
-        debug!(%id, %friendly_name, "endpoint added");
-        self.emit(AudioEvent::EndpointAdded { id, friendly_name });
+        let flow = resolve_flow(device.as_ref(), &id);
+        debug!(%id, %friendly_name, ?flow, "endpoint added");
+        self.emit(AudioEvent::EndpointAdded {
+            id,
+            friendly_name,
+            flow,
+        });
     }
 
-    /// Look one endpoint up by id and read its display name.
-    ///
-    /// `None` means the device could not be reached or has no readable name;
-    /// both causes are logged here, so callers only have to decide what to
-    /// substitute.
-    fn resolve_friendly_name(&self, id: &EndpointId) -> Option<Arc<str>> {
+    /// Finish the work `OnDeviceStateChanged` could not do itself: tell a
+    /// playback device from a recording one.
+    fn on_device_state_changed(&self, id: EndpointId, state: EndpointState) {
+        let flow = resolve_flow(self.lookup_device(&id).as_ref(), &id);
+        self.emit(AudioEvent::EndpointStateChanged { id, state, flow });
+    }
+
+    /// Look one endpoint up by id. `None` means the device could not be
+    /// reached; that is logged here.
+    fn lookup_device(&self, id: &EndpointId) -> Option<IMMDevice> {
         let wide = wide_nul(id);
         // SAFETY: runs on the audio core thread that owns `self.enumerator`.
         // `wide` is a NUL-terminated wide copy of `id` that outlives the call,
-        // and the device returned is owned by this scope and released in it.
-        let device = unsafe { self.enumerator.GetDevice(PCWSTR(wide.as_ptr())) }
+        // and the device returned is owned by the caller.
+        unsafe { self.enumerator.GetDevice(PCWSTR(wide.as_ptr())) }
             .inspect_err(|e| warn!(%id, error = %e, "IMMDeviceEnumerator::GetDevice failed"))
-            .ok()?;
-        friendly_name(&device)
-            .inspect_err(|err| warn!(%id, error = ?err, "could not read the endpoint display name"))
             .ok()
     }
 
@@ -608,17 +630,14 @@ impl AudioCore {
         }
     }
 
-    fn default_render_endpoint(&self) -> Option<EndpointId> {
+    fn default_render_endpoint(&self, role: ERole) -> Option<EndpointId> {
         // SAFETY: runs on the audio core thread that owns `self.enumerator`.
         // A missing default device is reported as an error HRESULT rather than
         // a null pointer, and is handled below.
-        let device = match unsafe {
-            self.enumerator
-                .GetDefaultAudioEndpoint(eRender, DEFAULT_ROLE)
-        } {
+        let device = match unsafe { self.enumerator.GetDefaultAudioEndpoint(eRender, role) } {
             Ok(device) => device,
             Err(e) => {
-                debug!(error = %e, "no default render endpoint for the console role");
+                debug!(error = %e, role = role.0, "no default render endpoint for a role");
                 return None;
             }
         };
@@ -797,9 +816,15 @@ enum RawCoreEvent {
         endpoint: EndpointId,
         control: MtaSessionControl,
     },
-    /// A new device, still needing its display name looked up — again a COM
-    /// call, and again not one the callback may make.
+    /// A new device, still needing its display name and its flow looked up —
+    /// again COM calls, and again not ones the callback may make.
     DeviceAdded { id: EndpointId },
+    /// A device's new state, still needing its flow looked up, so a
+    /// recording device is never taken for a playback one.
+    DeviceStateChanged {
+        id: EndpointId,
+        state: EndpointState,
+    },
 }
 
 /// An owned `IAudioSessionControl` reference in transit between two threads of
@@ -1291,7 +1316,11 @@ impl IMMNotificationClient_Impl for DeviceNotifySink_Impl {
             return Ok(());
         };
         trace!(device = %id, ?state, "OnDeviceStateChanged");
-        self.emit(AudioEvent::EndpointStateChanged { id, state });
+        // No `emit` here either: whether this is a playback or a recording
+        // device is a COM call away, which the core thread makes.
+        let _ = self
+            .raw_tx
+            .send(RawCoreEvent::DeviceStateChanged { id, state });
         Ok(())
     }
 
@@ -1390,11 +1419,48 @@ fn endpoint_view(device: &IMMDevice) -> Result<EndpointView, CoreError> {
 
     let friendly_name = friendly_name(device)?;
 
+    // Enumerated as a render endpoint, so that is what it is if it will not
+    // say.
+    let flow = device_flow(device).unwrap_or(DataFlow::Render);
+
     Ok(EndpointView {
         id,
         friendly_name,
         state,
+        flow,
     })
+}
+
+/// Read whether `device` plays or records, through `IMMEndpoint`.
+fn device_flow(device: &IMMDevice) -> Option<DataFlow> {
+    let endpoint: IMMEndpoint = device
+        .cast()
+        .inspect_err(|e| warn!(error = %e, "IMMDevice does not expose IMMEndpoint"))
+        .ok()?;
+    // SAFETY: `endpoint` is a live interface owned by this scope, used on the
+    // thread that obtained it.
+    let flow = unsafe { endpoint.GetDataFlow() }
+        .inspect_err(|e| warn!(error = %e, "IMMEndpoint::GetDataFlow failed"))
+        .ok()?;
+    data_flow(flow)
+}
+
+/// A device's flow, read from the device when it can be reached and
+/// otherwise from its id. Endpoint ids carry the flow as the third field of
+/// their leading `{0.0.F.…}` group (0 playback, 1 recording); that layout is
+/// not documented, so it is only the fallback.
+fn resolve_flow(device: Option<&IMMDevice>, id: &EndpointId) -> DataFlow {
+    device
+        .and_then(device_flow)
+        .unwrap_or_else(|| flow_from_id(id))
+}
+
+fn flow_from_id(id: &str) -> DataFlow {
+    if id.starts_with("{0.0.1.") {
+        DataFlow::Capture
+    } else {
+        DataFlow::Render
+    }
 }
 
 /// Read `IMMDevice::GetId` and copy it into an owned `EndpointId`.
@@ -1535,12 +1601,23 @@ mod tests {
     /// actually delivers these callbacks is verified by running the binary
     /// against real hardware.
     ///
-    /// `OnDeviceAdded` is checked on the internal channel rather than the event
-    /// channel on purpose. The callback may not call into COM, so all it can do
-    /// is capture the id; the `EndpointAdded` event is not formed until the core
-    /// thread has looked the device's display name up. That second half needs a
+    /// `OnDeviceAdded` and `OnDeviceStateChanged` are checked on the internal
+    /// channel rather than the event channel on purpose. The callbacks may not
+    /// call into COM, so all they can do is capture the id; their events are
+    /// not formed until the core thread has looked the device's display name
+    /// and flow up. That second half needs a
     /// live device and an initialised apartment, so it is exercised by running
     /// against real hardware rather than here.
+    #[test]
+    fn an_unreachable_device_is_told_apart_by_its_id() {
+        assert_eq!(flow_from_id(TEST_ID), DataFlow::Render);
+        assert_eq!(
+            flow_from_id("{0.0.1.00000000}.{11111111-2222-3333-4444-555555555555}"),
+            DataFlow::Capture
+        );
+        assert_eq!(flow_from_id("unexpected"), DataFlow::Render);
+    }
+
     #[test]
     fn notification_callbacks_enqueue_owned_events() {
         let (tx, rx) = unbounded();
@@ -1569,18 +1646,17 @@ mod tests {
             RawCoreEvent::DeviceAdded { id } => assert_eq!(&*id, TEST_ID),
             _ => panic!("expected DeviceAdded"),
         }
-        assert!(
-            raw_rx.try_recv().is_err(),
-            "only OnDeviceAdded uses the internal channel here"
-        );
-
-        match rx.try_recv().expect("EndpointStateChanged") {
-            AudioEvent::EndpointStateChanged { id, state } => {
+        match raw_rx.try_recv().expect("DeviceStateChanged") {
+            RawCoreEvent::DeviceStateChanged { id, state } => {
                 assert_eq!(&*id, TEST_ID);
                 assert_eq!(state, EndpointState::Unplugged);
             }
-            _ => panic!("expected EndpointStateChanged"),
+            _ => panic!("expected DeviceStateChanged"),
         }
+        assert!(
+            raw_rx.try_recv().is_err(),
+            "only the device callbacks use the internal channel here"
+        );
         match rx.try_recv().expect("DefaultEndpointChanged") {
             AudioEvent::DefaultEndpointChanged { flow, role, id } => {
                 assert_eq!(flow, DataFlow::Render);

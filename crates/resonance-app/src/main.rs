@@ -603,11 +603,15 @@ fn describe_event(event: &AudioEvent) -> String {
             let id = id.as_deref().unwrap_or("<none>");
             format!("DefaultEndpointChanged flow={flow:?} role={role:?} id={id}")
         }
-        AudioEvent::EndpointStateChanged { id, state } => {
-            format!("EndpointStateChanged   state={state:?} id={id}")
+        AudioEvent::EndpointStateChanged { id, state, flow } => {
+            format!("EndpointStateChanged   state={state:?} flow={flow:?} id={id}")
         }
-        AudioEvent::EndpointAdded { id, friendly_name } => {
-            format!("EndpointAdded          id={id} name={friendly_name}")
+        AudioEvent::EndpointAdded {
+            id,
+            friendly_name,
+            flow,
+        } => {
+            format!("EndpointAdded          id={id} name={friendly_name} flow={flow:?}")
         }
         AudioEvent::EndpointRemoved(id) => format!("EndpointRemoved        id={id}"),
         AudioEvent::SessionCreated { endpoint, session } => format!(
