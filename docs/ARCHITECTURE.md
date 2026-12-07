@@ -337,7 +337,8 @@ microphone level is the microphone's level.
   session is never hooked, and a session that expires or is disconnected
   has its handle released at once (its sink posts `SessionEnded` to the
   core thread), for playback and recording alike, so a recorder started and
-  closed over and over leaves nothing behind. `SessionInfo.state` carries
+  closed over and over leaves nothing behind. The reducer drops an expired
+  session from the live view at once, as it does a disconnected one. `SessionInfo.state` carries
   whether a session was playing when it was hooked.
 - **Reducer.** Recording devices are kept in the live view with their flow
   and published apart (`capture_endpoints`, `capture_default` for the
@@ -356,7 +357,9 @@ microphone level is the microphone's level.
   recording devices drops them instead of reading them as outputs. A
   remembered device whose stored flow disagrees with what the device
   reports, and one learned from a default-input notification that arrived
-  before the device, takes the device's flow.
+  before the device, takes the device's flow; whichever way a device is
+  found to record, its levels and locks are dropped. A device listed under
+  both keys (a hand-merged file) keeps its playback record.
 - **Rules.** Per-app output and the volume lock stay playback rules: a
   session on a recording device is never routed, a recording device is
   never a preferred output, and an input row has no rules card.
@@ -366,9 +369,11 @@ microphone level is the microphone's level.
   microphone"); an input row mutes with a microphone glyph and has no saved
   mark; the empty state says "Nothing recording from …" and a machine with
   no recording device says so.
-- **Default status.** With switching available, a device line says
-  "Default output" or "Default input" only when the device holds every
-  role a switch changes; a device that is the multimedia default while
+- **Default status.** The tab mark goes to the device holding the roles a
+  switch changes (`Snapshot::default_holder`: the default of the first
+  configured role, multimedia first). With switching available, a device
+  line says "Default output" or "Default input" only when the device holds
+  every configured role; a device that is the multimedia default while
   calls go elsewhere still offers "Make default".
 
 ## Profiles: export, import and cleanup
@@ -480,9 +485,20 @@ only thing that applies it, so the store keeps one owner.
 - **Resync and restore.** A switch queues a resync and then each restore.
   The resync's reading of a session describes it before the restore lands,
   so it is not recorded while that restore is in flight (`restoring`, set
-  when a saved level is sent and cleared by the session's next change);
-  otherwise it would replace the saved level with the very one being
-  undone.
+  when a saved level is sent; cleared by the session's next change, by a
+  seed or a forget of its entry, and ignored after two seconds, so a write
+  that never echoes cannot hide a later reading); otherwise it would
+  replace the saved level with the very one being undone.
+- **Imports and recording devices.** An import gives no level to a
+  recording device this machine knows, present or remembered, nor to a
+  present device whose flow is not known yet, and never stores one as a
+  playback device; only a session on a device known to play gets a level
+  applied live. Whether a file brings anything is judged after those
+  levels are left out, so a file whose only level was a microphone's is
+  refused as empty instead of letting a Replace erase every saved output.
+  A version or schema number that is present but cannot be read is refused
+  as a format this build does not know. The export limits count the
+  playback devices only, since nothing else is exported.
 - **Last seen.** A saved row of an application that is not playing shows
   that time as a caption ("Seen 3 days ago") when it is known.
 
