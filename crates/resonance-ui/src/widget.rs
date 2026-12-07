@@ -1970,6 +1970,8 @@ mod tests {
             live_sessions: Arc::from(Vec::new()),
             saved: Arc::from(Vec::new()),
             switching_available: true,
+            routes: Arc::from(Vec::new()),
+            routing_available: false,
             revision: 1,
         };
         let rows = rows_for(Some(&snapshot));

@@ -4,6 +4,14 @@ pub type EndpointId = Arc<str>;
 pub type SessionInstanceId = Arc<str>;
 pub type ProcessKey = Arc<str>;
 
+/// Whether a process key names a program rather than standing in for one with
+/// its pid (`pid:<n>`, used when the image name could not be read). A pid is
+/// not an identity — it is reused — so only a named program is ever saved or
+/// given a rule.
+pub fn has_stable_identity(process: &str) -> bool {
+    !process.is_empty() && !process.starts_with("pid:")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataFlow {
     Render,
@@ -486,6 +494,17 @@ pub enum CoreCommand {
         roles: RoleSet,
     },
     ResyncEndpoint(EndpointId),
+    /// Ask Windows to play this process on `endpoint` (per-app routing,
+    /// behind the `app-routing` feature). Dropped when routing is
+    /// unavailable.
+    SetProcessEndpoint {
+        pid: u32,
+        endpoint: EndpointId,
+    },
+    /// Remove this process's per-app output, so it follows the default again.
+    ClearProcessEndpoint {
+        pid: u32,
+    },
     Shutdown,
 }
 
@@ -504,6 +523,20 @@ pub enum UiCommand {
     ForgetProfileEntry {
         endpoint: EndpointId,
         process: ProcessKey,
+    },
+    /// Hold an application's saved level on a device: a change made outside
+    /// Resonance is put back. Ignored for a process without a stable name.
+    SetVolumeLock {
+        endpoint: EndpointId,
+        process: ProcessKey,
+        locked: bool,
+    },
+    /// The output an application plays on, or `None` to follow the default.
+    /// Refused while routing is unavailable, for a device that is not a
+    /// present playback device, and for a process without a stable name.
+    SetPreferredEndpoint {
+        process: ProcessKey,
+        endpoint: Option<EndpointId>,
     },
     /// The panel's shortcut. Refused if another shortcut already uses it.
     SetHotkey(HotkeyConfig),
@@ -534,6 +567,15 @@ pub struct SavedEntryView {
     pub process: ProcessKey,
     pub volume: f32,
     pub muted: bool,
+    /// A change made outside Resonance is put back to this level.
+    pub locked: bool,
+}
+
+/// An application's preferred output device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppRoute {
+    pub process: ProcessKey,
+    pub endpoint: EndpointId,
 }
 
 #[derive(Clone)]
@@ -563,6 +605,12 @@ pub struct Snapshot {
     /// interface at startup) Resonance runs in profile-only mode: levels still
     /// follow a default changed in Windows, but nothing offers to change it.
     pub switching_available: bool,
+    /// Every application with a preferred output device, sorted by process.
+    pub routes: Arc<[AppRoute]>,
+    /// Whether an application's output can be chosen from this application
+    /// (the `app-routing` feature, and Windows answering to it at startup).
+    /// When it cannot, the panel shows the choice disabled.
+    pub routing_available: bool,
     pub revision: u64,
 }
 
@@ -608,6 +656,21 @@ impl Snapshot {
             .chain(self.known_endpoints.iter())
             .find(|endpoint| &endpoint.id == id)
             .map(|endpoint| endpoint.friendly_name.clone())
+    }
+
+    /// The device `process` prefers to play on, if it has one.
+    pub fn route_for(&self, process: &str) -> Option<&EndpointId> {
+        self.routes
+            .iter()
+            .find(|route| &*route.process == process)
+            .map(|route| &route.endpoint)
+    }
+
+    /// Whether `process` has its level held on `endpoint`.
+    pub fn is_locked(&self, endpoint: &EndpointId, process: &str) -> bool {
+        self.saved
+            .iter()
+            .any(|entry| &entry.endpoint == endpoint && &*entry.process == process && entry.locked)
     }
 
     /// The device that holds the roles a switch changes: the default for the
@@ -838,6 +901,8 @@ mod tests {
             live_sessions: Arc::from(Vec::new()),
             saved: Arc::from(Vec::new()),
             switching_available: true,
+            routes: Arc::from(Vec::new()),
+            routing_available: false,
             revision: 1,
         }
     }
@@ -955,6 +1020,33 @@ mod tests {
         let mut defaults = RoleDefaults::default();
         assert!(defaults.set(Role::Console, Some(a.clone())));
         assert!(!defaults.set(Role::Console, Some(a)));
+    }
+
+    #[test]
+    fn only_a_named_program_has_a_stable_identity() {
+        assert!(has_stable_identity("spotify.exe"));
+        assert!(!has_stable_identity("pid:4120"));
+        assert!(!has_stable_identity(""));
+    }
+
+    #[test]
+    fn routes_and_locks_are_read_per_application() {
+        let mut snap = snapshot(vec![endpoint("a", EndpointState::Active)], Some("a"));
+        snap.routes = Arc::from(vec![AppRoute {
+            process: Arc::from("spotify.exe"),
+            endpoint: Arc::from("b"),
+        }]);
+        snap.saved = Arc::from(vec![SavedEntryView {
+            endpoint: Arc::from("a"),
+            process: Arc::from("spotify.exe"),
+            volume: 0.4,
+            muted: false,
+            locked: true,
+        }]);
+        assert_eq!(snap.route_for("spotify.exe").map(|id| &**id), Some("b"));
+        assert_eq!(snap.route_for("discord.exe"), None);
+        assert!(snap.is_locked(&Arc::from("a"), "spotify.exe"));
+        assert!(!snap.is_locked(&Arc::from("b"), "spotify.exe"));
     }
 
     #[test]

@@ -59,6 +59,8 @@ use windows_core::{
     implement, Error as ComError, Interface, Ref, Result as ComResult, BOOL, GUID, PCWSTR, PWSTR,
 };
 
+#[cfg(feature = "app-routing")]
+use crate::app_routing::AppRouter;
 use crate::messages::{
     AudioEvent, CoreCommand, CoreError, DataFlow, DisconnectReason, EndpointId, EndpointState,
     EndpointView, ProcessKey, Role, RoleDefaults, RoleSet, SessionInfo, SessionInstanceId,
@@ -110,6 +112,10 @@ pub struct CoreStartup {
     /// Whether `CoreCommand::SetDefaultEndpoint` can take effect: the
     /// `switching` feature is compiled in and its startup check succeeded.
     pub switching_available: bool,
+    /// Whether `CoreCommand::SetProcessEndpoint` can take effect: the
+    /// `app-routing` feature is compiled in and Windows answered its startup
+    /// probe.
+    pub routing_available: bool,
 }
 
 /// Handle to the running audio core thread.
@@ -320,6 +326,12 @@ struct AudioCore {
     /// switching requests are logged and dropped instead of failing.
     #[cfg(feature = "switching")]
     policy: Option<PolicyConfig>,
+    /// Per-application output routing, when it is both compiled in and
+    /// available on this machine (ADR-0006). `None` means the startup probe
+    /// could not obtain the audio policy factory; routing requests are then
+    /// logged and dropped.
+    #[cfg(feature = "app-routing")]
+    router: Option<AppRouter>,
 }
 
 impl AudioCore {
@@ -358,6 +370,8 @@ impl AudioCore {
             raw_tx,
             #[cfg(feature = "switching")]
             policy: probe_policy_config(),
+            #[cfg(feature = "app-routing")]
+            router: probe_app_router(),
         })
     }
 
@@ -373,12 +387,17 @@ impl AudioCore {
         let switching_available = self.policy.is_some();
         #[cfg(not(feature = "switching"))]
         let switching_available = false;
+        #[cfg(feature = "app-routing")]
+        let routing_available = self.router.is_some();
+        #[cfg(not(feature = "app-routing"))]
+        let routing_available = false;
 
         Ok(CoreStartup {
             endpoints,
             default_render,
             role_defaults,
             switching_available,
+            routing_available,
         })
     }
 
@@ -677,6 +696,41 @@ impl AudioCore {
         warn!(%id, "SetDefaultEndpoint ignored: built without the `switching` feature");
     }
 
+    /// Make `endpoint` the output `pid` plays on, or with `None` remove the
+    /// override. Like switching, routing is unsupported API: a failure is a
+    /// log line, and the process keeps playing where it was.
+    #[cfg(feature = "app-routing")]
+    fn route_process(&self, pid: u32, endpoint: Option<&EndpointId>) {
+        let Some(router) = self.router.as_ref() else {
+            warn!(pid, "per-app routing ignored: unavailable on this system");
+            return;
+        };
+        let result = match endpoint {
+            Some(endpoint) => router.set_process_endpoint(pid, endpoint),
+            None => router.clear_process_endpoint(pid),
+        };
+        match result {
+            Ok(()) => debug!(
+                pid,
+                endpoint = endpoint.map(|id| &**id),
+                "per-app output written"
+            ),
+            Err(e) => {
+                warn!(pid, endpoint = endpoint.map(|id| &**id), error = %e, "per-app output could not be written")
+            }
+        }
+    }
+
+    /// Without the `app-routing` feature the request is logged and dropped.
+    #[cfg(not(feature = "app-routing"))]
+    fn route_process(&self, pid: u32, endpoint: Option<&EndpointId>) {
+        warn!(
+            pid,
+            endpoint = endpoint.map(|id| &**id),
+            "per-app routing ignored: built without the `app-routing` feature"
+        );
+    }
+
     fn handle(&mut self, command: CoreCommand) {
         match command {
             CoreCommand::Shutdown => {}
@@ -687,6 +741,10 @@ impl AudioCore {
             } => self.apply_session_volume(&instance, volume, muted),
             CoreCommand::SetDefaultEndpoint { id, roles } => self.set_default_endpoint(&id, roles),
             CoreCommand::ResyncEndpoint(id) => self.resync_endpoint(&id),
+            CoreCommand::SetProcessEndpoint { pid, endpoint } => {
+                self.route_process(pid, Some(&endpoint));
+            }
+            CoreCommand::ClearProcessEndpoint { pid } => self.route_process(pid, None),
         }
     }
 }
@@ -711,6 +769,25 @@ fn probe_policy_config() -> Option<PolicyConfig> {
         }
         Err(e) => {
             warn!(error = %e, "IPolicyConfig unavailable, continuing without default endpoint switching");
+            None
+        }
+    }
+}
+
+/// Startup probe for per-application routing, the counterpart of
+/// [`probe_policy_config`]: obtaining the factory shows the private interface
+/// is there, not that its slots are where the binding expects them.
+///
+/// Runs on the audio core thread; the router never leaves it.
+#[cfg(feature = "app-routing")]
+fn probe_app_router() -> Option<AppRouter> {
+    match AppRouter::new() {
+        Ok(router) => {
+            debug!("audio policy factory available, per-app routing is enabled");
+            Some(router)
+        }
+        Err(e) => {
+            warn!(error = %e, "audio policy factory unavailable, continuing without per-app routing");
             None
         }
     }

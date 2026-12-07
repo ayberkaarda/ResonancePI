@@ -3481,6 +3481,8 @@ mod tests {
             live_sessions: sessions.into(),
             saved: Arc::from(Vec::new()),
             switching_available: true,
+            routes: Arc::from(Vec::new()),
+            routing_available: false,
             revision: 1,
         }
     }
@@ -3651,6 +3653,7 @@ mod tests {
             process: Arc::from("spotify.exe"),
             volume: 0.4,
             muted: false,
+            locked: false,
         }]);
 
         assert!(is_saved(&snap, &Arc::from("a"), &Arc::from("spotify.exe")));
@@ -4029,6 +4032,7 @@ mod tests {
                 process: Arc::from("spotify.exe"),
                 volume: 0.5,
                 muted: false,
+                locked: false,
             }]);
         }
         s.set_snapshot(snap);
@@ -4109,6 +4113,7 @@ mod tests {
             process: Arc::from(process),
             volume: 0.3,
             muted: false,
+            locked: false,
         };
         // Firefox plays unsaved, so the only Forget on the device is the
         // offline Spotify entry's.

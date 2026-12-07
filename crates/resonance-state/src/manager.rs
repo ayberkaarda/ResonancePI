@@ -262,6 +262,7 @@ impl StateManager {
                         process: process.clone(),
                         volume: clamp_volume(entry.volume),
                         muted: entry.muted,
+                        locked: false,
                     })
             })
             .collect();
@@ -310,6 +311,8 @@ impl StateManager {
             live_sessions: live_sessions.into(),
             saved: saved.into(),
             switching_available: self.switching_available,
+            routes: Arc::from(Vec::new()),
+            routing_available: false,
             revision: self.revision,
         }
     }
@@ -705,6 +708,7 @@ impl StateManager {
                 self.mark_dirty();
                 Vec::new()
             }
+            UiCommand::SetVolumeLock { .. } | UiCommand::SetPreferredEndpoint { .. } => Vec::new(),
             // Overlay lifetime and process exit belong to the UI/app layer.
             UiCommand::ToggleOverlay | UiCommand::Quit => Vec::new(),
         }
