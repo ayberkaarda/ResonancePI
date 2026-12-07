@@ -15,7 +15,9 @@ is a lightweight background tool that maintains that profile itself: it
 observes live sessions, records user-initiated volume/mute changes per
 endpoint, and re-applies the right profile whenever the default endpoint
 changes or a new session appears — surfaced through a small always-on-top
-overlay, a tray icon, and a configurable global keyboard shortcut.
+overlay, a tray icon, and configurable global keyboard shortcuts: one that
+shows the overlay, one that moves to the next output device, and one per
+device.
 
 ## Component diagram
 
@@ -59,7 +61,11 @@ flowchart LR
     end
 
     subgraph HotkeyTh["Hotkey thread (independent Win32 message loop)"]
-        Hotkey["RegisterHotKey / WM_HOTKEY"]
+        Hotkey["RegisterHotKey / WM_HOTKEY, one id per shortcut"]
+    end
+
+    subgraph ToastTh["Toast thread (independent Win32 message loop, started on first use)"]
+        Toast["Click-through layered window"]
     end
 
     subgraph WidgetTh["Corner widget thread (independent Win32 message loop)"]
@@ -84,7 +90,8 @@ flowchart LR
     Repo --> Json
     Overlay --> Bridge
     Tray -- ToggleOverlay / Quit / settings --> Bridge
-    Hotkey -- ToggleOverlay --> Bridge
+    Hotkey -- ToggleOverlay / SwitchEndpoint --> Bridge
+    Hotkey -- switch confirmation --> Toast
     Widget -- ToggleOverlay --> Bridge
 ```
 
@@ -98,7 +105,8 @@ flowchart LR
 | **Persistence** | none | file handle, last-written hash, `.bak` rotation | persist requests | persist results (logged only) |
 | **UI (main)** | STA (winit, only while `eframe::run_native` is actually running) | egui context, the overlay window itself | `Snapshot` | `UiCommand` |
 | **Tray** | STA (its own Win32 message loop) | tray icon, its menu | menu clicks | `ToggleOverlay`, `Quit`, `ShowWidget`/`HideWidget`, `SetAutostart` (via a signal channel into the UI thread) |
-| **Hotkey** | STA (its own Win32 message loop, `RegisterHotKey`/`WM_HOTKEY`) | the registered global shortcut | `WM_HOTKEY` | `UiCommand::ToggleOverlay` (same signal channel) |
+| **Hotkey** | STA (its own Win32 message loop, `RegisterHotKey`/`WM_HOTKEY`) | every registered global shortcut, each under its own id | `WM_HOTKEY`; a re-registration request (a thread message) whenever a shortcut is recorded, cleared, paused for the recorder or resumed | `ToggleOverlay` (same signal channel); `UiCommand::SwitchEndpoint` directly; a toast to show |
+| **Toast** | STA (its own Win32 message loop, started the first time a toast is shown) | one hidden layered window, `WS_EX_LAYERED \| WS_EX_NOACTIVATE \| WS_EX_TRANSPARENT \| WS_EX_TOOLWINDOW \| WS_EX_TOPMOST` | the toast to show (a thread message), its hold and fade timers | nothing |
 | **Corner widget** | STA (its own Win32 message loop) | one layered window, `WS_EX_LAYERED \| WS_EX_TOPMOST \| WS_EX_TOOLWINDOW`: a badge at rest, a device list on hover | clicks, `WM_SETTINGCHANGE` | `ToggleOverlay` on a click on the badge or "Open panel"; `UiCommand::SwitchEndpoint` / `SetWidgetPosition` directly; `HideWidget` from its right-click "Hide icon" |
 | **Icon worker** | STA (started the first time the overlay asks for an icon, then idle in its queue) | nothing but the shell objects of the extraction in progress | process ids | RGBA pixels of application icons, back to the overlay |
 
@@ -159,6 +167,44 @@ own dedicated thread with its own message pump — structurally identical
 to how the tray icon and the global hotkey are already built, and costing
 nothing while idle for the same reason they do.
 
+## Device shortcuts and the switch toast
+
+Besides the shortcut that shows the panel (`Settings.hotkey`, unchanged),
+the user can bind one that moves to the next output device
+(`Settings.cycle_hotkey`) and one per device (`Settings.device_hotkeys`,
+each an endpoint id and a combination). `ShortcutSet` in `resonance-core`
+holds all of them and owns the one rule: no combination is bound twice.
+The panel checks it before it registers anything, and the reducer checks
+it again before it stores `SetHotkey`, `SetCycleHotkey` or
+`SetDeviceHotkey`, refusing a conflict; a hand-edited document that breaks
+it keeps the first binding of each combination when it is loaded.
+
+All the shortcuts are registered on the one hotkey thread. A change is
+applied there as a difference — a combination still wanted keeps its
+registration, new ones are taken before old ones are released — and the
+combinations the system refused (another application owns them) are
+reported back and shown in the panel. A newly recorded combination the
+system refuses is never bound; the shortcut it was meant to replace keeps
+working. While the panel's recorder listens every combination is released,
+so pressing one this application already uses reaches the recorder and is
+reported as taken instead of firing.
+
+A device shortcut resolves its device against the newest snapshot. A device
+that is not present is left alone; the cycle goes to the next present
+device in the panel's tab order (a quick second press goes on from the
+device the first one asked for, before the snapshot has caught up). In
+profile-only mode nothing is switched. Each outcome is confirmed by a
+toast: the brand mark, a caption and the device's name, in the active
+preset and accent, held for 1.2 s and then faded (at once when Windows'
+animation effects are off). It is drawn with GDI like the widget — the
+painting plumbing both share is `layered.rs` — centred above the widget
+when the widget is on screen and near the bottom centre of the work area
+otherwise. It cannot take focus or catch a click: besides its extended
+styles it answers every hit test with `HTTRANSPARENT` and refuses mouse
+activation. Its thread and window exist only once a toast has been shown,
+and no bitmap outlives the call that pushes a frame, so at rest it costs a
+thread and a hidden window handle.
+
 ## Visual language and themes
 
 Both renderers — the `egui` panel and the GDI widget — draw from one
@@ -176,7 +222,8 @@ token-based theme module (`resonance-ui/src/theme.rs`):
   ink has more contrast against it.
 - `metrics`: radii, the spacing and type scales, and component sizes (panel
   340 x 420, title bar 40, device tab 28, app row 58, icon buttons 28,
-  switches 32 x 18, widget 48 at rest with 32 px rows).
+  switches 32 x 18, widget 48 at rest with 32 px rows, toast 56 tall and
+  200 to 340 wide).
 - `Settings.theme_mode` (System, Light or Dark; `UiCommand::SetThemeMode`)
   is resolved against Windows' `AppsUseLightTheme` value when following
   the system. `Settings.theme_id` and `Settings.accent_override`
@@ -267,16 +314,19 @@ Single source of truth: `crates/resonance-core/src/messages.rs`.
   a session's volume, switch the default endpoint, resync, or shut down).
 - `UiCommand` — issued by the UI/tray/hotkey/widget, consumed by the
   reducer (switch endpoint, set a session's volume/mute, forget a saved
-  entry, set the hotkey, set autostart, set the theme mode, preset or
-  accent, set the corner
+  entry, set the panel's, the cycle's or a device's shortcut, set
+  autostart, set the theme mode, preset or accent, set the corner
   widget's visibility or position, toggle the overlay, quit).
 - `Snapshot` — an owned, cheaply-cloneable read model published by the
   reducer after each step; the only thing the UI thread ever sees of the
   rest of the system. Besides endpoints and live sessions (each with its
-  process id, for the icon lookup) it carries the saved entries for the
-  endpoints present and whether switching is available — reported by the
+  process id, for the icon lookup) it carries every endpoint the store
+  remembers (so a shortcut can name a device that is unplugged), the saved
+  entries for the endpoints present and whether switching is available — reported by the
   audio core at startup, false in a build without the `switching`
   feature, which is what puts the UI into profile-only mode.
+- `ShortcutSet` / `DeviceHotkey` / `ShortcutAction` — every global shortcut
+  and what it does, with the conflict rule described above.
 - `HotkeyConfig` / `RoleSet` / `ThemeMode` / `ThemeId` / `AccentId` — small
   platform-neutral value types persisted as part of `Settings` (in
   `resonance-state`) via hand-written serde shims, since none derives

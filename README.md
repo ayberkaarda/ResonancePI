@@ -12,8 +12,10 @@ it when you switch, say, from headphones to speakers. Resonance watches
 live audio sessions, records volume/mute changes you make per device, and
 re-applies the right values the moment a session appears or the default
 device changes — surfaced through a small always-on-top overlay, a tray
-icon, and a global keyboard shortcut (`Ctrl+Alt+V` by default,
-configurable from the overlay's settings panel).
+icon, and global keyboard shortcuts: `Ctrl+Alt+V` by default to show the
+overlay, plus optional ones that switch straight to a given output device
+or to the next one, each confirmed by a small on-screen toast. All of them
+are set from the overlay's settings panel, under Shortcuts.
 
 ## Requirements
 
