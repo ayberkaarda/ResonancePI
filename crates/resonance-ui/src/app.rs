@@ -330,6 +330,8 @@ mod tests {
             prune_after_days: 90,
             stored_entries: Arc::from(Vec::new()),
             stored_devices: 0,
+            imported_settings: None,
+            settings_sequence: 0,
             revision,
         }
     }
