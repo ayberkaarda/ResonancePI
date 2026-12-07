@@ -102,6 +102,8 @@ pub struct StateManager {
     /// Only multimedia drives restores; all three tell whether a switch to a
     /// device still has something to do.
     role_defaults: RoleDefaults,
+    /// Counts the changes to `role_defaults`; published with them.
+    role_sequence: u64,
     /// Live, non-persisted view feeding [`Snapshot`].
     live_endpoints: HashMap<EndpointId, EndpointView>,
     /// Endpoints reported removed and not added since. Their state changes
@@ -160,6 +162,7 @@ impl StateManager {
             store,
             default_endpoint: None,
             role_defaults: RoleDefaults::default(),
+            role_sequence: 0,
             live_endpoints: HashMap::new(),
             removed: HashSet::new(),
             live_sessions: HashMap::new(),
@@ -302,6 +305,7 @@ impl StateManager {
             known_endpoints: known_endpoints.into(),
             default_endpoint: self.default_endpoint.clone(),
             role_defaults: self.role_defaults.clone(),
+            role_sequence: self.role_sequence,
             switch_roles: self.store.settings.switch_roles,
             live_sessions: live_sessions.into(),
             saved: saved.into(),
@@ -408,6 +412,7 @@ impl StateManager {
             return Vec::new();
         }
         if self.role_defaults.set(role, id.clone()) {
+            self.role_sequence += 1;
             self.revision += 1;
         }
         if role != Role::Multimedia {
@@ -602,6 +607,16 @@ impl StateManager {
             // The generation is *not* bumped here: the switch becomes real
             // when the resulting `DefaultEndpointChanged` comes back from the
             // core, and that is where the restore (and the bump) happens.
+            // Only a present playback device can be made the default: a
+            // device whose flow is unknown may be a microphone.
+            UiCommand::SwitchEndpoint(id)
+                if !self
+                    .live_endpoints
+                    .get(&id)
+                    .is_some_and(EndpointView::can_play) =>
+            {
+                Vec::new()
+            }
             UiCommand::SwitchEndpoint(id) => vec![Dispatch::new(
                 generation,
                 CoreCommand::SetDefaultEndpoint {
@@ -1352,6 +1367,7 @@ mod tests {
             communications: false,
         };
         let mut m = StateManager::from_store(store);
+        m.handle_audio_event(endpoint_added(SPEAKERS, "Speakers"));
 
         let out = m.handle_ui_command(UiCommand::SwitchEndpoint(id(SPEAKERS)));
 
@@ -1838,6 +1854,10 @@ mod tests {
         assert_eq!(snapshot.endpoints.len(), 1);
         assert!(!snapshot.is_present(&id("{odd}")));
         assert!(snapshot.cycle_target().is_none());
+        // Whatever offers it, a switch to it is refused.
+        assert!(m
+            .handle_ui_command(UiCommand::SwitchEndpoint(id("{odd}")))
+            .is_empty());
     }
 
     #[test]
@@ -1858,6 +1878,7 @@ mod tests {
         });
 
         let snapshot = m.snapshot();
+        assert_eq!(snapshot.role_sequence, 2, "two render roles changed");
         assert_eq!(snapshot.role_defaults.communications, Some(id(HEADPHONES)));
         assert_eq!(snapshot.role_defaults.multimedia, Some(id(SPEAKERS)));
         assert_eq!(snapshot.role_defaults.console, None, "capture is ignored");
