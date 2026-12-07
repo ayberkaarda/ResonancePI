@@ -104,6 +104,9 @@ pub struct StateManager {
     role_defaults: RoleDefaults,
     /// Live, non-persisted view feeding [`Snapshot`].
     live_endpoints: HashMap<EndpointId, EndpointView>,
+    /// Endpoints reported removed and not added since. Their state changes
+    /// can still arrive late and must not bring them back.
+    removed: HashSet<EndpointId>,
     live_sessions: HashMap<SessionInstanceId, SessionView>,
     revision: u64,
     /// Instant of the *first* mutation since the last persist request. Later
@@ -158,6 +161,7 @@ impl StateManager {
             default_endpoint: None,
             role_defaults: RoleDefaults::default(),
             live_endpoints: HashMap::new(),
+            removed: HashSet::new(),
             live_sessions: HashMap::new(),
             revision: 0,
             dirty_since: None,
@@ -288,7 +292,7 @@ impl StateManager {
                     state: EndpointState::NotPresent,
                     // Profiles and shortcuts are only ever kept for playback
                     // devices.
-                    flow: DataFlow::Render,
+                    flow: Some(DataFlow::Render),
                 }),
         );
         known_endpoints.sort_by(|a, b| a.friendly_name.cmp(&b.friendly_name).then(a.id.cmp(&b.id)));
@@ -319,23 +323,25 @@ impl StateManager {
             // switched to.
             AudioEvent::EndpointStateChanged { id, flow, .. }
             | AudioEvent::EndpointAdded { id, flow, .. }
-                if flow != DataFlow::Render =>
+                if flow == Some(DataFlow::Capture) =>
             {
-                self.on_endpoint_removed(&id);
+                self.drop_endpoint(&id);
                 Vec::new()
             }
-            AudioEvent::EndpointStateChanged { id, state, .. } => {
-                self.on_endpoint_state_changed(id, state);
+            AudioEvent::EndpointStateChanged { id, state, flow } => {
+                self.on_endpoint_state_changed(id, state, flow);
                 Vec::new()
             }
             AudioEvent::EndpointAdded {
-                id, friendly_name, ..
+                id,
+                friendly_name,
+                flow,
             } => {
-                self.on_endpoint_added(id, friendly_name);
+                self.on_endpoint_added(id, friendly_name, flow);
                 Vec::new()
             }
             AudioEvent::EndpointRemoved(id) => {
-                self.on_endpoint_removed(&id);
+                self.on_endpoint_removed(id);
                 Vec::new()
             }
             AudioEvent::SessionCreated { endpoint, session } => {
@@ -511,20 +517,37 @@ impl StateManager {
     /// The name is taken from the event rather than looked up: the core reads
     /// it from the device itself, which is the only source that knows it for an
     /// endpoint this store has never seen before.
-    fn on_endpoint_added(&mut self, id: EndpointId, friendly_name: Arc<str>) {
+    ///
+    /// A device that comes back after being removed is announced as added,
+    /// which lifts its removal.
+    fn on_endpoint_added(
+        &mut self,
+        id: EndpointId,
+        friendly_name: Arc<str>,
+        flow: Option<DataFlow>,
+    ) {
+        self.removed.remove(&id);
         self.live_endpoints.insert(
             id.clone(),
             EndpointView {
                 id,
                 friendly_name,
                 state: EndpointState::Active,
-                flow: DataFlow::Render,
+                flow,
             },
         );
         self.revision += 1;
     }
 
-    fn on_endpoint_removed(&mut self, id: &EndpointId) {
+    /// The device is gone. A state change for it that arrives afterwards
+    /// describes the device before it went, and is ignored until the device
+    /// is added again.
+    fn on_endpoint_removed(&mut self, id: EndpointId) {
+        self.drop_endpoint(&id);
+        self.removed.insert(id);
+    }
+
+    fn drop_endpoint(&mut self, id: &EndpointId) {
         let mut changed = self.live_endpoints.remove(id).is_some();
         // A removed device cannot host live sessions. The core also emits
         // `SessionDisconnected` for them, but dropping them here keeps the
@@ -537,9 +560,22 @@ impl StateManager {
         }
     }
 
-    fn on_endpoint_state_changed(&mut self, id: EndpointId, state: EndpointState) {
+    fn on_endpoint_state_changed(
+        &mut self,
+        id: EndpointId,
+        state: EndpointState,
+        flow: Option<DataFlow>,
+    ) {
+        if self.removed.contains(&id) {
+            return;
+        }
         match self.live_endpoints.get_mut(&id) {
-            Some(view) => view.state = state,
+            Some(view) => {
+                view.state = state;
+                if flow.is_some() {
+                    view.flow = flow;
+                }
+            }
             None => {
                 let friendly_name = self.known_friendly_name(&id);
                 self.live_endpoints.insert(
@@ -548,7 +584,7 @@ impl StateManager {
                         id,
                         friendly_name,
                         state,
-                        flow: DataFlow::Render,
+                        flow,
                     },
                 );
             }
@@ -927,7 +963,7 @@ mod tests {
         AudioEvent::EndpointAdded {
             id: id(endpoint),
             friendly_name: Arc::from(friendly_name),
-            flow: DataFlow::Render,
+            flow: Some(DataFlow::Render),
         }
     }
 
@@ -1745,12 +1781,12 @@ mod tests {
         m.handle_audio_event(AudioEvent::EndpointAdded {
             id: id("{mic}"),
             friendly_name: Arc::from("Microphone"),
-            flow: DataFlow::Capture,
+            flow: Some(DataFlow::Capture),
         });
         m.handle_audio_event(AudioEvent::EndpointStateChanged {
             id: id("{mic2}"),
             state: EndpointState::Active,
-            flow: DataFlow::Capture,
+            flow: Some(DataFlow::Capture),
         });
 
         let snapshot = m.snapshot();
@@ -1761,6 +1797,47 @@ mod tests {
             .collect();
         assert_eq!(names, ["Speakers"]);
         assert_eq!(snapshot.known_endpoints.len(), 1);
+    }
+
+    /// A state change reported before a removal but delivered after it must
+    /// not bring the device back; an addition does.
+    #[test]
+    fn a_late_state_change_does_not_revive_a_removed_device() {
+        let mut m = manager();
+        m.handle_audio_event(endpoint_added(HEADPHONES, "Headphones"));
+        m.handle_audio_event(AudioEvent::EndpointRemoved(id(HEADPHONES)));
+        m.handle_audio_event(AudioEvent::EndpointStateChanged {
+            id: id(HEADPHONES),
+            state: EndpointState::Active,
+            flow: Some(DataFlow::Render),
+        });
+        assert!(m.snapshot().endpoints.is_empty());
+
+        m.handle_audio_event(endpoint_added(HEADPHONES, "Headphones"));
+        m.handle_audio_event(AudioEvent::EndpointStateChanged {
+            id: id(HEADPHONES),
+            state: EndpointState::Disabled,
+            flow: Some(DataFlow::Render),
+        });
+        let snapshot = m.snapshot();
+        assert_eq!(snapshot.endpoints.len(), 1);
+        assert_eq!(snapshot.endpoints[0].state, EndpointState::Disabled);
+    }
+
+    /// A device whose flow could not be read is listed, but never offered as
+    /// a playback device to switch or cycle to.
+    #[test]
+    fn a_device_of_unknown_flow_is_listed_but_never_playable() {
+        let mut m = manager();
+        m.handle_audio_event(AudioEvent::EndpointAdded {
+            id: id("{odd}"),
+            friendly_name: Arc::from("Odd"),
+            flow: None,
+        });
+        let snapshot = m.snapshot();
+        assert_eq!(snapshot.endpoints.len(), 1);
+        assert!(!snapshot.is_present(&id("{odd}")));
+        assert!(snapshot.cycle_target().is_none());
     }
 
     #[test]
@@ -1807,7 +1884,7 @@ mod tests {
         m.handle_audio_event(AudioEvent::EndpointStateChanged {
             id: id(HEADPHONES),
             state: EndpointState::Unplugged,
-            flow: DataFlow::Render,
+            flow: Some(DataFlow::Render),
         });
         assert_eq!(m.snapshot().endpoints[0].state, EndpointState::Unplugged);
 
