@@ -769,6 +769,7 @@ mod tests {
     #[test]
     #[ignore = "writes preview images; run by hand"]
     fn toast_previews() {
+        use resonance_core::messages::{DataFlow, PriorityEvent};
         let Some(dir) = std::env::var_os("RESONANCE_PREVIEW_DIR") else {
             return;
         };
@@ -793,6 +794,20 @@ mod tests {
                 },
             ),
             ("profile-only", crate::switching::switching_off()),
+            (
+                "priority",
+                crate::switching::priority_toast(&PriorityEvent::Switched {
+                    flow: DataFlow::Render,
+                    endpoint: Arc::from("b"),
+                    name: Arc::from("Headphones (WH-1000XM4)"),
+                }),
+            ),
+            (
+                "priority-paused",
+                crate::switching::priority_toast(&PriorityEvent::Paused {
+                    flow: DataFlow::Capture,
+                }),
+            ),
         ];
         let palettes = [
             (

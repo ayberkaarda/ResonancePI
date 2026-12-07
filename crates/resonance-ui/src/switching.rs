@@ -25,7 +25,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use resonance_core::messages::{EndpointId, Role, RoleDefaults, ShortcutAction, Snapshot};
+use resonance_core::messages::{
+    DataFlow, EndpointId, PriorityEvent, Role, RoleDefaults, ShortcutAction, Snapshot,
+};
 
 use crate::app::lock;
 use crate::toast::{ToastContent, Tone};
@@ -253,6 +255,45 @@ fn no_device() -> ToastContent {
     toast("Output device", "No device connected", Tone::Note)
 }
 
+/// Says what a device priority rule did: which device it made the default,
+/// or that it stood aside because the default kept changing.
+pub(crate) fn priority_toast(event: &PriorityEvent) -> ToastContent {
+    match event {
+        PriorityEvent::Switched { flow, name, .. } => {
+            let caption = match flow {
+                DataFlow::Render => "Output device, by priority",
+                DataFlow::Capture => "Input device, by priority",
+            };
+            toast(caption, name, Tone::Switched)
+        }
+        PriorityEvent::Paused { .. } => toast(
+            "Device priority paused",
+            "The default kept changing",
+            Tone::Note,
+        ),
+    }
+}
+
+/// Shows what a priority rule did once per event, as the snapshots
+/// announce it. The first snapshot sets where counting starts, so nothing
+/// done before the interface was there is shown late.
+#[derive(Debug, Default)]
+pub(crate) struct PriorityTracker {
+    seen: Option<u64>,
+}
+
+impl PriorityTracker {
+    /// The toast `snapshot` calls for, if it brings a new event.
+    pub(crate) fn snapshot(&mut self, snapshot: &Snapshot) -> Option<ToastContent> {
+        let sequence = snapshot.priority.sequence;
+        let seen = self.seen.replace(sequence)?;
+        if sequence <= seen {
+            return None;
+        }
+        snapshot.priority.last_event.as_ref().map(priority_toast)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,6 +362,55 @@ mod tests {
 
     fn switch(id: &str) -> Vec<Effect> {
         vec![Effect::Switch(Arc::from(id))]
+    }
+
+    #[test]
+    fn a_priority_switch_is_toasted_once_and_nothing_from_before_the_interface() {
+        use resonance_core::messages::PrioritySnapshot;
+        let with = |sequence, event| {
+            let mut snapshot = crate::test_support::empty_snapshot();
+            snapshot.priority = Arc::new(PrioritySnapshot {
+                last_event: event,
+                sequence,
+                ..PrioritySnapshot::default()
+            });
+            snapshot
+        };
+        let switched = |flow| PriorityEvent::Switched {
+            flow,
+            endpoint: Arc::from("b"),
+            name: Arc::from("Headphones (WH-1000XM4)"),
+        };
+        let mut tracker = PriorityTracker::default();
+        assert_eq!(
+            tracker.snapshot(&with(2, Some(switched(DataFlow::Render)))),
+            None
+        );
+        assert_eq!(
+            tracker.snapshot(&with(2, Some(switched(DataFlow::Render)))),
+            None
+        );
+
+        let toast = tracker
+            .snapshot(&with(3, Some(switched(DataFlow::Capture))))
+            .expect("a new switch");
+        assert_eq!(toast.caption, "Input device, by priority");
+        assert_eq!(toast.title, "Headphones (WH-1000XM4)");
+        assert_eq!(toast.tone, Tone::Switched);
+        assert_eq!(
+            tracker.snapshot(&with(3, Some(switched(DataFlow::Capture)))),
+            None
+        );
+
+        let paused = tracker
+            .snapshot(&with(
+                4,
+                Some(PriorityEvent::Paused {
+                    flow: DataFlow::Render,
+                }),
+            ))
+            .expect("a pause");
+        assert_eq!(paused.tone, Tone::Note);
     }
 
     fn toast_title(effects: &[Effect]) -> Option<&str> {
