@@ -2843,6 +2843,10 @@ mod tests {
             gained
         }
 
+        fn focused(&self) -> Option<egui::Id> {
+            self.ctx.memory(|m| m.focused())
+        }
+
         /// Tabs until a widget with `label` has focus, or gives up.
         fn tab_to(&mut self, state: &mut OverlayState, label: &str) -> bool {
             for _ in 0..40 {
@@ -2910,13 +2914,31 @@ mod tests {
             UiCommand::SetSessionVolume { ref process, .. } if &**process == "spotify.exe"
         )));
 
-        // ...Down moves focus on and changes nothing, on either slider.
-        let gained = ui.press(&mut s, egui::Key::ArrowDown);
-        assert!(!gained.iter().any(|l| l == "Spotify volume"));
+        // ...Down moves focus to the row below and changes nothing, on
+        // either slider.
+        let slider = ui.focused().expect("the slider has focus");
+        ui.press(&mut s, egui::Key::ArrowDown);
+        let now = ui.focused().expect("focus stays in the panel");
+        assert_ne!(now, slider, "focus left the Spotify slider");
         assert!(
             !rx.try_iter()
                 .any(|command| matches!(command, UiCommand::SetSessionVolume { .. })),
             "Down must not change a level"
+        );
+
+        // Where it went is the next row's mute button: activating it mutes
+        // Discord, the application below.
+        ui.press(&mut s, egui::Key::Enter);
+        let commands: Vec<UiCommand> = rx.try_iter().collect();
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            UiCommand::SetSessionMute { process, muted: true, .. } if &**process == "discord.exe"
+        )));
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, UiCommand::SetSessionVolume { .. })),
+            "no level changed on the way"
         );
     }
 
