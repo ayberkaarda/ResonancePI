@@ -14,7 +14,9 @@
 //! marks are brought up to date from the shared settings on every event the
 //! icon receives — the pointer moving over it, a click — since the overlay
 //! and the widget can change both while the menu is closed. The icon itself
-//! is redrawn when the taskbar switches between light and dark.
+//! is drawn from the active theme's table for the taskbar's mode, and redrawn
+//! when the taskbar switches between light and dark or the user picks another
+//! preset or accent.
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::Ordering;
@@ -32,6 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::hotkey::{self, HotkeyControl};
 use crate::icon::tray_icon_rgba;
+use crate::theme::{Variant, WM_THEME_CHANGED};
 use crate::{wake, SharedSettings, UiSignal, Waker};
 
 const OPEN_ITEM_ID: &str = "resonance.open-overlay";
@@ -54,8 +57,8 @@ struct LiveItems {
 
 thread_local! {
     static LIVE_ITEMS: RefCell<Option<LiveItems>> = const { RefCell::new(None) };
-    /// The taskbar mode the icon was last drawn for.
-    static ICON_LIGHT: Cell<bool> = const { Cell::new(false) };
+    /// The dot and wave colours the icon was last drawn in.
+    static ICON_INKS: Cell<Option<(egui::Color32, egui::Color32)>> = const { Cell::new(None) };
 }
 
 /// What the tray's event handlers reach the rest of the interface through.
@@ -82,8 +85,19 @@ impl Links {
 
 /// The taskbar's mode; dark is the Windows default and the guess when the
 /// setting cannot be read.
-fn light_taskbar() -> bool {
-    crate::theme::taskbar_prefers_light().unwrap_or(false)
+fn taskbar_variant() -> Variant {
+    if crate::theme::taskbar_prefers_light().unwrap_or(false) {
+        Variant::Light
+    } else {
+        Variant::Dark
+    }
+}
+
+/// The colours the icon is drawn in right now: the active preset and accent,
+/// in the table that matches the taskbar.
+fn icon_inks(shared: &SharedSettings) -> (egui::Color32, egui::Color32) {
+    let palette = shared.appearance.palette_for(taskbar_variant());
+    (palette.accent, palette.ink_primary)
 }
 
 /// What a menu item asks for, given the settings as they stand. The check
@@ -170,16 +184,22 @@ pub(crate) fn spawn(
                 }
             };
 
-            install_handlers(signal_tx, waker, Links::new(&shared, &hotkey));
+            let links = Links::new(&shared, &hotkey);
+            install_handlers(signal_tx, waker, links.clone());
+            // Told when the user picks another preset, accent or mode.
+            shared.appearance.watch(thread_id);
             // Only weak links outlive this point in the handlers; these are
             // the thread's own strong references, released when it ends.
             drop(hotkey);
             drop(shared);
 
             let listener = theme_listener::create();
-            pump_messages(&tray);
+            pump_messages(&tray, &links);
             if let Some(listener) = listener {
                 theme_listener::destroy(listener);
+            }
+            if let Some(shared) = links.shared.upgrade() {
+                shared.appearance.unwatch(thread_id);
             }
             LIVE_ITEMS.with(|items| items.borrow_mut().take());
         })
@@ -205,9 +225,9 @@ fn build_icon(
     shared: &SharedSettings,
     hotkey: &HotkeyControl,
 ) -> Result<tray_icon::TrayIcon, String> {
-    let light = light_taskbar();
-    ICON_LIGHT.with(|cell| cell.set(light));
-    let icon = tray_icon(light)?;
+    let inks = icon_inks(shared);
+    ICON_INKS.with(|cell| cell.set(Some(inks)));
+    let icon = tray_icon(inks)?;
 
     let open = MenuItem::with_id(OPEN_ITEM_ID, open_label(hotkey), true, None);
     // The corner widget hides itself from its own menu, so this is the way
@@ -248,19 +268,24 @@ fn build_icon(
         .map_err(|e| e.to_string())
 }
 
-fn tray_icon(light_taskbar: bool) -> Result<Icon, String> {
-    let (rgba, width, height) = tray_icon_rgba(light_taskbar);
+fn tray_icon((dot, waves): (egui::Color32, egui::Color32)) -> Result<Icon, String> {
+    let (rgba, width, height) = tray_icon_rgba(dot, waves);
     Icon::from_rgba(rgba, width, height).map_err(|e| e.to_string())
 }
 
-/// Redraws the icon if the taskbar's mode changed since it was last drawn.
-fn refresh_icon(tray: &tray_icon::TrayIcon) {
-    let light = light_taskbar();
-    if ICON_LIGHT.with(Cell::get) == light {
+/// Redraws the icon if the colours it should be drawn in changed since it was
+/// last drawn: the taskbar switched mode, or the user picked another preset
+/// or accent.
+fn refresh_icon(tray: &tray_icon::TrayIcon, links: &Links) {
+    let Some(shared) = links.shared.upgrade() else {
+        return;
+    };
+    let inks = icon_inks(&shared);
+    if ICON_INKS.with(Cell::get) == Some(inks) {
         return;
     }
-    match tray_icon(light).and_then(|icon| tray.set_icon(Some(icon)).map_err(|e| e.to_string())) {
-        Ok(()) => ICON_LIGHT.with(|cell| cell.set(light)),
+    match tray_icon(inks).and_then(|icon| tray.set_icon(Some(icon)).map_err(|e| e.to_string())) {
+        Ok(()) => ICON_INKS.with(|cell| cell.set(Some(inks))),
         Err(err) => tracing::warn!(error = %err, "could not redraw the tray icon"),
     }
 }
@@ -365,7 +390,7 @@ mod theme_listener {
 
 /// Standard message pump, with one thread message of our own. Runs until
 /// `WM_QUIT` arrives, which is what the handle's drop posts.
-fn pump_messages(tray: &tray_icon::TrayIcon) {
+fn pump_messages(tray: &tray_icon::TrayIcon, links: &Links) {
     let mut msg = MSG::default();
     loop {
         // SAFETY: `msg` is a live, correctly aligned MSG for the duration of
@@ -380,8 +405,8 @@ fn pump_messages(tray: &tray_icon::TrayIcon) {
         }
 
         // A thread message has no window to be dispatched to.
-        if msg.message == WM_TRAY_THEME {
-            refresh_icon(tray);
+        if msg.message == WM_TRAY_THEME || msg.message == WM_THEME_CHANGED {
+            refresh_icon(tray, links);
             continue;
         }
 
@@ -489,7 +514,11 @@ mod tests {
         let shared = Arc::new(SharedSettings::new(
             false,
             true,
-            resonance_core::messages::ThemeMode::System,
+            crate::theme::Appearance::new(
+                resonance_core::messages::ThemeMode::System,
+                crate::theme::ThemeId::Violet,
+                None,
+            ),
         ));
         let links = Links::new(&shared, &hotkey);
 

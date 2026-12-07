@@ -69,7 +69,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::app::lock;
 use crate::hotkey::{self, HotkeyControl};
 use crate::icon::{widget_badge, Canvas};
-use crate::theme::{metrics, Palette};
+use crate::theme::{metrics, Palette, WM_THEME_CHANGED};
 use crate::{wake, SharedSettings, UiSignal, Waker};
 
 /// Window class name. Only one widget ever exists, so the class is registered
@@ -421,7 +421,7 @@ pub(crate) fn spawn(widget: WidgetContext) -> Result<Widget, String> {
             let origin = initial_origin(position);
             with_runtime(|runtime| runtime.origin = origin);
 
-            let (instance, hwnd) = match build_window(origin, shared.appearance.palette()) {
+            let (instance, hwnd) = match build_window(origin, &shared.appearance.palette()) {
                 Ok(window) => window,
                 Err(err) => {
                     let _ = ready_tx.send(Err(err));
@@ -429,6 +429,8 @@ pub(crate) fn spawn(widget: WidgetContext) -> Result<Widget, String> {
                 }
             };
 
+            // Kept to withdraw from the theme watchers once the pump ends.
+            let watched = Arc::clone(&shared);
             CONTEXT.with(|context| {
                 *context.borrow_mut() = Some(Context {
                     signal_tx,
@@ -447,7 +449,11 @@ pub(crate) fn spawn(widget: WidgetContext) -> Result<Widget, String> {
                 return;
             }
 
+            // A preset, accent or mode picked in the panel is redrawn here
+            // straight away rather than when the widget is next shown.
+            watched.appearance.watch(thread_id);
             pump_messages(hwnd);
+            watched.appearance.unwatch(thread_id);
             destroy_window(instance, hwnd);
         })
         .map_err(|e| e.to_string())?;
@@ -1059,7 +1065,7 @@ fn repaint(hwnd: HWND) {
     });
 
     let frame = compose(&View {
-        palette,
+        palette: &palette,
         area: work_area(),
         origin,
         rows: &rows,
@@ -1523,6 +1529,7 @@ fn pump_messages(hwnd: HWND) {
                 set_visible(hwnd, true);
             }
             WM_WIDGET_HIDE => set_visible(hwnd, false),
+            WM_THEME_CHANGED => repaint(hwnd),
             // SAFETY: `msg` was just filled in by a successful GetMessageW
             // call and stays valid and owned by this thread across both calls.
             _ => unsafe {
@@ -2034,7 +2041,7 @@ fn show_context_menu(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{ThemeId, Variant};
+    use crate::theme::{preset_palette, ThemeId, Variant};
 
     // The window, its class and its message pump are not exercised here: they
     // need a real window station and a running pump, which is also how the
@@ -2076,7 +2083,7 @@ mod tests {
         progress: i32,
     ) -> View<'a> {
         View {
-            palette: ThemeId::Violet.palette(variant),
+            palette: preset_palette(ThemeId::Violet, variant),
             area: Some(SCREEN),
             origin: (100, 100),
             rows,
@@ -2296,7 +2303,7 @@ mod tests {
     fn the_default_row_is_washed_in_the_accent() {
         let list = rows(3);
         let info = info(false);
-        let palette = ThemeId::Violet.palette(Variant::Dark);
+        let palette = preset_palette(ThemeId::Violet, Variant::Dark);
         let frame = compose(&view(&list, &info, Variant::Dark, None, ANIMATION_STEPS));
 
         let pixel = |x: u32, y: u32| {
@@ -2325,6 +2332,30 @@ mod tests {
         let dark = compose(&view(&list, &info, Variant::Dark, None, 0));
         let light = compose(&view(&list, &info, Variant::Light, None, 0));
         assert_ne!(dark.canvas.pixels, light.canvas.pixels);
+    }
+
+    /// The widget draws from whatever palette the shared appearance resolves
+    /// to, so a preset or an accent override reaches its ground and its
+    /// default-row wash.
+    #[test]
+    fn the_widget_draws_in_the_active_preset_and_accent() {
+        let list = rows(2);
+        let info = info(false);
+        let violet = compose(&view(&list, &info, Variant::Dark, None, ANIMATION_STEPS));
+
+        let forest = crate::theme::resolve_palette(ThemeId::Forest, None, Variant::Dark);
+        let rose = crate::theme::resolve_palette(
+            ThemeId::Violet,
+            Some(crate::theme::AccentId::Rose),
+            Variant::Dark,
+        );
+        for palette in [forest, rose] {
+            let frame = compose(&View {
+                palette: &palette,
+                ..view(&list, &info, Variant::Dark, None, ANIMATION_STEPS)
+            });
+            assert_ne!(frame.canvas.pixels, violet.canvas.pixels);
+        }
     }
 
     #[test]

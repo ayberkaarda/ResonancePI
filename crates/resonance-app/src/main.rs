@@ -295,6 +295,8 @@ fn overlay_mode() -> ExitCode {
             widget_visible: handles.initial_widget_visible,
             widget_position: handles.initial_widget_position,
             theme_mode: handles.initial_theme_mode,
+            theme_id: handles.initial_theme_id,
+            accent_override: handles.initial_accent_override,
         },
     );
     handles.shutdown();

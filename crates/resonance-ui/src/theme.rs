@@ -11,22 +11,35 @@
 //! sizes and type never change with the theme, which is why [`metrics`] lives
 //! outside the palette.
 //!
-//! Only the default Violet theme exists today. Further presets are additional
-//! static tables reached through [`ThemeId`], so adding one does not touch any
-//! drawing code.
+//! Violet, the default, lives here; the other presets are the static tables
+//! in `theme_presets`, all reached through [`tables`], so adding one does not
+//! touch any drawing code.
+//!
+//! # Accent override
+//!
+//! The user may replace a theme's accent with one of the `ACCENTS` choices.
+//! [`resolve_palette`] swaps the accent in and derives the two tokens that
+//! depend on it: the tint (12% on light, 18% on dark, as every table does)
+//! and the ink drawn on it, whichever of white and the theme's dark ink
+//! stands out more.
 //!
 //! # Light or dark
 //!
 //! [`ThemeMode`] is the user's preference; [`resolve_variant`] turns it into
 //! the [`Variant`] actually drawn, consulting Windows' own app-mode setting
-//! when the preference is to follow the system. [`Appearance`] holds both,
-//! shared between the overlay and the widget so they switch together.
+//! when the preference is to follow the system. [`Appearance`] holds it with
+//! the preset and the accent, shared between the overlay, the widget and the
+//! tray icon so they switch together.
 
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use egui::style::{HandleShape, Selection, WidgetVisuals, Widgets};
 use egui::{Color32, CornerRadius, FontFamily, FontId, Shadow, Stroke, TextStyle, Visuals};
 use resonance_core::messages::ThemeMode;
+pub(crate) use resonance_core::messages::{AccentId, ThemeId};
+
+use crate::theme_presets::{AccentChoice, ACCENTS, EMBER, FOREST, GRAPHITE, MIDNIGHT, SAKURA};
 
 // ----------------------------------------------------------------- tokens
 
@@ -108,24 +121,90 @@ impl ThemeTables {
     }
 }
 
-/// The themes that exist. Each one is a pair of static tables; see
-/// [`ThemeId::tables`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum ThemeId {
-    #[default]
-    Violet,
+/// The pair of static tables behind a preset.
+pub(crate) fn tables(theme: ThemeId) -> &'static ThemeTables {
+    match theme {
+        ThemeId::Violet => &VIOLET,
+        ThemeId::Midnight => &MIDNIGHT,
+        ThemeId::Graphite => &GRAPHITE,
+        ThemeId::Sakura => &SAKURA,
+        ThemeId::Ember => &EMBER,
+        ThemeId::Forest => &FOREST,
+    }
 }
 
-impl ThemeId {
-    pub(crate) fn tables(self) -> &'static ThemeTables {
-        match self {
-            ThemeId::Violet => &VIOLET,
-        }
-    }
+/// One of a preset's tables as written, without any accent override.
+pub(crate) fn preset_palette(theme: ThemeId, variant: Variant) -> &'static Palette {
+    tables(theme).variant(variant)
+}
 
-    pub(crate) fn palette(self, variant: Variant) -> &'static Palette {
-        self.tables().variant(variant)
+/// The colours behind an accent choice.
+pub(crate) fn accent_choice(accent: AccentId) -> &'static AccentChoice {
+    &ACCENTS[accent.index()]
+}
+
+/// An accent choice's colour for one variant.
+pub(crate) fn accent_colour(accent: AccentId, variant: Variant) -> Color32 {
+    let choice = accent_choice(accent);
+    match variant {
+        Variant::Light => choice.light,
+        Variant::Dark => choice.dark,
     }
+}
+
+/// The palette to draw: the preset's table for `variant`, with its accent
+/// replaced by `accent` when there is one.
+pub(crate) fn resolve_palette(
+    theme: ThemeId,
+    accent: Option<AccentId>,
+    variant: Variant,
+) -> Palette {
+    let tables = tables(theme);
+    let mut palette = *tables.variant(variant);
+    if let Some(accent) = accent {
+        let colour = accent_colour(accent, variant);
+        palette.accent = colour;
+        palette.accent_tint = with_alpha(
+            colour,
+            match variant {
+                Variant::Light => 0.12,
+                Variant::Dark => 0.18,
+            },
+        );
+        // The light table's primary ink is the theme's darkest ink, whatever
+        // the variant being drawn.
+        palette.on_accent = ink_on(colour, tables.light.ink_primary);
+    }
+    palette
+}
+
+/// Whichever of white and `dark_ink` reads better on `fill`.
+pub(crate) fn ink_on(fill: Color32, dark_ink: Color32) -> Color32 {
+    if contrast(Color32::WHITE, fill) >= contrast(dark_ink, fill) {
+        Color32::WHITE
+    } else {
+        dark_ink
+    }
+}
+
+/// WCAG relative luminance of an opaque colour.
+pub(crate) fn luminance(colour: Color32) -> f32 {
+    let channel = |c: u8| {
+        let c = f32::from(c) / 255.0;
+        if c <= 0.039_28 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let [r, g, b, _] = colour.to_srgba_unmultiplied();
+    0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+}
+
+/// WCAG contrast ratio between two opaque colours.
+pub(crate) fn contrast(a: Color32, b: Color32) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
 const fn rgb(hex: u32) -> Color32 {
@@ -252,23 +331,40 @@ pub(crate) fn taskbar_prefers_light() -> Option<bool> {
     None
 }
 
-/// The current theme preference and the system's own light/dark setting,
-/// shared between the overlay panel and the corner widget.
+/// Thread message asking a thread that draws with the theme (the corner
+/// widget's, the tray icon's) to draw again. See [`Appearance::watch`].
+#[cfg(windows)]
+pub(crate) const WM_THEME_CHANGED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x20;
+
+/// The current theme preference, preset and accent, and the system's own
+/// light/dark setting, shared between the overlay panel, the corner widget
+/// and the tray icon.
 ///
-/// Both are plain atomics: the widget thread and the overlay thread each read
-/// them when they draw, and either may update them (the overlay when the user
-/// picks a mode, the widget when Windows broadcasts a settings change).
+/// The values are plain atomics: each thread reads them when it draws, and
+/// either the overlay (when the user picks something) or the widget (when
+/// Windows broadcasts a settings change) may update them.
 pub(crate) struct Appearance {
     mode: AtomicU8,
     /// 0 unknown, 1 light, 2 dark.
     system: AtomicU8,
+    /// Index into [`ThemeId::ALL`].
+    theme: AtomicU8,
+    /// 0 for the theme's own accent, else one past the index into
+    /// [`AccentId::ALL`].
+    accent: AtomicU8,
+    /// Threads to tell when the user changes the theme; see
+    /// [`Appearance::watch`].
+    watchers: Mutex<Vec<u32>>,
 }
 
 impl Appearance {
-    pub(crate) fn new(mode: ThemeMode) -> Self {
+    pub(crate) fn new(mode: ThemeMode, theme: ThemeId, accent: Option<AccentId>) -> Self {
         let appearance = Self {
             mode: AtomicU8::new(encode_mode(mode)),
             system: AtomicU8::new(0),
+            theme: AtomicU8::new(encode_theme(theme)),
+            accent: AtomicU8::new(encode_accent(accent)),
+            watchers: Mutex::new(Vec::new()),
         };
         appearance.refresh_system();
         appearance
@@ -280,6 +376,62 @@ impl Appearance {
 
     pub(crate) fn set_mode(&self, mode: ThemeMode) {
         self.mode.store(encode_mode(mode), Ordering::Relaxed);
+        self.notify();
+    }
+
+    pub(crate) fn theme(&self) -> ThemeId {
+        decode_theme(self.theme.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn set_theme(&self, theme: ThemeId) {
+        self.theme.store(encode_theme(theme), Ordering::Relaxed);
+        self.notify();
+    }
+
+    pub(crate) fn accent(&self) -> Option<AccentId> {
+        decode_accent(self.accent.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn set_accent(&self, accent: Option<AccentId>) {
+        self.accent.store(encode_accent(accent), Ordering::Relaxed);
+        self.notify();
+    }
+
+    /// Asks for [`WM_THEME_CHANGED`] to be posted to `thread_id` whenever the
+    /// mode, the preset or the accent changes, so a window that is not the
+    /// overlay redraws at once.
+    ///
+    /// The thread must call [`Appearance::unwatch`] before it ends. Posting
+    /// happens under the same lock, so an id is never posted to after it has
+    /// been withdrawn, and so never to a thread that has reused it.
+    pub(crate) fn watch(&self, thread_id: u32) {
+        self.watchers().push(thread_id);
+    }
+
+    pub(crate) fn unwatch(&self, thread_id: u32) {
+        self.watchers().retain(|id| *id != thread_id);
+    }
+
+    fn watchers(&self) -> std::sync::MutexGuard<'_, Vec<u32>> {
+        self.watchers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn notify(&self) {
+        #[cfg(windows)]
+        for &thread_id in self.watchers().iter() {
+            use windows::Win32::Foundation::{LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+
+            // SAFETY: Posting a parameterless message to a thread's queue.
+            // The id is still registered, and a watcher withdraws it under
+            // this same lock before its thread ends, so it names a live
+            // thread. No pointer crosses the call.
+            if unsafe { PostThreadMessageW(thread_id, WM_THEME_CHANGED, WPARAM(0), LPARAM(0)) }
+                .is_err()
+            {
+                tracing::debug!(thread_id, "could not tell a thread about a theme change");
+            }
+        }
     }
 
     /// Re-reads the system setting. Returns whether it changed.
@@ -304,9 +456,40 @@ impl Appearance {
         resolve_variant(self.mode(), self.system())
     }
 
-    pub(crate) fn palette(&self) -> &'static Palette {
-        ThemeId::default().palette(self.variant())
+    /// The palette to draw the overlay and the widget with.
+    pub(crate) fn palette(&self) -> Palette {
+        self.palette_for(self.variant())
     }
+
+    /// The active preset and accent in a given variant, for a surface that
+    /// picks its variant some other way (the tray icon follows the taskbar).
+    pub(crate) fn palette_for(&self, variant: Variant) -> Palette {
+        resolve_palette(self.theme(), self.accent(), variant)
+    }
+}
+
+fn encode_theme(theme: ThemeId) -> u8 {
+    ThemeId::ALL
+        .iter()
+        .position(|candidate| *candidate == theme)
+        .unwrap_or(0) as u8
+}
+
+fn decode_theme(value: u8) -> ThemeId {
+    ThemeId::ALL
+        .get(usize::from(value))
+        .copied()
+        .unwrap_or_default()
+}
+
+fn encode_accent(accent: Option<AccentId>) -> u8 {
+    accent.map_or(0, |accent| accent.index() as u8 + 1)
+}
+
+fn decode_accent(value: u8) -> Option<AccentId> {
+    usize::from(value)
+        .checked_sub(1)
+        .and_then(|index| AccentId::ALL.get(index).copied())
 }
 
 fn encode_mode(mode: ThemeMode) -> u8 {
@@ -517,25 +700,6 @@ pub(crate) fn apply_style(ctx: &egui::Context, palette: &Palette, variant: Varia
 mod tests {
     use super::*;
 
-    /// WCAG relative luminance of an opaque colour.
-    fn luminance(colour: Color32) -> f32 {
-        let channel = |c: u8| {
-            let c = f32::from(c) / 255.0;
-            if c <= 0.039_28 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        let [r, g, b, _] = colour.to_srgba_unmultiplied();
-        0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
-    }
-
-    fn contrast(a: Color32, b: Color32) -> f32 {
-        let (la, lb) = (luminance(a), luminance(b));
-        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-    }
-
     #[test]
     fn an_explicit_mode_ignores_the_system_setting() {
         for system in [None, Some(true), Some(false)] {
@@ -563,7 +727,7 @@ mod tests {
 
     #[test]
     fn the_shared_appearance_round_trips_every_mode() {
-        let appearance = Appearance::new(ThemeMode::System);
+        let appearance = Appearance::new(ThemeMode::System, ThemeId::Violet, None);
         for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::System] {
             appearance.set_mode(mode);
             assert_eq!(appearance.mode(), mode);
@@ -571,13 +735,16 @@ mod tests {
 
         appearance.set_mode(ThemeMode::Dark);
         assert_eq!(appearance.variant(), Variant::Dark);
-        assert_eq!(appearance.palette(), ThemeId::Violet.palette(Variant::Dark));
+        assert_eq!(
+            appearance.palette(),
+            *preset_palette(ThemeId::Violet, Variant::Dark)
+        );
     }
 
     #[test]
     fn the_two_variants_are_different_tables() {
-        let light = ThemeId::Violet.palette(Variant::Light);
-        let dark = ThemeId::Violet.palette(Variant::Dark);
+        let light = preset_palette(ThemeId::Violet, Variant::Light);
+        let dark = preset_palette(ThemeId::Violet, Variant::Dark);
         assert_ne!(light, dark);
         assert!(luminance(light.surface) > luminance(dark.surface));
     }
@@ -587,7 +754,7 @@ mod tests {
     #[test]
     fn text_tokens_meet_contrast_on_their_grounds() {
         for variant in [Variant::Light, Variant::Dark] {
-            let p = ThemeId::Violet.palette(variant);
+            let p = preset_palette(ThemeId::Violet, variant);
             for ground in [p.surface, p.surface_raised] {
                 assert!(
                     contrast(p.ink_primary, ground) >= 7.0,
@@ -612,7 +779,7 @@ mod tests {
     #[test]
     fn translucent_tokens_are_translucent_and_solid_ones_solid() {
         for variant in [Variant::Light, Variant::Dark] {
-            let p = ThemeId::Violet.palette(variant);
+            let p = preset_palette(ThemeId::Violet, variant);
             for solid in [
                 p.surface,
                 p.surface_raised,
@@ -635,10 +802,136 @@ mod tests {
 
     #[test]
     fn the_surface_keeps_its_colour_at_any_opacity() {
-        let p = ThemeId::Violet.palette(Variant::Dark);
+        let p = preset_palette(ThemeId::Violet, Variant::Dark);
         assert_eq!(p.surface_at(255), p.surface);
         let [r, g, b, a] = p.surface_at(128).to_srgba_unmultiplied();
         let [sr, sg, sb, _] = p.surface.to_srgba_unmultiplied();
         assert_eq!((r, g, b, a), (sr, sg, sb, 128));
+    }
+
+    #[test]
+    fn every_preset_resolves_to_its_own_tables() {
+        for (i, a) in ThemeId::ALL.iter().enumerate() {
+            for b in &ThemeId::ALL[i + 1..] {
+                for variant in [Variant::Light, Variant::Dark] {
+                    assert_ne!(
+                        preset_palette(*a, variant),
+                        preset_palette(*b, variant),
+                        "{a:?} and {b:?} share a {variant:?} table"
+                    );
+                }
+            }
+            for variant in [Variant::Light, Variant::Dark] {
+                assert_eq!(
+                    resolve_palette(*a, None, variant),
+                    *preset_palette(*a, variant),
+                    "without an override a preset is drawn as written"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_accent_list_matches_the_accent_ids() {
+        for accent in AccentId::ALL {
+            assert_eq!(accent_choice(accent).name, accent.name());
+        }
+        assert_eq!(ACCENTS.len(), AccentId::ALL.len());
+    }
+
+    #[test]
+    fn an_accent_override_replaces_the_accent_and_derives_its_partners() {
+        for theme in ThemeId::ALL {
+            for variant in [Variant::Light, Variant::Dark] {
+                let base = preset_palette(theme, variant);
+                for accent in AccentId::ALL {
+                    let p = resolve_palette(theme, Some(accent), variant);
+                    let colour = accent_colour(accent, variant);
+                    assert_eq!(p.accent, colour);
+
+                    // The tint is the accent at the weight every table uses,
+                    // built the way the tables build theirs.
+                    let [r, g, b, _] = colour.to_srgba_unmultiplied();
+                    let alpha = match variant {
+                        Variant::Light => 31,
+                        Variant::Dark => 46,
+                    };
+                    assert_eq!(
+                        p.accent_tint,
+                        rgba(r, g, b, alpha),
+                        "{theme:?} {variant:?} {accent:?}"
+                    );
+
+                    // The ink on it is the better of the two candidates and
+                    // reads as text.
+                    let dark_ink = tables(theme).light.ink_primary;
+                    let best = contrast(Color32::WHITE, colour).max(contrast(dark_ink, colour));
+                    assert_eq!(contrast(p.on_accent, colour), best);
+                    assert!(best >= 4.5, "{theme:?} {variant:?} {accent:?}: {best}");
+
+                    // The accent marks state on the theme's own grounds.
+                    assert!(
+                        contrast(colour, p.surface) >= 3.0,
+                        "{theme:?} {variant:?} {accent:?} on the surface"
+                    );
+
+                    // Nothing else moves.
+                    let restored = Palette {
+                        accent: base.accent,
+                        accent_tint: base.accent_tint,
+                        on_accent: base.on_accent,
+                        ..p
+                    };
+                    assert_eq!(restored, *base);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ink_on_a_fill_picks_the_stronger_candidate() {
+        let dark = Color32::from_rgb(0x16, 0x16, 0x1A);
+        assert_eq!(
+            ink_on(Color32::from_rgb(0x24, 0x24, 0x24), dark),
+            Color32::WHITE
+        );
+        assert_eq!(ink_on(Color32::from_rgb(0xE8, 0xE8, 0xE8), dark), dark);
+    }
+
+    #[test]
+    fn the_shared_appearance_round_trips_every_theme_and_accent() {
+        let appearance = Appearance::new(ThemeMode::Dark, ThemeId::Violet, None);
+        for theme in ThemeId::ALL {
+            appearance.set_theme(theme);
+            assert_eq!(appearance.theme(), theme);
+            for accent in std::iter::once(None).chain(AccentId::ALL.map(Some)) {
+                appearance.set_accent(accent);
+                assert_eq!(appearance.accent(), accent);
+                assert_eq!(
+                    appearance.palette(),
+                    resolve_palette(theme, accent, Variant::Dark)
+                );
+                assert_eq!(
+                    appearance.palette_for(Variant::Light),
+                    resolve_palette(theme, accent, Variant::Light)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn out_of_range_encodings_fall_back_to_the_defaults() {
+        assert_eq!(decode_theme(200), ThemeId::Violet);
+        assert_eq!(decode_accent(0), None);
+        assert_eq!(decode_accent(200), None);
+    }
+
+    #[test]
+    fn a_withdrawn_watcher_is_forgotten() {
+        let appearance = Appearance::new(ThemeMode::System, ThemeId::Violet, None);
+        appearance.watch(7);
+        appearance.watch(9);
+        appearance.unwatch(7);
+        assert_eq!(*appearance.watchers(), vec![9]);
     }
 }

@@ -12,16 +12,14 @@ use crate::theme::{metrics, Palette};
 /// Tray icon edge length in pixels.
 const SIZE: u32 = 32;
 
-/// The brand mark for the notification area: the dot in the accent and the
-/// waves in an ink that reads on the taskbar. `light_taskbar` picks a dark
-/// ink for a light taskbar and a light one otherwise.
-pub(crate) fn tray_icon_rgba(light_taskbar: bool) -> (Vec<u8>, u32, u32) {
+/// The brand mark for the notification area: the dot in `dot` and the waves
+/// in `waves`. The tray passes the accent and the primary ink of the active
+/// theme's table for the taskbar's own mode — light for a light taskbar, dark
+/// otherwise — so the ink reads on it and the dot matches the rest of the
+/// interface.
+pub(crate) fn tray_icon_rgba(dot: egui::Color32, waves: egui::Color32) -> (Vec<u8>, u32, u32) {
     let mut canvas = Canvas::new(SIZE, SIZE);
-    let (dot, waves) = if light_taskbar {
-        ([0x6B, 0x5B, 0xFF, 0xFF], [0x16, 0x16, 0x1A, 0xFF])
-    } else {
-        ([0x9A, 0x8C, 0xFF, 0xFF], [0xF4, 0xF4, 0xF6, 0xFF])
-    };
+    let (dot, waves) = (rgba(dot.to_opaque()), rgba(waves.to_opaque()));
     // A touch heavier than the design's stroke: the shell shows this at 16 or
     // 20 pixels, where a 1.6 unit line would thin out to almost nothing.
     canvas.draw_brand(0.0, 0.0, SIZE as f32, dot, waves, 2.2);
@@ -400,10 +398,15 @@ pub(crate) fn widget_badge(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{ThemeId, Variant};
+    use crate::theme::{preset_palette, resolve_palette, AccentId, ThemeId, Variant};
 
     fn palette() -> &'static Palette {
-        ThemeId::Violet.palette(Variant::Dark)
+        preset_palette(ThemeId::Violet, Variant::Dark)
+    }
+
+    /// The tray mark in a palette's accent and primary ink.
+    fn mark(palette: &Palette) -> Vec<u8> {
+        tray_icon_rgba(palette.accent, palette.ink_primary).0
     }
 
     fn rest() -> u32 {
@@ -422,8 +425,9 @@ mod tests {
 
     #[test]
     fn icon_has_one_rgba_quad_per_pixel() {
-        for light in [false, true] {
-            let (rgba, w, h) = tray_icon_rgba(light);
+        for variant in [Variant::Dark, Variant::Light] {
+            let p = preset_palette(ThemeId::Violet, variant);
+            let (rgba, w, h) = tray_icon_rgba(p.accent, p.ink_primary);
             assert_eq!(rgba.len(), (w * h * 4) as usize);
             assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] != 0));
         }
@@ -431,9 +435,27 @@ mod tests {
 
     #[test]
     fn the_tray_mark_changes_ink_with_the_taskbar() {
-        let (dark, _, _) = tray_icon_rgba(false);
-        let (light, _, _) = tray_icon_rgba(true);
+        let dark = mark(preset_palette(ThemeId::Violet, Variant::Dark));
+        let light = mark(preset_palette(ThemeId::Violet, Variant::Light));
         assert_ne!(dark, light);
+    }
+
+    #[test]
+    fn the_tray_mark_follows_the_preset_and_the_accent() {
+        let violet = mark(palette());
+        let ember = mark(preset_palette(ThemeId::Ember, Variant::Dark));
+        let sky = mark(&resolve_palette(
+            ThemeId::Violet,
+            Some(AccentId::Sky),
+            Variant::Dark,
+        ));
+        assert_ne!(violet, ember);
+        assert_ne!(violet, sky);
+
+        // The default theme on a dark taskbar is the mark the tray has always
+        // shown: the dark accent dot and near-white waves.
+        let dot = palette().accent.to_srgba_unmultiplied();
+        assert!(violet.as_chunks::<4>().0.contains(&dot));
     }
 
     #[test]
