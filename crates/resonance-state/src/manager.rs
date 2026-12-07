@@ -1977,6 +1977,26 @@ impl StateManager {
             .map(|entry| entry.id.clone())
     }
 
+    /// The device `flow`'s rule keeps the default on: the one chosen by
+    /// hand while that choice holds and the device is connected, else the
+    /// first connected device of the list. A choice whose device is no
+    /// longer connected is dropped here, should no device change have said
+    /// so yet.
+    fn rule_target(&mut self, flow: DataFlow) -> Option<EndpointId> {
+        let choice = self.rule(flow).choice.clone();
+        if let Some(choice) = choice {
+            let connected = self
+                .live_endpoints
+                .get(&choice)
+                .is_some_and(|view| view.is_active_for(flow));
+            if connected {
+                return Some(choice);
+            }
+            self.rule_mut(flow).choice = None;
+        }
+        self.priority_target(flow)
+    }
+
     /// Whether `id` holds every role a switch changes, as Windows last
     /// reported the defaults of `flow`.
     fn holds_roles(&self, flow: DataFlow, id: &EndpointId) -> bool {
@@ -1995,11 +2015,17 @@ impl StateManager {
         .all(|(_, role)| defaults.get(role) == Some(id))
     }
 
-    /// What `flow`'s rule does now: asks for the first connected device of
-    /// its list, through the same command a switch from the panel sends,
-    /// unless that device already holds every role a switch changes, a
-    /// request for it is on its way, a choice made by hand holds the rule
-    /// back, or the rule stands aside after hitting its loop limit.
+    /// What `flow`'s rule does now: asks for its device (see
+    /// [`StateManager::rule_target`]: a choice made by hand while it holds,
+    /// else the first connected device of its list), through the same
+    /// command a switch from the panel sends, unless that device already
+    /// holds every role a switch changes, a request for it is on its way, or
+    /// the rule stands aside after hitting its loop limit.
+    ///
+    /// Only a device change and Windows settling after one bring the rule
+    /// here with a choice in place, so the chosen device is put back only
+    /// when Windows moved the default in reaction to a device, never when
+    /// the user or another tool did.
     ///
     /// Nothing while the rules are not started yet, while switching is
     /// unavailable (built without it, or refused by Windows), while the rule
@@ -2013,7 +2039,7 @@ impl StateManager {
         {
             return Vec::new();
         }
-        let target = self.priority_target(flow);
+        let target = self.rule_target(flow);
         let held = target.as_ref().is_some_and(|id| self.holds_roles(flow, id));
         match self.rule_mut(flow).decide(target.as_ref(), held, now) {
             Decision::Nothing => Vec::new(),
@@ -6269,28 +6295,56 @@ mod tests {
                 PriorityStatus::Manual(id(HEADPHONES))
             );
 
-            // A device that is not listed coming and going changes nothing,
-            // and neither does Windows reacting to it.
+            // A device that is not listed coming and going does not lift
+            // the choice, and Windows reacting to it gets the chosen device
+            // put back rather than the list's first.
             let dock = later + ms(1_000);
             assert!(
                 switches(&m.handle_audio_event_at(endpoint_added(DOCK, "Dock"), dock)).is_empty()
             );
-            assert!(switches(&feed(
-                &mut m,
-                roles_to(DataFlow::Render, DOCK),
-                dock + ms(10)
-            ))
-            .is_empty());
+            let out = feed(&mut m, roles_to(DataFlow::Render, DOCK), dock + ms(10));
+            assert_eq!(switches(&out), [HEADPHONES]);
             feed(
                 &mut m,
                 roles_to(DataFlow::Render, HEADPHONES),
-                dock + ms(20_000),
+                dock + ms(20),
+            );
+            assert_eq!(
+                view(&m, DataFlow::Render).status,
+                PriorityStatus::Manual(id(HEADPHONES))
             );
 
             // A listed device arriving lifts the choice.
             let usb = dock + ms(40_000);
             let out = m.handle_audio_event_at(endpoint_added(USB, "USB"), usb);
             assert_eq!(switches(&out), [SPEAKERS]);
+        }
+
+        /// A choice made by hand survives Windows' reaction to a device that
+        /// is not in the list: within the settling window, the chosen device
+        /// is put back, whether it is the list's first or not.
+        #[test]
+        fn windows_reacting_to_an_unlisted_device_does_not_undo_a_choice() {
+            for chosen in [SPEAKERS, HEADPHONES] {
+                let now = Instant::now();
+                let mut m = started(now);
+                set(&mut m, DataFlow::Render, true, &[HEADPHONES, SPEAKERS]);
+                feed(&mut m, roles_to(DataFlow::Render, HEADPHONES), now + ms(10));
+                m.handle_ui_command(UiCommand::SwitchEndpoint(id(chosen)));
+                feed(&mut m, roles_to(DataFlow::Render, chosen), now + ms(20));
+
+                let woke = now + ms(60_000);
+                m.handle_audio_event_at(endpoint_added(DOCK, "Monitor"), woke);
+                let out = feed(&mut m, roles_to(DataFlow::Render, DOCK), woke + ms(800));
+                assert_eq!(switches(&out), [chosen], "chosen {chosen}");
+                feed(&mut m, roles_to(DataFlow::Render, chosen), woke + ms(900));
+                let expected = if chosen == HEADPHONES {
+                    PriorityStatus::Following(id(HEADPHONES))
+                } else {
+                    PriorityStatus::Manual(id(SPEAKERS))
+                };
+                assert_eq!(view(&m, DataFlow::Render).status, expected);
+            }
         }
 
         /// A switch asked for in Resonance is a choice from the moment it is
