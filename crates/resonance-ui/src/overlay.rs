@@ -15,8 +15,10 @@
 //! The settings view replaces it behind a back arrow rather than stacking
 //! under the list, and the appearance view (theme presets, accent, light or
 //! dark), the shortcuts view (the panel's shortcut, "next device", and one
-//! per device) and the profiles view (export, import and cleanup of the saved
-//! levels) replace the settings view the same way; an import's preview
+//! per device), the profiles view (export, import and cleanup of the saved
+//! levels) and the device priority view (an ordered list of outputs and one
+//! of inputs, each switched to automatically) replace the settings view the
+//! same way; an import's preview
 //! replaces the profiles view until it is confirmed or cancelled. Every colour comes from
 //! the active [`Palette`] and every size from [`metrics`]; layout is done
 //! with explicit rectangles so the pane keeps the designed geometry whichever
@@ -34,9 +36,9 @@ use egui::{
     ViewportCommand, WidgetInfo, WidgetType,
 };
 use resonance_core::messages::{
-    DataFlow, EndpointId, EndpointState, EndpointView, HotkeyConfig, ImportMode, ProcessKey,
-    SavedEntryView, SessionInstanceId, SessionState, SessionView, ShortcutAction, Snapshot,
-    ThemeMode, UiCommand,
+    DataFlow, EndpointId, EndpointState, EndpointView, HotkeyConfig, ImportMode, PriorityDevice,
+    PriorityStatus, PriorityView, ProcessKey, SavedEntryView, SessionInstanceId, SessionState,
+    SessionView, ShortcutAction, Snapshot, ThemeMode, UiCommand,
 };
 
 use crate::app_icon::IconLoader;
@@ -116,6 +118,32 @@ enum View {
     /// What an import would do, shown before it is confirmed. Reached from
     /// the profiles view once a file has been read.
     ImportPreview,
+    /// The device priority lists, reached from the settings view while
+    /// switching is available.
+    Priority,
+}
+
+/// A control on a row of the device priority view, which keeps keyboard
+/// focus when its row moves, leaves, or a device is added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PriorityControl {
+    Up,
+    Down,
+    Remove,
+    Add,
+}
+
+/// A priority list sent to the backend and shown until a snapshot carries
+/// it, so a second move right after the first starts from the first's
+/// result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrioritySent {
+    flow: DataFlow,
+    enabled: bool,
+    devices: Vec<EndpointId>,
+    /// The list as the snapshot had it when this was sent. A snapshot whose
+    /// list differs from it has seen the change, whatever it made of it.
+    before: (bool, Vec<EndpointId>),
 }
 
 /// One line of feedback about the shortcut being recorded.
@@ -193,6 +221,14 @@ pub(crate) struct OverlayState {
     cleanup_confirm: Option<u32>,
     /// The cleanup age last sent, shown until a snapshot carries it.
     prune_days_sent: Option<u32>,
+    /// Which list the device priority view shows.
+    priority_flow: DataFlow,
+    /// The priority list last sent, shown until a snapshot carries it.
+    priority_sent: Option<PrioritySent>,
+    /// The same as `focus_theme_row`, for the device priority view's row.
+    focus_priority_row: bool,
+    /// The control of a priority row to give keyboard focus to next frame.
+    priority_focus: Option<(EndpointId, PriorityControl)>,
 }
 
 impl OverlayState {
@@ -227,6 +263,10 @@ impl OverlayState {
             owner_window: OwnerWindow::default(),
             cleanup_confirm: None,
             prune_days_sent: None,
+            priority_flow: DataFlow::Render,
+            priority_sent: None,
+            focus_priority_row: false,
+            priority_focus: None,
         }
     }
 
@@ -243,6 +283,12 @@ impl OverlayState {
         };
         if self.prune_days_sent == Some(snapshot.prune_after_days) {
             self.prune_days_sent = None;
+        }
+        if let Some(sent) = &self.priority_sent {
+            let now = list_of(snapshot.priority.view(sent.flow));
+            if now != sent.before || now == (sent.enabled, sent.devices.clone()) {
+                self.priority_sent = None;
+            }
         }
         self.snapshot = Some(snapshot);
         if vanished {
@@ -618,11 +664,143 @@ impl OverlayState {
         }
     }
 
+    /// `flow`'s priority rule as this panel should show it: the snapshot's,
+    /// with a list sent since laid over it.
+    fn priority_view(&self, flow: DataFlow) -> Option<PriorityView> {
+        let snapshot = self.snapshot.as_ref()?;
+        let view = snapshot.priority.view(flow);
+        let Some(sent) = self.priority_sent.as_ref().filter(|sent| sent.flow == flow) else {
+            return Some(view.clone());
+        };
+        let known: Vec<&PriorityDevice> = view.devices.iter().chain(&view.others).collect();
+        let devices: Vec<PriorityDevice> = sent
+            .devices
+            .iter()
+            .filter_map(|id| known.iter().find(|device| &device.id == id))
+            .map(|device| (*device).clone())
+            .collect();
+        let mut others: Vec<PriorityDevice> = known
+            .into_iter()
+            .filter(|device| !sent.devices.contains(&device.id))
+            .cloned()
+            .collect();
+        others.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        Some(PriorityView {
+            enabled: sent.enabled,
+            devices,
+            others,
+            status: view.status.clone(),
+        })
+    }
+
+    /// Sends `flow`'s whole rule, and shows it until a snapshot carries it.
+    fn send_priority(&mut self, flow: DataFlow, enabled: bool, devices: Vec<EndpointId>) {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return;
+        };
+        let before = list_of(snapshot.priority.view(flow));
+        self.priority_sent = Some(PrioritySent {
+            flow,
+            enabled,
+            devices: devices.clone(),
+            before,
+        });
+        self.send(UiCommand::SetDevicePriority {
+            flow,
+            enabled,
+            devices,
+        });
+    }
+
+    /// Turns `flow`'s rule on or off.
+    fn toggle_priority(&mut self, flow: DataFlow) {
+        if let Some(view) = self.priority_view(flow) {
+            let (enabled, devices) = list_of(&view);
+            self.send_priority(flow, !enabled, devices);
+        }
+    }
+
+    /// Moves `id` one place up (`-1`) or down (`1`) in `flow`'s list. Focus
+    /// stays with the button that moved it, or goes to the other arrow when
+    /// the row reaches the end it was moving to.
+    fn move_priority(&mut self, flow: DataFlow, id: &EndpointId, step: isize) {
+        let Some(view) = self.priority_view(flow) else {
+            return;
+        };
+        let (enabled, mut devices) = list_of(&view);
+        let Some(from) = devices.iter().position(|device| device == id) else {
+            return;
+        };
+        let to = from as isize + step;
+        if to < 0 || to as usize >= devices.len() {
+            return;
+        }
+        let to = to as usize;
+        devices.swap(from, to);
+        let control = match (step < 0, to == 0, to + 1 == devices.len()) {
+            (true, true, _) => PriorityControl::Down,
+            (true, false, _) => PriorityControl::Up,
+            (false, _, true) => PriorityControl::Up,
+            (false, _, false) => PriorityControl::Down,
+        };
+        self.priority_focus = Some((id.clone(), control));
+        self.send_priority(flow, enabled, devices);
+    }
+
+    /// Takes `id` off `flow`'s list. Focus goes to the next row's remove
+    /// button, or the one before when it was the last.
+    fn remove_priority(&mut self, flow: DataFlow, id: &EndpointId) {
+        let Some(view) = self.priority_view(flow) else {
+            return;
+        };
+        let (enabled, mut devices) = list_of(&view);
+        let Some(at) = devices.iter().position(|device| device == id) else {
+            return;
+        };
+        devices.remove(at);
+        self.priority_focus = devices
+            .get(at)
+            .or_else(|| at.checked_sub(1).and_then(|before| devices.get(before)))
+            .map(|next| (next.clone(), PriorityControl::Remove));
+        self.send_priority(flow, enabled, devices);
+    }
+
+    /// Puts `id` at the end of `flow`'s list. Focus goes to the next device
+    /// that can be added, so several can be added in a row.
+    fn add_priority(&mut self, flow: DataFlow, id: &EndpointId) {
+        let Some(view) = self.priority_view(flow) else {
+            return;
+        };
+        let (enabled, mut devices) = list_of(&view);
+        if devices.contains(id) {
+            return;
+        }
+        let at = view.others.iter().position(|device| &device.id == id);
+        let rest: Vec<&PriorityDevice> = view.others.iter().filter(|d| &d.id != id).collect();
+        self.priority_focus = at
+            .and_then(|at| rest.get(at).or_else(|| rest.last()))
+            .map(|next| (next.id.clone(), PriorityControl::Add));
+        devices.push(id.clone());
+        self.send_priority(flow, enabled, devices);
+    }
+
     fn send(&self, command: UiCommand) {
         if self.tx.send(command).is_err() {
             tracing::warn!("the backend is no longer accepting commands");
         }
     }
+}
+
+/// A rule's switch and its devices in order: what a `SetDevicePriority`
+/// carries.
+fn list_of(view: &PriorityView) -> (bool, Vec<EndpointId>) {
+    (
+        view.enabled,
+        view.devices
+            .iter()
+            .map(|device| device.id.clone())
+            .collect(),
+    )
 }
 
 /// The command that stores `action`'s new combination.
@@ -848,6 +1026,7 @@ pub(crate) fn draw(ui: &mut Ui, state: &mut OverlayState, icons: &mut IconLoader
         View::Shortcuts => draw_shortcuts_view(ui, state, &palette, panel),
         View::Profiles => draw_profiles_view(ui, state, &palette, panel),
         View::ImportPreview => draw_import_view(ui, state, &palette, panel),
+        View::Priority => draw_priority_view(ui, state, &palette, panel),
     }
 }
 
@@ -887,6 +1066,10 @@ fn handle_escape(ui: &Ui, state: &mut OverlayState) {
         View::Shortcuts => {
             state.view = View::Settings;
             state.focus_shortcuts_row = true;
+        }
+        View::Priority => {
+            state.view = View::Settings;
+            state.focus_priority_row = true;
         }
         View::Settings => state.view = View::Apps,
         // Escape closes the innermost thing open: the list of outputs, then
@@ -1228,6 +1411,18 @@ fn paint_chevron_down(painter: &Painter, rect: Rect, color: Color32) {
     ));
 }
 
+/// A chevron pointing up: a row that moves up a list.
+fn paint_chevron_up(painter: &Painter, rect: Rect, color: Color32) {
+    painter.add(Shape::line(
+        vec![
+            grid(rect, 5.0, 12.5),
+            grid(rect, 10.0, 7.5),
+            grid(rect, 15.0, 12.5),
+        ],
+        grid_stroke(rect, 1.6, color),
+    ));
+}
+
 /// A tick, for the chosen entry of a list.
 fn paint_check(painter: &Painter, rect: Rect, color: Color32) {
     painter.add(Shape::line(
@@ -1563,6 +1758,7 @@ fn draw_back_title(
         state.cancel_recording();
         match state.view {
             View::Shortcuts => state.focus_shortcuts_row = true,
+            View::Priority => state.focus_priority_row = true,
             View::Profiles => {
                 state.focus_profiles_row = true;
                 state.cleanup_confirm = None;
@@ -3184,8 +3380,9 @@ fn draw_footer(ui: &Ui, palette: &Palette, rect: Rect, left: &str, right: &str, 
 
 // --------------------------------------------------------- settings view
 
-/// The settings: shortcuts and profiles, then startup and appearance. The
-/// cards scroll when they are taller than the panel.
+/// The settings: shortcuts, profiles and (while switching is available)
+/// device priority, then startup and appearance. The cards scroll when they
+/// are taller than the panel.
 fn draw_settings_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, panel: Rect) {
     let bar = Rect::from_min_size(panel.min, vec2(panel.width(), metrics::TITLE_BAR));
     draw_back_title(ui, state, palette, bar, "Settings", View::Apps);
@@ -3222,17 +3419,27 @@ fn draw_settings_cards(
 ) -> f32 {
     let left = panel_left + 10.0;
     let right = panel_right - 10.0;
+    let priority = state
+        .snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.switching_available);
 
-    // Shortcuts and the saved profiles, each a view of its own.
+    // Shortcuts, the saved profiles and device priority, each a view of
+    // its own. Device priority switches devices, so it is not offered when
+    // switching is unavailable.
     let y = section_label(ui, palette, left, top, "General");
-    let card = Rect::from_min_max(pos2(left, y), pos2(right, y + 80.0));
-    paint_card(ui, palette, state, card, 2);
-    let rows = card_rows(card, 2);
+    let count = if priority { 3 } else { 2 };
+    let card = Rect::from_min_max(pos2(left, y), pos2(right, y + 40.0 * count as f32));
+    paint_card(ui, palette, state, card, count);
+    let rows = card_rows(card, count);
     if shortcuts_nav_row(ui, state, palette, rows[0]) {
         state.view = View::Shortcuts;
     }
     if profiles_nav_row(ui, state, palette, rows[1]) {
         state.view = View::Profiles;
+    }
+    if priority && priority_nav_row(ui, state, palette, rows[2]) {
+        state.view = View::Priority;
     }
 
     // Startup.
@@ -3310,6 +3517,19 @@ fn section_label(ui: &Ui, palette: &Palette, left: f32, top: f32, text: &str) ->
 /// A grouped settings card, with a rule under each of its first `rows - 1`
 /// rows of 40.
 fn paint_card(ui: &Ui, palette: &Palette, state: &OverlayState, rect: Rect, rows: usize) {
+    paint_rows_card(ui, palette, state, rect, rows, 40.0);
+}
+
+/// A grouped card with a rule under each of its first `rows - 1` rows of
+/// `row_height`.
+fn paint_rows_card(
+    ui: &Ui,
+    palette: &Palette,
+    state: &OverlayState,
+    rect: Rect,
+    rows: usize,
+    row_height: f32,
+) {
     let [r, g, b, _] = palette.surface_raised.to_srgba_unmultiplied();
     let fill = Color32::from_rgba_unmultiplied(r, g, b, state.backdrop_alpha());
     ui.painter().rect(
@@ -3320,7 +3540,7 @@ fn paint_card(ui: &Ui, palette: &Palette, state: &OverlayState, rect: Rect, rows
         StrokeKind::Inside,
     );
     for row in 1..rows {
-        let y = rect.top() + 40.0 * row as f32 - 0.5;
+        let y = rect.top() + row_height * row as f32 - 0.5;
         hline(
             ui.painter(),
             palette,
@@ -3898,6 +4118,515 @@ fn segmented(
         }
     }
     clicked
+}
+
+// -------------------------------------------------- device priority view
+
+/// Height of a row in the device priority lists.
+const PRIORITY_ROW: f32 = 32.0;
+
+/// The settings view's way into the device priority view: which rules are
+/// on, beside a forward arrow. Returns whether it was activated.
+fn priority_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, row: Rect) -> bool {
+    let on = |flow| state.priority_view(flow).is_some_and(|view| view.enabled);
+    let summary = match (on(DataFlow::Render), on(DataFlow::Capture)) {
+        (true, true) => "On",
+        (true, false) => "Outputs",
+        (false, true) => "Inputs",
+        (false, false) => "Off",
+    };
+
+    let hit = row.shrink2(vec2(4.0, 3.0));
+    let response = ui.interact(hit, ui.id().with("priority-nav"), Sense::click());
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    if std::mem::take(&mut state.focus_priority_row) {
+        response.request_focus();
+        response.scroll_to_me(None);
+    }
+    describe(
+        &response,
+        WidgetType::Button,
+        &format!("Device priority, {summary}"),
+    );
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(hit, control_radius(), palette.fill_hover);
+    }
+
+    let y = row.center().y;
+    let text = line(
+        ui,
+        "Device priority",
+        metrics::TYPE_BODY,
+        palette.ink_primary,
+        160.0,
+    );
+    draw_left(ui.painter(), text, row.left() + metrics::SPACE_CARD_PAD, y);
+    let chevron = square(pos2(row.right() - metrics::SPACE_CARD_PAD - 6.0, y), 12.0);
+    paint_forward(ui.painter(), chevron, palette.ink_secondary);
+    let text = line(
+        ui,
+        summary,
+        metrics::TYPE_LABEL,
+        palette.ink_secondary,
+        120.0,
+    );
+    draw_right(ui.painter(), text, chevron.left() - 6.0, y);
+
+    focus_ring(ui, palette, &response, control_radius());
+    response.clicked()
+}
+
+/// What a rule is doing, in a sentence under its switch. `default` is the
+/// device that holds the flow's default now.
+fn priority_status_text(
+    view: &PriorityView,
+    flow: DataFlow,
+    default: Option<&EndpointId>,
+) -> String {
+    let name = |id: &EndpointId| {
+        view.devices
+            .iter()
+            .find(|device| &device.id == id)
+            .map_or_else(
+                || match flow {
+                    DataFlow::Render => "Another output".to_owned(),
+                    DataFlow::Capture => "Another input".to_owned(),
+                },
+                |device| base_name(&device.name).to_owned(),
+            )
+    };
+    match &view.status {
+        PriorityStatus::Off => match flow {
+            DataFlow::Render => "Off. The default output changes only when you or Windows change it."
+                .to_owned(),
+            DataFlow::Capture => "Off. The default input changes only when you or Windows change it."
+                .to_owned(),
+        },
+        PriorityStatus::Empty => "Add the devices you use, the one you want most first.".to_owned(),
+        PriorityStatus::NoneConnected => {
+            "None of these is connected, so the default stays as it is.".to_owned()
+        }
+        PriorityStatus::Following(id) if default == Some(id) => {
+            format!("{} is the first one connected, and the default.", name(id))
+        }
+        PriorityStatus::Following(id) => {
+            format!("Switching to {}, the first one connected.", name(id))
+        }
+        PriorityStatus::Manual(id) => format!(
+            "{} was chosen by hand. The list applies again when a device in it is plugged in or removed.",
+            name(id)
+        ),
+        PriorityStatus::Paused => {
+            "Paused: the default kept changing. The list applies again in a minute, or when you change it."
+                .to_owned()
+        }
+    }
+}
+
+/// A device's name for a row: its base name, then its hardware in a quieter
+/// ink, cut short to `width`.
+fn device_label(ui: &Ui, palette: &Palette, device: &PriorityDevice, width: f32) -> Arc<Galley> {
+    let (ink, quiet) = if device.present {
+        (palette.ink_primary, palette.ink_secondary)
+    } else {
+        (palette.ink_secondary, palette.ink_disabled)
+    };
+    let job = |with_qualifier: bool| {
+        let mut job = LayoutJob::default();
+        job.append(
+            base_name(&device.name),
+            0.0,
+            TextFormat::simple(FontId::proportional(metrics::TYPE_BODY), ink),
+        );
+        if let Some(qualifier) = qualifier(&device.name).filter(|_| with_qualifier) {
+            job.append(
+                qualifier,
+                6.0,
+                TextFormat::simple(FontId::proportional(metrics::TYPE_LABEL), quiet),
+            );
+        }
+        job.wrap = TextWrapping::truncate_at_width(width.max(1.0));
+        job
+    };
+    // The hardware only when it fits whole: a stub of it tells nothing.
+    let full = ui.painter().layout_job(job(true));
+    if full.elided {
+        ui.painter().layout_job(job(false))
+    } else {
+        full
+    }
+}
+
+/// A 28 px icon button on a priority row that takes focus when asked to.
+/// Disabled, it is drawn in the disabled ink and cannot be focused.
+fn priority_button(
+    ui: &mut Ui,
+    state: &mut OverlayState,
+    palette: &Palette,
+    rect: Rect,
+    (device, control): (&EndpointId, PriorityControl),
+    (label, enabled, paint): (&str, bool, fn(&Painter, Rect, Color32)),
+) -> Option<Response> {
+    if !enabled {
+        paint(
+            ui.painter(),
+            square(rect.center(), 14.0),
+            palette.ink_disabled,
+        );
+        return None;
+    }
+    let response = icon_button(
+        ui,
+        palette,
+        rect,
+        ("priority", device, control),
+        label,
+        paint,
+    );
+    if state.priority_focus.as_ref() == Some(&(device.clone(), control)) {
+        state.priority_focus = None;
+        response.request_focus();
+    }
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    Some(response)
+}
+
+/// Draws a plus, the add button's glyph.
+fn paint_plus(painter: &Painter, rect: Rect, color: Color32) {
+    paint_step(painter, rect, color, true);
+}
+
+/// One row of the list: its place, the device, whether it is the default or
+/// not connected, and buttons to move it up or down and take it off.
+/// Ctrl+Up and Ctrl+Down (or Alt) move it while one of its buttons has
+/// focus.
+fn priority_row(
+    ui: &mut Ui,
+    state: &mut OverlayState,
+    palette: &Palette,
+    row: Rect,
+    (index, count): (usize, usize),
+    device: &PriorityDevice,
+    default: bool,
+) {
+    let flow = state.priority_flow;
+    let y = row.center().y;
+    let name = base_name(&device.name).to_owned();
+    let size = metrics::ICON_BUTTON;
+    let slot = |n: f32| {
+        Rect::from_min_size(
+            pos2(row.right() - 4.0 - size * (n + 1.0), y - size / 2.0),
+            Vec2::splat(size),
+        )
+    };
+
+    let remove = priority_button(
+        ui,
+        state,
+        palette,
+        slot(0.0),
+        (&device.id, PriorityControl::Remove),
+        (&format!("Remove {name} from the list"), true, paint_close),
+    );
+    let down = priority_button(
+        ui,
+        state,
+        palette,
+        slot(1.0),
+        (&device.id, PriorityControl::Down),
+        (
+            &format!("Move {name} down"),
+            index + 1 < count,
+            paint_chevron_down,
+        ),
+    );
+    let up = priority_button(
+        ui,
+        state,
+        palette,
+        slot(2.0),
+        (&device.id, PriorityControl::Up),
+        (&format!("Move {name} up"), index > 0, paint_chevron_up),
+    );
+
+    let focused = [&remove, &down, &up]
+        .into_iter()
+        .flatten()
+        .any(Response::has_focus);
+    let (raise, lower) = if focused {
+        ui.input_mut(|input| {
+            let raise = input.consume_key(egui::Modifiers::CTRL, egui::Key::ArrowUp)
+                || input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp);
+            let lower = input.consume_key(egui::Modifiers::CTRL, egui::Key::ArrowDown)
+                || input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown);
+            (raise, lower)
+        })
+    } else {
+        (false, false)
+    };
+    if up.as_ref().is_some_and(Response::clicked) || (raise && index > 0) {
+        state.move_priority(flow, &device.id, -1);
+    } else if down.as_ref().is_some_and(Response::clicked) || (lower && index + 1 < count) {
+        state.move_priority(flow, &device.id, 1);
+    } else if remove.as_ref().is_some_and(Response::clicked) {
+        state.remove_priority(flow, &device.id);
+    }
+
+    // Its place in the list.
+    let rank = line(
+        ui,
+        &(index + 1).to_string(),
+        metrics::TYPE_LABEL,
+        palette.ink_secondary,
+        20.0,
+    );
+    let rank_right = row.left() + metrics::SPACE_CARD_PAD + 10.0;
+    draw_right(ui.painter(), rank, rank_right, y);
+
+    // Whether it is the default (marked with the accent, as the default
+    // device is everywhere), or not connected.
+    let mut right = slot(2.0).left() - 6.0;
+    let note = if !device.present {
+        Some("Not connected")
+    } else if default {
+        Some("Default")
+    } else {
+        None
+    };
+    if let Some(text) = note {
+        let text = line(ui, text, metrics::TYPE_CAPTION, palette.ink_secondary, 90.0);
+        right = draw_right(ui.painter(), text, right, y).left() - 8.0;
+        if default && device.present {
+            ui.painter()
+                .circle_filled(pos2(right + 1.0, y), 3.0, palette.accent);
+            right -= 10.0;
+        }
+    }
+
+    let left = rank_right + 10.0;
+    let label = device_label(ui, palette, device, right - left);
+    draw_left(ui.painter(), label, left, y);
+}
+
+/// One device that can be added: its name, whether it is connected, and a
+/// button that puts it at the end of the list.
+fn priority_candidate(
+    ui: &mut Ui,
+    state: &mut OverlayState,
+    palette: &Palette,
+    row: Rect,
+    device: &PriorityDevice,
+) {
+    let y = row.center().y;
+    let size = metrics::ICON_BUTTON;
+    let slot = Rect::from_min_size(
+        pos2(row.right() - 4.0 - size, y - size / 2.0),
+        Vec2::splat(size),
+    );
+    let name = base_name(&device.name).to_owned();
+    let add = priority_button(
+        ui,
+        state,
+        palette,
+        slot,
+        (&device.id, PriorityControl::Add),
+        (&format!("Add {name} to the list"), true, paint_plus),
+    );
+    if add.is_some_and(|add| add.clicked()) {
+        let flow = state.priority_flow;
+        state.add_priority(flow, &device.id);
+    }
+
+    let mut right = slot.left() - 6.0;
+    if !device.present {
+        let text = line(
+            ui,
+            "Not connected",
+            metrics::TYPE_CAPTION,
+            palette.ink_secondary,
+            90.0,
+        );
+        right = draw_right(ui.painter(), text, right, y).left() - 8.0;
+    }
+    let left = row.left() + metrics::SPACE_CARD_PAD;
+    let label = device_label(ui, palette, device, right - left);
+    draw_left(ui.painter(), label, left, y);
+}
+
+/// A quiet line inside an otherwise empty card.
+fn empty_card_line(ui: &Ui, palette: &Palette, row: Rect, text: &str) {
+    let text = line(
+        ui,
+        text,
+        metrics::TYPE_LABEL,
+        palette.ink_secondary,
+        row.width() - 2.0 * metrics::SPACE_CARD_PAD,
+    );
+    draw_left(
+        ui.painter(),
+        text,
+        row.left() + metrics::SPACE_CARD_PAD,
+        row.center().y,
+    );
+}
+
+/// The device priority lists: one for outputs and one for inputs, picked in
+/// the title bar. Each has its own switch, its devices in order (one that
+/// is not connected stays, marked as such) and the devices that can be
+/// added.
+fn draw_priority_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, panel: Rect) {
+    let bar = Rect::from_min_size(panel.min, vec2(panel.width(), metrics::TITLE_BAR));
+    draw_back_title(ui, state, palette, bar, "Device priority", View::Settings);
+
+    // Which list: the outputs or the inputs.
+    let flows = [
+        ("Output", state.priority_flow == DataFlow::Render),
+        ("Input", state.priority_flow == DataFlow::Capture),
+    ];
+    let close = title_button_rect(bar, 0);
+    match segmented(
+        ui,
+        palette,
+        close.left() - 6.0,
+        bar.center().y,
+        "priority-flow",
+        &flows,
+        true,
+    ) {
+        Some(0) => state.priority_flow = DataFlow::Render,
+        Some(_) => state.priority_flow = DataFlow::Capture,
+        None => {}
+    }
+
+    let footer = Rect::from_min_max(
+        pos2(panel.left(), panel.bottom() - metrics::FOOTER),
+        panel.max,
+    );
+    let body = Rect::from_min_max(
+        pos2(panel.left(), bar.bottom()),
+        pos2(panel.right(), footer.top()),
+    );
+    let switching = state
+        .snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.switching_available);
+    let flow = state.priority_flow;
+    let view = state.priority_view(flow).filter(|_| switching);
+    let Some(view) = view else {
+        draw_message(
+            ui,
+            palette,
+            panel,
+            bar.bottom(),
+            "Switching is unavailable",
+            "Windows did not allow switching devices from here, so no list can switch them.",
+        );
+        return;
+    };
+    let default = state
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.default_holder(flow).cloned());
+
+    ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(("priority-scroll", flow == DataFlow::Render))
+            .auto_shrink([false, false])
+            .max_height(body.height())
+            .show(ui, |ui| {
+                let top = ui.cursor().min.y;
+                let left = body.left() + 10.0;
+                let right = body.right() - 10.0;
+
+                // The switch, and what the rule is doing.
+                let card = Rect::from_min_max(pos2(left, top + 10.0), pos2(right, top + 50.0));
+                paint_card(ui, palette, state, card, 1);
+                let (id, label) = match flow {
+                    DataFlow::Render => ("priority-outputs", "Switch outputs automatically"),
+                    DataFlow::Capture => ("priority-inputs", "Switch inputs automatically"),
+                };
+                if setting_switch(ui, palette, card, id, label, view.enabled) {
+                    state.toggle_priority(flow);
+                }
+                let status = paragraph(
+                    ui,
+                    &priority_status_text(&view, flow, default.as_ref()),
+                    metrics::TYPE_LABEL,
+                    palette.ink_secondary,
+                    card.width() - 8.0,
+                );
+                let status_height = status.size().y;
+                ui.painter().galley(
+                    pos2(left + 4.0, card.bottom() + 6.0),
+                    status,
+                    Color32::PLACEHOLDER,
+                );
+
+                // The list, most wanted first.
+                let y = section_label(
+                    ui,
+                    palette,
+                    left,
+                    card.bottom() + 6.0 + status_height + 12.0,
+                    "In order of preference",
+                );
+                let rows = view.devices.len().max(1);
+                let card =
+                    Rect::from_min_max(pos2(left, y), pos2(right, y + PRIORITY_ROW * rows as f32));
+                paint_rows_card(ui, palette, state, card, rows, PRIORITY_ROW);
+                if view.devices.is_empty() {
+                    empty_card_line(ui, palette, card, "No devices yet. Add one below.");
+                }
+                for (index, device) in view.devices.iter().enumerate() {
+                    let row = Rect::from_min_size(
+                        pos2(card.left(), card.top() + PRIORITY_ROW * index as f32),
+                        vec2(card.width(), PRIORITY_ROW),
+                    );
+                    let is_default = default.as_ref() == Some(&device.id);
+                    priority_row(
+                        ui,
+                        state,
+                        palette,
+                        row,
+                        (index, view.devices.len()),
+                        device,
+                        is_default,
+                    );
+                }
+
+                // What can be added.
+                let y = section_label(ui, palette, left, card.bottom() + 12.0, "Add a device");
+                let rows = view.others.len().max(1);
+                let card =
+                    Rect::from_min_max(pos2(left, y), pos2(right, y + PRIORITY_ROW * rows as f32));
+                paint_rows_card(ui, palette, state, card, rows, PRIORITY_ROW);
+                if view.others.is_empty() {
+                    empty_card_line(ui, palette, card, "Every known device is in the list.");
+                }
+                for (index, device) in view.others.iter().enumerate() {
+                    let row = Rect::from_min_size(
+                        pos2(card.left(), card.top() + PRIORITY_ROW * index as f32),
+                        vec2(card.width(), PRIORITY_ROW),
+                    );
+                    priority_candidate(ui, state, palette, row, device);
+                }
+
+                let width = ui.available_width();
+                ui.allocate_exact_size(vec2(width, card.bottom() + 10.0 - top), Sense::hover());
+            });
+    });
+
+    let hint = if view.devices.len() > 1 {
+        "Ctrl+Up or Ctrl+Down moves the focused device."
+    } else {
+        "The first connected device becomes the default."
+    };
+    draw_footer(ui, palette, footer, hint, "", true);
 }
 
 // ------------------------------------------------------- appearance view
@@ -8050,6 +8779,336 @@ mod tests {
             s.set_snapshot(quiet);
             s.view = View::Apps;
             shot(&mut s, "saved-seen");
+        }
+    }
+
+    // ------------------------------------------------- device priority
+
+    fn device(id: &str, name: &str, present: bool) -> PriorityDevice {
+        PriorityDevice {
+            id: Arc::from(id),
+            name: Arc::from(name),
+            present,
+        }
+    }
+
+    /// Speakers, headphones (the default) and a monitor present; an output
+    /// list of a USB headset that is unplugged, the headphones and the
+    /// speakers; two microphones on the input side, nothing listed.
+    fn priority_snapshot(enabled: bool) -> Snapshot {
+        use resonance_core::messages::PrioritySnapshot;
+        let mut snap = snapshot(
+            vec![
+                endpoint("a", "Speakers (Realtek(R) Audio)"),
+                endpoint("b", "Headphones (WH-1000XM4)"),
+                endpoint("c", "LG HDR 4K (NVIDIA High Definition Audio)"),
+            ],
+            Some("b"),
+            vec![],
+        );
+        snap.priority = Arc::new(PrioritySnapshot {
+            outputs: PriorityView {
+                enabled,
+                devices: vec![
+                    device("u", "USB Headset (Logitech G Pro X)", false),
+                    device("b", "Headphones (WH-1000XM4)", true),
+                    device("a", "Speakers (Realtek(R) Audio)", true),
+                ],
+                others: vec![
+                    device("c", "LG HDR 4K (NVIDIA High Definition Audio)", true),
+                    device("d", "Dock (USB Audio Device)", false),
+                ],
+                status: if enabled {
+                    PriorityStatus::Following(Arc::from("b"))
+                } else {
+                    PriorityStatus::Off
+                },
+            },
+            inputs: PriorityView {
+                enabled: false,
+                devices: Vec::new(),
+                others: vec![
+                    device("m", "Microphone (Realtek(R) Audio)", true),
+                    device("h", "Headset Microphone (WH-1000XM4)", true),
+                ],
+                status: PriorityStatus::Off,
+            },
+            last_event: None,
+            sequence: 0,
+        });
+        snap
+    }
+
+    fn priority_state(
+        enabled: bool,
+    ) -> (
+        OverlayState,
+        crossbeam_channel::Receiver<UiCommand>,
+        Headless,
+    ) {
+        let (mut s, rx) = state_with_channel();
+        s.set_snapshot(priority_snapshot(enabled));
+        s.view = View::Priority;
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        (s, rx, ui)
+    }
+
+    /// The list the next command sends, if it is a priority command.
+    fn sent_list(
+        rx: &crossbeam_channel::Receiver<UiCommand>,
+    ) -> Option<(DataFlow, bool, Vec<String>)> {
+        rx.try_iter().last().and_then(|command| match command {
+            UiCommand::SetDevicePriority {
+                flow,
+                enabled,
+                devices,
+            } => Some((
+                flow,
+                enabled,
+                devices.iter().map(|d| d.to_string()).collect(),
+            )),
+            _ => None,
+        })
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_settings_offer_device_priority_only_while_switching_is_available() {
+        let (mut s, _rx) = state_with_channel();
+        s.view = View::Settings;
+        let mut ui = Headless::new();
+        let mut off = priority_snapshot(false);
+        off.switching_available = false;
+        s.set_snapshot(off);
+        ui.frame(&mut s, Vec::new());
+        assert!(!drawn_texts(&mut ui, &mut s)
+            .iter()
+            .any(|t| t == "Device priority"));
+
+        s.set_snapshot(priority_snapshot(true));
+        assert!(drawn_texts(&mut ui, &mut s)
+            .iter()
+            .any(|t| t == "Device priority"));
+        ui.frame(&mut s, Vec::new());
+        assert!(ui.tab_to(&mut s, "Device priority, Outputs"));
+        ui.press(&mut s, egui::Key::Enter);
+        assert_eq!(s.view, View::Priority);
+
+        // Escape returns to the row that opened it, the card scrolled to
+        // keep it in sight.
+        let gained = ui.press(&mut s, egui::Key::Escape);
+        assert_eq!(s.view, View::Settings);
+        assert!(
+            gained
+                .iter()
+                .any(|label| label == "Device priority, Outputs"),
+            "focus lands on the Device priority row, got {gained:?}"
+        );
+        // Everything below it is still reachable from the keyboard.
+        assert!(ui.tab_to(&mut s, "Opaque mode"));
+    }
+
+    #[test]
+    fn the_switch_turns_the_rule_on_for_the_list_shown() {
+        let (mut s, rx, mut ui) = priority_state(false);
+        assert!(ui.tab_to(&mut s, "Switch outputs automatically"));
+        ui.press(&mut s, egui::Key::Space);
+        assert_eq!(
+            sent_list(&rx),
+            Some((DataFlow::Render, true, ids(&["u", "b", "a"])))
+        );
+
+        // The inputs have a switch and a list of their own.
+        s.priority_flow = DataFlow::Capture;
+        ui.frame(&mut s, Vec::new());
+        assert!(ui.tab_to(&mut s, "Switch inputs automatically"));
+        ui.press(&mut s, egui::Key::Space);
+        assert_eq!(sent_list(&rx), Some((DataFlow::Capture, true, Vec::new())));
+    }
+
+    #[test]
+    fn rows_move_with_their_buttons_and_from_the_keyboard() {
+        let (mut s, rx, mut ui) = priority_state(true);
+        // The first row cannot move up, the last cannot move down.
+        assert!(!ui.tab_to(&mut s, "Move USB Headset up"));
+        assert!(ui.tab_to(&mut s, "Move USB Headset down"));
+        ui.press(&mut s, egui::Key::Enter);
+        assert_eq!(
+            sent_list(&rx),
+            Some((DataFlow::Render, true, ids(&["b", "u", "a"])))
+        );
+
+        // A second move starts from the first one's result, though no
+        // snapshot has carried it yet; Ctrl+Down moves the focused row.
+        let ctrl_down = |pressed| egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        ui.frame(&mut s, vec![ctrl_down(true), ctrl_down(false)]);
+        ui.frame(&mut s, Vec::new());
+        assert_eq!(
+            sent_list(&rx),
+            Some((DataFlow::Render, true, ids(&["b", "a", "u"])))
+        );
+        // At the bottom now, its focus moved to the arrow that still works.
+        let focused = ui.focused();
+        ui.frame(&mut s, Vec::new());
+        assert_eq!(ui.focused(), focused);
+        let gained = ui.press(&mut s, egui::Key::Enter);
+        assert!(gained.is_empty() || !gained.iter().any(|l| l.contains("down")));
+        assert_eq!(
+            sent_list(&rx),
+            Some((DataFlow::Render, true, ids(&["b", "u", "a"])))
+        );
+
+        // A snapshot that carries the change takes over from it.
+        let mut carried = priority_snapshot(true);
+        let mut priority = (*carried.priority).clone();
+        priority.outputs.devices = vec![
+            device("b", "Headphones (WH-1000XM4)", true),
+            device("u", "USB Headset (Logitech G Pro X)", false),
+            device("a", "Speakers (Realtek(R) Audio)", true),
+        ];
+        carried.priority = Arc::new(priority);
+        s.set_snapshot(carried);
+        assert!(s.priority_sent.is_none());
+    }
+
+    #[test]
+    fn a_device_is_added_at_the_end_and_removed_from_its_row() {
+        let (mut s, rx, mut ui) = priority_state(true);
+        assert!(ui.tab_to(&mut s, "Add LG HDR 4K to the list"));
+        ui.press(&mut s, egui::Key::Enter);
+        assert_eq!(
+            sent_list(&rx),
+            Some((DataFlow::Render, true, ids(&["u", "b", "a", "c"])))
+        );
+
+        assert!(ui.tab_to(&mut s, "Remove Headphones from the list"));
+        ui.press(&mut s, egui::Key::Enter);
+        assert_eq!(
+            sent_list(&rx),
+            Some((DataFlow::Render, true, ids(&["u", "a", "c"])))
+        );
+    }
+
+    /// A device that is unplugged keeps its place and says so; the default
+    /// is marked; what the rule does is spelled out under its switch.
+    #[test]
+    fn absent_devices_and_the_default_are_marked() {
+        let (mut s, _rx, mut ui) = priority_state(true);
+        let texts = drawn_texts(&mut ui, &mut s);
+        assert_eq!(
+            texts.iter().filter(|t| *t == "Not connected").count(),
+            2,
+            "the unplugged headset in the list and the dock to add: {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "Default"));
+        assert!(texts
+            .iter()
+            .any(|t| t.starts_with("Headphones is the first one connected")));
+    }
+
+    #[test]
+    fn without_switching_the_view_explains_instead_of_listing() {
+        let (mut s, rx, mut ui) = priority_state(true);
+        let mut off = priority_snapshot(true);
+        off.switching_available = false;
+        s.set_snapshot(off);
+        let texts = drawn_texts(&mut ui, &mut s);
+        assert!(texts.iter().any(|t| t == "Switching is unavailable"));
+        assert!(!ui.tab_to(&mut s, "Switch outputs automatically"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn every_status_reads_as_a_sentence() {
+        let mut view = priority_snapshot(true).priority.outputs.clone();
+        for (status, start) in [
+            (PriorityStatus::Off, "Off."),
+            (PriorityStatus::Empty, "Add the devices"),
+            (PriorityStatus::NoneConnected, "None of these"),
+            (PriorityStatus::Following(Arc::from("b")), "Headphones is"),
+            (
+                PriorityStatus::Following(Arc::from("a")),
+                "Switching to Speakers",
+            ),
+            (
+                PriorityStatus::Manual(Arc::from("a")),
+                "Speakers was chosen by hand",
+            ),
+            (
+                PriorityStatus::Manual(Arc::from("zz")),
+                "Another output was chosen",
+            ),
+            (PriorityStatus::Paused, "Paused:"),
+        ] {
+            view.status = status;
+            let text = priority_status_text(&view, DataFlow::Render, Some(&Arc::from("b")));
+            assert!(text.starts_with(start), "{text}");
+            assert!(text.ends_with('.'), "{text}");
+        }
+    }
+
+    /// Renders the settings view and the device priority view in their
+    /// states, for a person to look at. Off by default; run with
+    /// `RESONANCE_PREVIEW_DIR=<dir> cargo test -p resonance-ui priority_previews -- --ignored`.
+    #[test]
+    #[ignore = "writes preview images; run by hand"]
+    fn priority_previews() {
+        let Some(dir) = std::env::var_os("RESONANCE_PREVIEW_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("preview directory");
+        let backdrop = Color32::from_rgb(0x5A, 0x6B, 0x7C);
+
+        for (theme_name, mode, theme_id, accent) in [
+            ("violet-dark", ThemeMode::Dark, ThemeId::Violet, None),
+            (
+                "forest-gold-light",
+                ThemeMode::Light,
+                ThemeId::Forest,
+                Some(AccentId::Gold),
+            ),
+        ] {
+            let (mut s, _rx) = state_with_channel();
+            s.shared.appearance.set_mode(mode);
+            s.shared.appearance.set_theme(theme_id);
+            s.shared.appearance.set_accent(accent);
+            let mut preview = Preview::new(&s);
+            let mut shot = |s: &mut OverlayState, name: &str| {
+                preview.write(s, backdrop, &dir.join(format!("{name}-{theme_name}.bmp")));
+            };
+
+            s.set_snapshot(priority_snapshot(true));
+            s.view = View::Settings;
+            shot(&mut s, "settings-priority");
+
+            s.view = View::Priority;
+            shot(&mut s, "priority-outputs");
+
+            s.set_snapshot(priority_snapshot(false));
+            shot(&mut s, "priority-off");
+
+            let mut manual = priority_snapshot(true);
+            let mut priority = (*manual.priority).clone();
+            priority.outputs.status = PriorityStatus::Manual(Arc::from("a"));
+            manual.priority = Arc::new(priority);
+            s.set_snapshot(manual);
+            shot(&mut s, "priority-manual");
+
+            s.set_snapshot(priority_snapshot(true));
+            s.priority_flow = DataFlow::Capture;
+            shot(&mut s, "priority-inputs-empty");
+            s.priority_flow = DataFlow::Render;
         }
     }
 }
