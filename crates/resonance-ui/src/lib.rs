@@ -27,6 +27,7 @@ mod icon;
 mod layered;
 mod overlay;
 mod pump;
+mod switching;
 mod theme;
 mod theme_presets;
 mod toast;
@@ -180,16 +181,17 @@ pub fn run(
         ),
     ));
 
+    // The toast that confirms a device shortcut. Its thread starts the first
+    // time one is shown.
+    let toast = Toast::new(Arc::clone(&shared));
+
     spawn_snapshot_bridge(
         snapshot_rx,
         bridge_shutdown_rx,
         Arc::clone(&latest_snapshot),
         waker.clone(),
+        Arc::clone(&toast),
     );
-
-    // The toast that confirms a device shortcut. Its thread starts the first
-    // time one is shown.
-    let toast = Toast::new(Arc::clone(&shared));
 
     // The shortcuts are shared with the settings view, which re-registers
     // them when the user records or clears one, and with the tray menu and
@@ -308,28 +310,14 @@ struct ShortcutContext {
 /// asks the backend to switch, and confirms with a toast — or, when the
 /// device is not connected or switching is unavailable, says so instead.
 fn shortcut_handler(context: ShortcutContext) -> impl Fn(ShortcutAction) + Send + Sync + 'static {
-    // The device a shortcut switched to, with the revision of the snapshot
-    // it was worked out from. Until a newer snapshot arrives the switch has
-    // not been reported back yet, so a quick second press of the cycle goes
-    // on from this device rather than from the stale default.
-    let last_switch: Mutex<Option<(u64, EndpointId)>> = Mutex::new(None);
-
     move |action| {
+        // A switch still waiting for confirmation is where a quick second
+        // press of the cycle goes on from; nothing else about the snapshot
+        // (its revision, say) decides that.
+        let pending = context.toast.switch_in_flight();
         let outcome = {
             let snapshot = lock(&context.snapshot);
-            let snapshot = snapshot.as_ref();
-            let mut last = lock(&last_switch);
-            let pending = match (snapshot, last.as_ref()) {
-                (Some(snapshot), Some((revision, id))) if snapshot.revision == *revision => {
-                    Some(id.clone())
-                }
-                _ => None,
-            };
-            let outcome = toast::resolve(&action, snapshot, pending.as_ref());
-            if let (Outcome::Switch { id, .. }, Some(snapshot)) = (&outcome, snapshot) {
-                *last = Some((snapshot.revision, id.clone()));
-            }
-            outcome
+            toast::resolve(&action, snapshot.as_ref(), pending.as_ref())
         };
 
         match &outcome {
@@ -338,9 +326,16 @@ fn shortcut_handler(context: ShortcutContext) -> impl Fn(ShortcutAction) + Send 
                     wake(&context.waker);
                 }
             }
+            // Sent again even while an earlier request for the same device
+            // is pending: that one may have been refused.
             Outcome::Switch {
-                id, already: false, ..
-            } => switch_to(&context.ui_cmd_tx, id),
+                id,
+                name,
+                already: false,
+            } => {
+                switch_to(&context.ui_cmd_tx, id);
+                context.toast.await_switch(id.clone(), name.clone());
+            }
             _ => {}
         }
 
@@ -538,6 +533,7 @@ fn spawn_snapshot_bridge(
     shutdown_rx: Receiver<()>,
     latest_snapshot: Arc<Mutex<Option<Snapshot>>>,
     waker: Waker,
+    toast: Arc<Toast>,
 ) {
     let spawned = std::thread::Builder::new()
         .name("resonance-ui-bridge".into())
@@ -561,6 +557,9 @@ fn spawn_snapshot_bridge(
                     newest = later;
                 }
 
+                // A switch a shortcut asked for is confirmed — or found to
+                // have failed — here, as the snapshots arrive.
+                toast.observe(&newest);
                 *lock(&latest_snapshot) = Some(newest);
                 wake(&waker);
             }

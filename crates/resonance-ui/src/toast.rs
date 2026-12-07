@@ -16,7 +16,7 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use resonance_core::messages::{EndpointId, ShortcutAction, Snapshot};
 use windows::core::{w, PCWSTR};
@@ -26,18 +26,19 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect,
-    IsWindowVisible, KillTimer, PeekMessageW, PostThreadMessageW, RegisterClassExW, SetTimer,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, UnregisterClassW,
-    HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, MSG, PM_NOREMOVE, SPI_GETCLIENTAREAANIMATION,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WM_APP, WM_MOUSEACTIVATE, WM_NCHITTEST,
-    WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    IsWindowVisible, KillTimer, PeekMessageW, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, UnregisterClassW, HTTRANSPARENT, HWND_TOPMOST,
+    MA_NOACTIVATE, MSG, PM_NOREMOVE, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE,
+    WM_APP, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::app::lock;
 use crate::icon::Canvas;
 use crate::layered::{measure_text, paint, rgba, set_opacity, work_area, Frame, TextRun};
+use crate::pump::PumpThread;
+use crate::switching::{SwitchTracker, Verdict, CONFIRM_TIMEOUT};
 use crate::theme::{metrics, Palette};
 use crate::SharedSettings;
 
@@ -69,8 +70,11 @@ const BOTTOM_MARGIN: i32 = 48;
 
 /// Asks the toast thread to show what is waiting in its slot.
 const WM_TOAST_SHOW: u32 = WM_APP + 1;
+/// Asks the toast thread to arm the deadline for a switch to be confirmed.
+const WM_TOAST_AWAIT: u32 = WM_APP + 2;
 const TIMER_HOLD: usize = 1;
 const TIMER_FADE: usize = 2;
+const TIMER_CONFIRM: usize = 3;
 
 // --------------------------------------------------------------- content
 
@@ -97,8 +101,9 @@ pub(crate) struct ToastContent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Outcome {
     OpenPanel,
-    /// Make `id` the default. `already` when it is the default already, so
-    /// nothing needs sending but the toast still confirms it.
+    /// Make `id` the default. `already` when every configured role is on it
+    /// already, so nothing needs sending and the toast confirms it at once;
+    /// otherwise the toast waits for Windows to confirm the switch.
     Switch {
         id: EndpointId,
         name: String,
@@ -115,8 +120,8 @@ pub(crate) enum Outcome {
 }
 
 /// What `action` does, given the newest snapshot and — for a quick second
-/// press of the cycle shortcut — the device the previous press switched to
-/// before the snapshot caught up with it.
+/// press of the cycle shortcut — the device a switch still waiting for
+/// confirmation is heading for.
 pub(crate) fn resolve(
     action: &ShortcutAction,
     snapshot: Option<&Snapshot>,
@@ -160,16 +165,18 @@ pub(crate) fn resolve(
         return Outcome::Unavailable { name };
     }
     Outcome::Switch {
-        already: current == Some(&id),
+        already: snapshot.roles_on(&id),
         id,
         name,
     }
 }
 
-/// The toast an outcome shows, if any. Opening the panel shows the panel.
+/// The toast an outcome shows straight away, if any. Opening the panel shows
+/// the panel; a switch still to be confirmed shows its toast once it is (see
+/// [`verdict_content`]).
 pub(crate) fn content_for(outcome: &Outcome) -> Option<ToastContent> {
     let (caption, title, tone) = match outcome {
-        Outcome::OpenPanel => return None,
+        Outcome::OpenPanel | Outcome::Switch { already: false, .. } => return None,
         Outcome::Switch { name, .. } => ("Output device", name.as_str(), Tone::Switched),
         Outcome::Unavailable { name } => ("Not connected", name.as_str(), Tone::Unavailable),
         Outcome::SwitchingOff => ("Profile-only mode", "Switching is unavailable", Tone::Note),
@@ -180,6 +187,24 @@ pub(crate) fn content_for(outcome: &Outcome) -> Option<ToastContent> {
         title: title.to_owned(),
         tone,
     })
+}
+
+/// The toast for how a pending switch ended. A failure does not name the
+/// device: the switch never reached it.
+pub(crate) fn verdict_content(verdict: &Verdict) -> ToastContent {
+    let (caption, title, tone) = match verdict {
+        Verdict::Confirmed { name } => ("Output device", name.as_str(), Tone::Switched),
+        Verdict::Failed => (
+            "Could not switch",
+            "Output device unchanged",
+            Tone::Unavailable,
+        ),
+    };
+    ToastContent {
+        caption: caption.to_owned(),
+        title: title.to_owned(),
+        tone,
+    }
 }
 
 // ---------------------------------------------------------------- layout
@@ -373,12 +398,9 @@ pub(crate) struct Toast {
     /// What to show next. A second press before the thread gets to the first
     /// simply replaces it: only the newest toast is worth showing.
     pending: Arc<Mutex<Option<ToastContent>>>,
-    thread: Mutex<Option<ToastThread>>,
-}
-
-struct ToastThread {
-    thread_id: u32,
-    handle: Option<JoinHandle<()>>,
+    /// The switch a shortcut asked for, until it is confirmed or fails.
+    tracker: Arc<Mutex<SwitchTracker>>,
+    thread: Mutex<Option<PumpThread>>,
 }
 
 impl Toast {
@@ -387,6 +409,7 @@ impl Toast {
             shared,
             anchor: Arc::new(AtomicIsize::new(0)),
             pending: Arc::new(Mutex::new(None)),
+            tracker: Arc::new(Mutex::new(SwitchTracker::default())),
             thread: Mutex::new(None),
         })
     }
@@ -399,48 +422,53 @@ impl Toast {
 
     pub(crate) fn show(&self, content: ToastContent) {
         *lock(&self.pending) = Some(content);
+        if !self.post(WM_TOAST_SHOW) {
+            tracing::warn!("a toast could not be shown");
+        }
+    }
 
+    /// The device a switch still waiting for confirmation is heading for.
+    pub(crate) fn switch_in_flight(&self) -> Option<EndpointId> {
+        lock(&self.tracker).in_flight(Instant::now())
+    }
+
+    /// Follows a switch a shortcut just asked for: its toast appears once a
+    /// snapshot confirms it, or reports a failure if none does in time.
+    pub(crate) fn await_switch(&self, target: EndpointId, name: String) {
+        lock(&self.tracker).request(target, name, Instant::now());
+        if !self.post(WM_TOAST_AWAIT) {
+            // The next snapshot still settles it; only a switch that is never
+            // followed by one goes unreported.
+            tracing::warn!("the toast could not start waiting for a switch");
+        }
+    }
+
+    /// Checks a new snapshot against a switch waiting for confirmation.
+    pub(crate) fn observe(&self, snapshot: &Snapshot) {
+        let verdict = lock(&self.tracker).observe(snapshot, Instant::now());
+        if let Some(verdict) = verdict {
+            self.show(verdict_content(&verdict));
+        }
+    }
+
+    /// Posts `message` to the toast thread, starting it first if needed.
+    fn post(&self, message: u32) -> bool {
         let mut thread = lock(&self.thread);
         if thread.is_none() {
-            match spawn(
-                Arc::clone(&self.shared),
-                Arc::clone(&self.anchor),
-                Arc::clone(&self.pending),
-            ) {
+            match spawn(ToastContext {
+                shared: Arc::clone(&self.shared),
+                anchor: Arc::clone(&self.anchor),
+                pending: Arc::clone(&self.pending),
+                tracker: Arc::clone(&self.tracker),
+            }) {
                 Ok(spawned) => *thread = Some(spawned),
                 Err(err) => {
                     tracing::warn!(error = %err, "could not start the toast");
-                    return;
+                    return false;
                 }
             }
         }
-        if let Some(thread) = thread.as_ref() {
-            // SAFETY: Posting a parameterless message to the toast thread,
-            // which is joined only in `drop`, so its id is still its own.
-            let posted = unsafe {
-                PostThreadMessageW(thread.thread_id, WM_TOAST_SHOW, WPARAM(0), LPARAM(0))
-            };
-            if posted.is_err() {
-                tracing::warn!("could not reach the toast thread");
-            }
-        }
-    }
-}
-
-impl Drop for Toast {
-    fn drop(&mut self) {
-        let Some(mut thread) = lock(&self.thread).take() else {
-            return;
-        };
-        // SAFETY: Posting WM_QUIT to the toast thread, which is still alive
-        // because it is joined just below.
-        let posted = unsafe { PostThreadMessageW(thread.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
-        if posted.is_err() {
-            tracing::warn!("could not signal the toast thread to stop");
-        }
-        if let Some(handle) = thread.handle.take() {
-            let _ = handle.join();
-        }
+        thread.as_ref().is_some_and(|thread| thread.post(message))
     }
 }
 
@@ -451,15 +479,64 @@ thread_local! {
     static OPACITY: Cell<u8> = const { Cell::new(0) };
 }
 
-fn spawn(
+/// What the toast thread shares with its handle.
+struct ToastContext {
     shared: Arc<SharedSettings>,
     anchor: Arc<AtomicIsize>,
     pending: Arc<Mutex<Option<ToastContent>>>,
-) -> Result<ToastThread, String> {
+    tracker: Arc<Mutex<SwitchTracker>>,
+}
+
+impl ToastContext {
+    fn show(&self, hwnd: HWND, content: &ToastContent) {
+        show_now(
+            hwnd,
+            &self.shared,
+            self.anchor.load(Ordering::Relaxed),
+            content,
+        );
+    }
+
+    /// The confirmation deadline passed: report a switch nothing confirmed,
+    /// or wait a little longer for one still in time.
+    fn on_confirm_timer(&self, hwnd: HWND) {
+        // SAFETY: `hwnd` belongs to this thread.
+        let _ = unsafe { KillTimer(Some(hwnd), TIMER_CONFIRM) };
+        let now = Instant::now();
+        let mut tracker = lock(&self.tracker);
+        if let Some(verdict) = tracker.expire(now) {
+            drop(tracker);
+            self.show(hwnd, &verdict_content(&verdict));
+        } else if tracker.in_flight(now).is_some() {
+            drop(tracker);
+            arm_confirm_timer(hwnd, CONFIRM_RECHECK);
+        }
+    }
+}
+
+/// How soon to look again when the deadline timer fires a little early.
+const CONFIRM_RECHECK: Duration = Duration::from_millis(200);
+
+/// Arms (or re-arms) the confirmation deadline. A timer Windows will not
+/// create only loses the failure toast for a switch no snapshot follows; the
+/// next snapshot still reports it.
+fn arm_confirm_timer(hwnd: HWND, after: Duration) {
+    let millis = u32::try_from(after.as_millis()).unwrap_or(u32::MAX);
+    // SAFETY: `hwnd` belongs to this thread.
+    if unsafe { SetTimer(Some(hwnd), TIMER_CONFIRM, millis, None) } == 0 {
+        tracing::warn!("could not arm the switch confirmation timer");
+    }
+}
+
+fn spawn(context: ToastContext) -> Result<PumpThread, String> {
     let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<u32, String>>(1);
+    let (exit_tx, exit_rx) = crossbeam_channel::bounded::<()>(0);
     let handle = std::thread::Builder::new()
         .name("resonance-toast".into())
         .spawn(move || {
+            // Held for the thread's whole life; its drop tells the pump the
+            // thread has ended.
+            let _exit = exit_tx;
             // SAFETY: Reads the calling thread's own id.
             let thread_id = unsafe { GetCurrentThreadId() };
             let (instance, hwnd) = match build_window() {
@@ -489,9 +566,16 @@ fn spawn(
                     break;
                 }
                 if msg.message == WM_TOAST_SHOW {
-                    if let Some(content) = lock(&pending).take() {
-                        show_now(hwnd, &shared, anchor.load(Ordering::Relaxed), &content);
+                    let content = lock(&context.pending).take();
+                    if let Some(content) = content {
+                        context.show(hwnd, &content);
                     }
+                } else if msg.message == WM_TOAST_AWAIT {
+                    // A little past the deadline, so the tracker agrees it has
+                    // passed when the timer fires.
+                    arm_confirm_timer(hwnd, CONFIRM_TIMEOUT + Duration::from_millis(50));
+                } else if msg.message == WM_TIMER && msg.wParam.0 == TIMER_CONFIRM {
+                    context.on_confirm_timer(hwnd);
                 } else {
                     // SAFETY: `msg` was just filled in by GetMessageW and is
                     // owned by this thread.
@@ -506,10 +590,7 @@ fn spawn(
         .map_err(|e| e.to_string())?;
 
     match ready_rx.recv() {
-        Ok(Ok(thread_id)) => Ok(ToastThread {
-            thread_id,
-            handle: Some(handle),
-        }),
+        Ok(Ok(thread_id)) => Ok(PumpThread::new(thread_id, handle, exit_rx, "toast")),
         Ok(Err(err)) => {
             let _ = handle.join();
             Err(err)
@@ -631,8 +712,13 @@ fn show_now(hwnd: HWND, shared: &SharedSettings, anchor: isize, content: &ToastC
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
-        // A toast already on screen starts its time again.
-        SetTimer(Some(hwnd), TIMER_HOLD, metrics::TOAST_HOLD_MS, None);
+    }
+    // A toast already on screen starts its time again. Without a timer it
+    // would never leave, so it is not shown at all.
+    // SAFETY: `hwnd` belongs to this thread.
+    if unsafe { SetTimer(Some(hwnd), TIMER_HOLD, metrics::TOAST_HOLD_MS, None) } == 0 {
+        tracing::warn!("could not time the toast; hiding it");
+        hide(hwnd);
     }
 }
 
@@ -649,10 +735,11 @@ fn on_timer(hwnd: HWND, id: usize) {
         TIMER_HOLD => {
             // SAFETY: `hwnd` belongs to this thread.
             let _ = unsafe { KillTimer(Some(hwnd), TIMER_HOLD) };
-            if animations_enabled() {
-                // SAFETY: As above.
-                unsafe { SetTimer(Some(hwnd), TIMER_FADE, metrics::TOAST_FADE_TICK_MS, None) };
-            } else {
+            // SAFETY: As above.
+            let fading = animations_enabled()
+                && unsafe { SetTimer(Some(hwnd), TIMER_FADE, metrics::TOAST_FADE_TICK_MS, None) }
+                    != 0;
+            if !fading {
                 hide(hwnd);
             }
         }
@@ -921,6 +1008,47 @@ mod tests {
             resolve(&to("a"), Some(&snap), None),
             Outcome::Switch { already: true, .. }
         ));
+    }
+
+    /// Speakers have the multimedia role, a headset still has calls: with
+    /// every role configured, the speakers shortcut still has work to do.
+    #[test]
+    fn already_default_means_every_configured_role_is_on_the_device() {
+        let mut snap = snapshot(Some("a"));
+        snap.role_defaults.communications = Some(Arc::from("b"));
+        assert!(matches!(
+            resolve(&to("a"), Some(&snap), None),
+            Outcome::Switch { already: false, .. }
+        ));
+
+        snap.switch_roles.communications = false;
+        assert!(matches!(
+            resolve(&to("a"), Some(&snap), None),
+            Outcome::Switch { already: true, .. }
+        ));
+    }
+
+    /// The toast for a switch waits for Windows to confirm it, and a switch
+    /// that fails never names the device it did not reach.
+    #[test]
+    fn a_switch_is_announced_only_once_confirmed() {
+        let pending = Outcome::Switch {
+            id: Arc::from("b"),
+            name: "Headphones".to_owned(),
+            already: false,
+        };
+        assert_eq!(content_for(&pending), None);
+
+        let confirmed = verdict_content(&Verdict::Confirmed {
+            name: "Headphones".to_owned(),
+        });
+        assert_eq!(confirmed.title, "Headphones");
+        assert_eq!(confirmed.tone, Tone::Switched);
+
+        let failed = verdict_content(&Verdict::Failed);
+        assert!(!failed.title.contains("Headphones"));
+        assert!(!failed.caption.contains("Headphones"));
+        assert_eq!(failed.tone, Tone::Unavailable);
     }
 
     #[test]
