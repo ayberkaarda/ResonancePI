@@ -194,6 +194,8 @@ needs the real dialogs or a real desktop is *pending*.
 | An export refuses the store's own files (canonical, case-insensitive) and a store too large to import again; it never truncates a sibling staging file; an import read is capped while reading | `transfer::tests`, `overlay::tests`, `manager::tests` | Passing |
 | Imported settings are applied once from the snapshot bridge, panel open or not | `tests` in `resonance-ui/src/lib.rs` | Passing |
 | Thousands of device shortcuts are checked for conflicts in well under a second | `messages::tests` | Passing |
+| A release from another machine never clears a local Windows route on Merge; Replace restores it; blank keys are neither kept nor content; export and import agree on content; omitted shortcuts do not count against the export limit | `profile_transfer::tests`, `manager::tests` | Passing |
+| A Replace preview counts the outputs it releases and newly pending releases; an import waits for the edits before it and is refused if they cannot be written; a confirmed cleanup runs in the upgrading run | `manager::tests`, `overlay::tests` | Passing |
 | Profiles view: reachable and left by keyboard; export path chosen, cancelled or the dialog failing; import preview, merge or replace, settings applied to theme, shortcuts, autostart and widget; refused and unreadable files; cleanup confirmation | `overlay::tests` (headless, dialogs stubbed) | Passing |
 | The Save dialog opens owned by the panel, above it, suggests `resonance-profiles-YYYY-MM-DD.json` for the local date, and writes the file | Manual, release build | *pending* |
 | The Open dialog opens owned by the panel, filters `*.json`, and a picked export shows its preview | Manual, release build | *pending* |

@@ -327,7 +327,9 @@ only thing that applies it, so the store keeps one owner.
   always-on-top panel, suggesting `resonance-profiles-YYYY-MM-DD.json` for
   the local date) and sends `UiCommand::ExportProfiles { include_settings,
   reply }`. The reducer refuses a store whose document could not be
-  imported again (past the size limits below). The worker refuses a target
+  imported again: past the size limits below (device shortcuts count only
+  when the settings are exported), or with nothing an import would take
+  (`profile_transfer::has_content`, which the import goes by too). The worker refuses a target
   that is one of the store's own files (`profiles.json`, `.bak`, `.tmp`,
   compared as canonical paths, without regard to case), writes to a staging
   file of its own (a fresh, uniquely named file, created exclusively, so no
@@ -341,15 +343,17 @@ only thing that applies it, so the store keeps one owner.
   byte-order mark is dropped. It sends `UiCommand::PreviewImport`; the
   reducer parses the document and counts it against the store
   (`ImportSummary`: devices, entries, new, replaced, whether it holds
-  settings, how many applications would play on another output) without
+  settings, how many applications would play on another output after a
+  Merge and after a Replace, a newly pending release included) without
   changing anything. The parser refuses, before expanding anything, a
   document over 8 MiB, 1,000 devices (or device shortcuts), 10,000 entries
   or 10,000 application rules. A damaged record (an entry without a level
   in range, a mute or lock that is not a flag, a device that is not an
   object, settings that are not an object) is skipped, never read as a
-  default full-volume entry, and the document is judged after that: one
-  with no usable entry, rule or settings is refused as holding no usable
-  profiles. The panel then shows the preview; the user picks Merge or
+  default full-volume entry, as is an entry or rule under a blank or `pid:`
+  key, and the document is judged after that: one with no usable entry,
+  rule or settings is refused as holding no usable profiles (a device
+  remembered with nothing on it is not content). The panel then shows the preview; the user picks Merge or
   Replace and whether to take the file's settings, and confirms with
   `UiCommand::ImportProfiles`. A bare copy of `profiles.json` is accepted
   too. Every failure is named: not JSON, not a profile file, a newer
@@ -358,13 +362,18 @@ only thing that applies it, so the store keeps one owner.
 - **Applying an import.** Merge keeps the other entries and the metadata of
   known devices; replace keeps only the file's. Imported entries count as
   seen now, so the next cleanup does not undo the import. Application rules
-  follow the mode; a pending release in the file is honoured unless the
-  application keeps a preference here, a release pending here is never
-  dropped, and an application that loses its preferred output is marked for
-  release. Imported shortcuts that would share a combination keep the
+  follow the mode. A pending release in the file is honoured on Replace
+  (restoring a backup after the local profiles were lost) and on Merge only
+  for an application Resonance already routes or releases here, so a
+  release from another machine never clears an output chosen in Windows
+  itself; it never undoes a preference kept here. A release pending here is
+  never dropped, and an application that loses its preferred output is
+  marked for release. Imported shortcuts that would share a combination keep the
   first, as on load (checked with sets, so thousands of bindings cost
   nothing). Changes still waiting for the debounce are written first, so
-  the backup the import's own write rotates into `.bak` holds them. The
+  the backup the import's own write rotates into `.bak` holds them; the
+  import waits for that write (and any already in flight) and is refused as
+  not saved if it fails, so the edits are never lost from both files. The
   reducer then sends each playing application whose entry changed its
   level (whatever the live view shows, since a restore may still be in
   flight), restarts the lock's loop limit of those sessions only, and
@@ -387,7 +396,8 @@ only thing that applies it, so the store keeps one owner.
   been seen for as long, unless it is present, the default or bound to a
   shortcut. It never removes a locked entry, an entry of an application
   with rules (a preferred output or a pending release), or one that is
-  playing. An entry's time is when its level was last set or, at most a
+  playing (the playing set is built once per pass, not searched per entry).
+  An entry's time is when its level was last set or, at most a
   day stale, when its application was last seen playing on the device, so
   a level in daily use is never removed for being old. The reducer thread
   prunes once at startup, after folding in the sessions the core hooked
@@ -399,7 +409,9 @@ only thing that applies it, so the store keeps one owner.
 - **Upgrading.** Store schema version 2 marks that entry times mean "last
   seen". A store of version 1 only knew when each level was last set: on
   its first load every entry counts as seen now, the store is written as
-  version 2, and nothing is pruned for the rest of that run.
+  version 2, and the startup cleanup is skipped in that run
+  (`StateManager::prune_at_startup`); a cleanup the user confirms later in
+  the same run goes ahead.
 - **Last seen.** A saved row of an application that is not playing shows
   that time as a caption ("Seen 3 days ago") when it is known.
 
