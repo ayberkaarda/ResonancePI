@@ -16,9 +16,7 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
-use resonance_core::messages::{EndpointId, ShortcutAction, Snapshot};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{FONT_WEIGHT, FW_NORMAL, FW_SEMIBOLD};
@@ -38,7 +36,6 @@ use crate::app::lock;
 use crate::icon::Canvas;
 use crate::layered::{measure_text, paint, rgba, set_opacity, work_area, Frame, TextRun};
 use crate::pump::PumpThread;
-use crate::switching::{SwitchTracker, Verdict, CONFIRM_TIMEOUT};
 use crate::theme::{metrics, Palette};
 use crate::SharedSettings;
 
@@ -70,11 +67,8 @@ const BOTTOM_MARGIN: i32 = 48;
 
 /// Asks the toast thread to show what is waiting in its slot.
 const WM_TOAST_SHOW: u32 = WM_APP + 1;
-/// Asks the toast thread to arm the deadline for a switch to be confirmed.
-const WM_TOAST_AWAIT: u32 = WM_APP + 2;
 const TIMER_HOLD: usize = 1;
 const TIMER_FADE: usize = 2;
-const TIMER_CONFIRM: usize = 3;
 
 // --------------------------------------------------------------- content
 
@@ -95,116 +89,6 @@ pub(crate) struct ToastContent {
     pub(crate) caption: String,
     pub(crate) title: String,
     pub(crate) tone: Tone,
-}
-
-/// What a pressed shortcut comes to, decided from the newest snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Outcome {
-    OpenPanel,
-    /// Make `id` the default. `already` when every configured role is on it
-    /// already, so nothing needs sending and the toast confirms it at once;
-    /// otherwise the toast waits for Windows to confirm the switch.
-    Switch {
-        id: EndpointId,
-        name: String,
-        already: bool,
-    },
-    /// The device is not connected; nothing is switched.
-    Unavailable {
-        name: String,
-    },
-    /// Resonance cannot change the default on this machine.
-    SwitchingOff,
-    /// "Next device" with no device connected at all.
-    NoDevice,
-}
-
-/// What `action` does, given the newest snapshot and — for a quick second
-/// press of the cycle shortcut — the device a switch still waiting for
-/// confirmation is heading for.
-pub(crate) fn resolve(
-    action: &ShortcutAction,
-    snapshot: Option<&Snapshot>,
-    pending_default: Option<&EndpointId>,
-) -> Outcome {
-    let target = match action {
-        ShortcutAction::OpenPanel => return Outcome::OpenPanel,
-        ShortcutAction::CycleDevice => None,
-        ShortcutAction::SwitchTo(id) => Some(id),
-    };
-    let Some(snapshot) = snapshot else {
-        // Nothing is known yet, right after startup.
-        return match target {
-            Some(_) => Outcome::Unavailable {
-                name: "Output device".to_owned(),
-            },
-            None => Outcome::NoDevice,
-        };
-    };
-    if !snapshot.switching_available {
-        return Outcome::SwitchingOff;
-    }
-    let current = pending_default.or(snapshot.default_endpoint.as_ref());
-
-    let id = match target {
-        Some(id) => id.clone(),
-        None => {
-            let mut assumed = snapshot.clone();
-            assumed.default_endpoint = current.cloned();
-            match assumed.cycle_target() {
-                Some(endpoint) => endpoint.id.clone(),
-                None => return Outcome::NoDevice,
-            }
-        }
-    };
-
-    let name = snapshot
-        .endpoint_name(&id)
-        .map_or_else(|| "Output device".to_owned(), |name| name.to_string());
-    if !snapshot.is_present(&id) {
-        return Outcome::Unavailable { name };
-    }
-    Outcome::Switch {
-        already: snapshot.roles_on(&id),
-        id,
-        name,
-    }
-}
-
-/// The toast an outcome shows straight away, if any. Opening the panel shows
-/// the panel; a switch still to be confirmed shows its toast once it is (see
-/// [`verdict_content`]).
-pub(crate) fn content_for(outcome: &Outcome) -> Option<ToastContent> {
-    let (caption, title, tone) = match outcome {
-        Outcome::OpenPanel | Outcome::Switch { already: false, .. } => return None,
-        Outcome::Switch { name, .. } => ("Output device", name.as_str(), Tone::Switched),
-        Outcome::Unavailable { name } => ("Not connected", name.as_str(), Tone::Unavailable),
-        Outcome::SwitchingOff => ("Profile-only mode", "Switching is unavailable", Tone::Note),
-        Outcome::NoDevice => ("Output device", "No device connected", Tone::Note),
-    };
-    Some(ToastContent {
-        caption: caption.to_owned(),
-        title: title.to_owned(),
-        tone,
-    })
-}
-
-/// The toast for how a pending switch ended. A failure does not name the
-/// device: the switch never reached it.
-pub(crate) fn verdict_content(verdict: &Verdict) -> ToastContent {
-    let (caption, title, tone) = match verdict {
-        Verdict::Confirmed { name } => ("Output device", name.as_str(), Tone::Switched),
-        Verdict::Failed => (
-            "Could not switch",
-            "Output device unchanged",
-            Tone::Unavailable,
-        ),
-    };
-    ToastContent {
-        caption: caption.to_owned(),
-        title: title.to_owned(),
-        tone,
-    }
 }
 
 // ---------------------------------------------------------------- layout
@@ -395,11 +279,9 @@ pub(crate) struct Toast {
     shared: Arc<SharedSettings>,
     /// The corner widget's window, as a raw handle, or 0 when there is none.
     anchor: Arc<AtomicIsize>,
-    /// What to show next. A second press before the thread gets to the first
-    /// simply replaces it: only the newest toast is worth showing.
+    /// What to show next. A second toast before the thread gets to the first
+    /// simply replaces it: only the newest is worth showing.
     pending: Arc<Mutex<Option<ToastContent>>>,
-    /// The switch a shortcut asked for, until it is confirmed or fails.
-    tracker: Arc<Mutex<SwitchTracker>>,
     thread: Mutex<Option<PumpThread>>,
 }
 
@@ -409,7 +291,6 @@ impl Toast {
             shared,
             anchor: Arc::new(AtomicIsize::new(0)),
             pending: Arc::new(Mutex::new(None)),
-            tracker: Arc::new(Mutex::new(SwitchTracker::default())),
             thread: Mutex::new(None),
         })
     }
@@ -422,53 +303,26 @@ impl Toast {
 
     pub(crate) fn show(&self, content: ToastContent) {
         *lock(&self.pending) = Some(content);
-        if !self.post(WM_TOAST_SHOW) {
-            tracing::warn!("a toast could not be shown");
-        }
-    }
-
-    /// The device a switch still waiting for confirmation is heading for.
-    pub(crate) fn switch_in_flight(&self) -> Option<EndpointId> {
-        lock(&self.tracker).in_flight(Instant::now())
-    }
-
-    /// Follows a switch a shortcut just asked for: its toast appears once a
-    /// snapshot confirms it, or reports a failure if none does in time.
-    pub(crate) fn await_switch(&self, target: EndpointId, name: String) {
-        lock(&self.tracker).request(target, name, Instant::now());
-        if !self.post(WM_TOAST_AWAIT) {
-            // The next snapshot still settles it; only a switch that is never
-            // followed by one goes unreported.
-            tracing::warn!("the toast could not start waiting for a switch");
-        }
-    }
-
-    /// Checks a new snapshot against a switch waiting for confirmation.
-    pub(crate) fn observe(&self, snapshot: &Snapshot) {
-        let verdict = lock(&self.tracker).observe(snapshot, Instant::now());
-        if let Some(verdict) = verdict {
-            self.show(verdict_content(&verdict));
-        }
-    }
-
-    /// Posts `message` to the toast thread, starting it first if needed.
-    fn post(&self, message: u32) -> bool {
         let mut thread = lock(&self.thread);
         if thread.is_none() {
             match spawn(ToastContext {
                 shared: Arc::clone(&self.shared),
                 anchor: Arc::clone(&self.anchor),
                 pending: Arc::clone(&self.pending),
-                tracker: Arc::clone(&self.tracker),
             }) {
                 Ok(spawned) => *thread = Some(spawned),
                 Err(err) => {
                     tracing::warn!(error = %err, "could not start the toast");
-                    return false;
+                    return;
                 }
             }
         }
-        thread.as_ref().is_some_and(|thread| thread.post(message))
+        if !thread
+            .as_ref()
+            .is_some_and(|thread| thread.post(WM_TOAST_SHOW))
+        {
+            tracing::warn!("a toast could not be shown");
+        }
     }
 }
 
@@ -484,48 +338,6 @@ struct ToastContext {
     shared: Arc<SharedSettings>,
     anchor: Arc<AtomicIsize>,
     pending: Arc<Mutex<Option<ToastContent>>>,
-    tracker: Arc<Mutex<SwitchTracker>>,
-}
-
-impl ToastContext {
-    fn show(&self, hwnd: HWND, content: &ToastContent) {
-        show_now(
-            hwnd,
-            &self.shared,
-            self.anchor.load(Ordering::Relaxed),
-            content,
-        );
-    }
-
-    /// The confirmation deadline passed: report a switch nothing confirmed,
-    /// or wait a little longer for one still in time.
-    fn on_confirm_timer(&self, hwnd: HWND) {
-        // SAFETY: `hwnd` belongs to this thread.
-        let _ = unsafe { KillTimer(Some(hwnd), TIMER_CONFIRM) };
-        let now = Instant::now();
-        let mut tracker = lock(&self.tracker);
-        if let Some(verdict) = tracker.expire(now) {
-            drop(tracker);
-            self.show(hwnd, &verdict_content(&verdict));
-        } else if tracker.in_flight(now).is_some() {
-            drop(tracker);
-            arm_confirm_timer(hwnd, CONFIRM_RECHECK);
-        }
-    }
-}
-
-/// How soon to look again when the deadline timer fires a little early.
-const CONFIRM_RECHECK: Duration = Duration::from_millis(200);
-
-/// Arms (or re-arms) the confirmation deadline. A timer Windows will not
-/// create only loses the failure toast for a switch no snapshot follows; the
-/// next snapshot still reports it.
-fn arm_confirm_timer(hwnd: HWND, after: Duration) {
-    let millis = u32::try_from(after.as_millis()).unwrap_or(u32::MAX);
-    // SAFETY: `hwnd` belongs to this thread.
-    if unsafe { SetTimer(Some(hwnd), TIMER_CONFIRM, millis, None) } == 0 {
-        tracing::warn!("could not arm the switch confirmation timer");
-    }
 }
 
 fn spawn(context: ToastContext) -> Result<PumpThread, String> {
@@ -568,14 +380,9 @@ fn spawn(context: ToastContext) -> Result<PumpThread, String> {
                 if msg.message == WM_TOAST_SHOW {
                     let content = lock(&context.pending).take();
                     if let Some(content) = content {
-                        context.show(hwnd, &content);
+                        let anchor = context.anchor.load(Ordering::Relaxed);
+                        show_now(hwnd, &context.shared, anchor, &content);
                     }
-                } else if msg.message == WM_TOAST_AWAIT {
-                    // A little past the deadline, so the tracker agrees it has
-                    // passed when the timer fires.
-                    arm_confirm_timer(hwnd, CONFIRM_TIMEOUT + Duration::from_millis(50));
-                } else if msg.message == WM_TIMER && msg.wParam.0 == TIMER_CONFIRM {
-                    context.on_confirm_timer(hwnd);
                 } else {
                     // SAFETY: `msg` was just filled in by GetMessageW and is
                     // owned by this thread.
@@ -779,9 +586,7 @@ extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::all_roles;
     use crate::theme::{preset_palette, resolve_palette, AccentId, ThemeId, Variant};
-    use resonance_core::messages::{EndpointState, EndpointView};
 
     const SCREEN: RECT = RECT {
         left: 0,
@@ -958,155 +763,6 @@ mod tests {
         assert_eq!(switched.texts[1].weight, FW_SEMIBOLD.0 as i32);
     }
 
-    // ------------------------------------------------------ resolution
-
-    fn endpoint(id: &str, name: &str, state: EndpointState) -> EndpointView {
-        EndpointView {
-            id: Arc::from(id),
-            friendly_name: Arc::from(name),
-            state,
-            flow: Some(resonance_core::messages::DataFlow::Render),
-        }
-    }
-
-    fn snapshot(default: Option<&str>) -> Snapshot {
-        let present = vec![
-            endpoint("a", "Speakers", EndpointState::Active),
-            endpoint("b", "Headphones", EndpointState::Active),
-        ];
-        let mut known = present.clone();
-        known.push(endpoint("z", "Dock", EndpointState::NotPresent));
-        Snapshot {
-            endpoints: present.into(),
-            known_endpoints: known.into(),
-            default_endpoint: default.map(Arc::from),
-            role_defaults: all_roles(default),
-            switch_roles: resonance_core::messages::RoleSet::all(),
-            live_sessions: Arc::from(Vec::new()),
-            saved: Arc::from(Vec::new()),
-            switching_available: true,
-            revision: 1,
-        }
-    }
-
-    fn to(id: &str) -> ShortcutAction {
-        ShortcutAction::SwitchTo(Arc::from(id))
-    }
-
-    #[test]
-    fn a_device_shortcut_switches_to_a_present_device() {
-        let snap = snapshot(Some("a"));
-        assert_eq!(
-            resolve(&to("b"), Some(&snap), None),
-            Outcome::Switch {
-                id: Arc::from("b"),
-                name: "Headphones".to_owned(),
-                already: false,
-            }
-        );
-        assert!(matches!(
-            resolve(&to("a"), Some(&snap), None),
-            Outcome::Switch { already: true, .. }
-        ));
-    }
-
-    /// Speakers have the multimedia role, a headset still has calls: with
-    /// every role configured, the speakers shortcut still has work to do.
-    #[test]
-    fn already_default_means_every_configured_role_is_on_the_device() {
-        let mut snap = snapshot(Some("a"));
-        snap.role_defaults.communications = Some(Arc::from("b"));
-        assert!(matches!(
-            resolve(&to("a"), Some(&snap), None),
-            Outcome::Switch { already: false, .. }
-        ));
-
-        snap.switch_roles.communications = false;
-        assert!(matches!(
-            resolve(&to("a"), Some(&snap), None),
-            Outcome::Switch { already: true, .. }
-        ));
-    }
-
-    /// The toast for a switch waits for Windows to confirm it, and a switch
-    /// that fails never names the device it did not reach.
-    #[test]
-    fn a_switch_is_announced_only_once_confirmed() {
-        let pending = Outcome::Switch {
-            id: Arc::from("b"),
-            name: "Headphones".to_owned(),
-            already: false,
-        };
-        assert_eq!(content_for(&pending), None);
-
-        let confirmed = verdict_content(&Verdict::Confirmed {
-            name: "Headphones".to_owned(),
-        });
-        assert_eq!(confirmed.title, "Headphones");
-        assert_eq!(confirmed.tone, Tone::Switched);
-
-        let failed = verdict_content(&Verdict::Failed);
-        assert!(!failed.title.contains("Headphones"));
-        assert!(!failed.caption.contains("Headphones"));
-        assert_eq!(failed.tone, Tone::Unavailable);
-    }
-
-    #[test]
-    fn a_device_that_is_not_present_is_named_and_left_alone() {
-        let snap = snapshot(Some("a"));
-        assert_eq!(
-            resolve(&to("z"), Some(&snap), None),
-            Outcome::Unavailable {
-                name: "Dock".to_owned()
-            }
-        );
-        let toast = content_for(&resolve(&to("z"), Some(&snap), None)).expect("a toast");
-        assert_eq!(toast.title, "Dock");
-        assert_eq!(toast.tone, Tone::Unavailable);
-    }
-
-    #[test]
-    fn cycling_follows_the_tabs_and_a_quick_second_press() {
-        let snap = snapshot(Some("a"));
-        let first = resolve(&ShortcutAction::CycleDevice, Some(&snap), None);
-        assert!(matches!(&first, Outcome::Switch { id, .. } if &**id == "b"));
-
-        // The snapshot still says "a": the second press goes on from "b".
-        let pending: EndpointId = Arc::from("b");
-        let second = resolve(&ShortcutAction::CycleDevice, Some(&snap), Some(&pending));
-        assert!(matches!(&second, Outcome::Switch { id, .. } if &**id == "a"));
-    }
-
-    #[test]
-    fn profile_only_mode_explains_instead_of_switching() {
-        let mut snap = snapshot(Some("a"));
-        snap.switching_available = false;
-        for action in [ShortcutAction::CycleDevice, to("b"), to("z")] {
-            assert_eq!(resolve(&action, Some(&snap), None), Outcome::SwitchingOff);
-        }
-        let toast = content_for(&Outcome::SwitchingOff).expect("a toast");
-        assert_eq!(toast.title, "Switching is unavailable");
-        assert_eq!(
-            resolve(&ShortcutAction::OpenPanel, Some(&snap), None),
-            Outcome::OpenPanel
-        );
-        assert_eq!(content_for(&Outcome::OpenPanel), None);
-    }
-
-    #[test]
-    fn nothing_to_cycle_to_says_so() {
-        let mut snap = snapshot(None);
-        snap.endpoints = Arc::from(Vec::new());
-        assert_eq!(
-            resolve(&ShortcutAction::CycleDevice, Some(&snap), None),
-            Outcome::NoDevice
-        );
-        assert_eq!(
-            resolve(&ShortcutAction::CycleDevice, None, None),
-            Outcome::NoDevice
-        );
-    }
-
     /// Renders every tone in a light and a dark preset to bitmaps for a
     /// person to look at. Off by default; run with
     /// `RESONANCE_PREVIEW_DIR=<dir> cargo test -p resonance-ui toast_previews -- --ignored`.
@@ -1136,7 +792,7 @@ mod tests {
                     tone: Tone::Unavailable,
                 },
             ),
-            ("profile-only", content_for(&Outcome::SwitchingOff).unwrap()),
+            ("profile-only", crate::switching::switching_off()),
         ];
         let palettes = [
             (
