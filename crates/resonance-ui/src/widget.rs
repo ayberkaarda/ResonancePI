@@ -497,9 +497,13 @@ fn work_area() -> Option<RECT> {
     Some(area)
 }
 
-/// Keeps a rectangle of this size fully inside the work area.
-fn clamp_to_work_area(x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
-    let Some(area) = work_area() else {
+/// Keeps a rectangle of this size fully inside `area`, or at least off the
+/// negative side of the screen when the work area is unknown.
+///
+/// Pure: the work area is passed in, so the geometry below can be tested
+/// against a fixed screen rather than whatever display the tests run on.
+fn clamp_into(area: Option<RECT>, x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
+    let Some(area) = area else {
         return (x.max(0), y.max(0));
     };
 
@@ -508,17 +512,33 @@ fn clamp_to_work_area(x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
     (x.clamp(area.left, max_x), y.clamp(area.top, max_y))
 }
 
+/// Keeps a rectangle of this size fully inside the primary work area.
+fn clamp_to_work_area(x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
+    clamp_into(work_area(), x, y, width, height)
+}
+
 /// Where the badge sits when the widget starts.
+fn initial_origin(position: Option<(f32, f32)>) -> (i32, i32) {
+    initial_origin_in(work_area(), position)
+}
+
+/// Where the badge sits when the widget starts, within `area`.
 ///
 /// A saved position is honoured but still clamped, because the display it was
 /// saved on may since have been resized, rotated or unplugged — a widget
 /// restored off screen would be unreachable and look like a lost setting.
-fn initial_origin(position: Option<(f32, f32)>) -> (i32, i32) {
+fn initial_origin_in(area: Option<RECT>, position: Option<(f32, f32)>) -> (i32, i32) {
     if let Some((x, y)) = position {
-        return clamp_to_work_area(x.round() as i32, y.round() as i32, REST_SIZE, REST_SIZE);
+        return clamp_into(
+            area,
+            x.round() as i32,
+            y.round() as i32,
+            REST_SIZE,
+            REST_SIZE,
+        );
     }
 
-    match work_area() {
+    match area {
         Some(area) => (
             area.right - REST_SIZE - MARGIN,
             area.bottom - REST_SIZE - MARGIN,
@@ -555,10 +575,16 @@ const ROWS_TOP: i32 = PANEL_PADDING + HEADER_HEIGHT;
 /// left out of the badge rather than shoving it sideways, and is then clamped
 /// into the work area for the case where the widget was dragged somewhere that
 /// leaves no room in that direction.
-fn grown_rect(origin: (i32, i32), rows: usize, profile_only: bool) -> (i32, i32, i32, i32) {
+fn grown_rect(
+    area: Option<RECT>,
+    origin: (i32, i32),
+    rows: usize,
+    profile_only: bool,
+) -> (i32, i32, i32, i32) {
     let width = PANEL_WIDTH;
     let height = panel_height(rows, profile_only);
-    let (x, y) = clamp_to_work_area(
+    let (x, y) = clamp_into(
+        area,
         origin.0 + REST_SIZE - width,
         origin.1 + REST_SIZE - height,
         width,
@@ -580,6 +606,7 @@ fn lerp(from: f32, to: f32, t: f32) -> f32 {
 
 /// The window's rectangle at the current point in the animation.
 fn current_rect(
+    area: Option<RECT>,
     origin: (i32, i32),
     rows: usize,
     profile_only: bool,
@@ -589,7 +616,7 @@ fn current_rect(
         return (origin.0, origin.1, REST_SIZE, REST_SIZE);
     }
 
-    let (gx, gy, gw, gh) = grown_rect(origin, rows, profile_only);
+    let (gx, gy, gw, gh) = grown_rect(area, origin, rows, profile_only);
     if progress >= ANIMATION_STEPS {
         return (gx, gy, gw, gh);
     }
@@ -724,6 +751,8 @@ fn rgba(colour: egui::Color32) -> [u8; 4] {
 /// What [`compose`] draws.
 struct View<'a> {
     palette: &'a Palette,
+    /// The work area the grown panel is kept inside.
+    area: Option<RECT>,
     origin: (i32, i32),
     rows: &'a [Row],
     info: &'a ListInfo,
@@ -735,6 +764,7 @@ struct View<'a> {
 /// Composes whatever the widget currently looks like.
 fn compose(view: &View<'_>) -> Frame {
     let (x, y, width, height) = current_rect(
+        view.area,
         view.origin,
         view.rows.len(),
         view.info.profile_only,
@@ -1030,6 +1060,7 @@ fn repaint(hwnd: HWND) {
 
     let frame = compose(&View {
         palette,
+        area: work_area(),
         origin,
         rows: &rows,
         info: &info,
@@ -1405,6 +1436,7 @@ fn build_window(origin: (i32, i32), palette: &Palette) -> Result<(HINSTANCE, HWN
 
     let frame = compose(&View {
         palette,
+        area: work_area(),
         origin,
         rows: &[],
         info: &ListInfo::default(),
@@ -1991,6 +2023,15 @@ mod tests {
     // treated in this crate. What is tested is the pure geometry and pixel
     // work — the parts that fail silently rather than loudly.
 
+    /// A fixed, generous screen, so no test depends on the display it runs
+    /// on.
+    const SCREEN: RECT = RECT {
+        left: 0,
+        top: 0,
+        right: 2560,
+        bottom: 1440,
+    };
+
     fn rows(count: usize) -> Vec<Row> {
         (0..count)
             .map(|index| Row {
@@ -2017,6 +2058,7 @@ mod tests {
     ) -> View<'a> {
         View {
             palette: ThemeId::Violet.palette(variant),
+            area: Some(SCREEN),
             origin: (100, 100),
             rows,
             info,
@@ -2079,16 +2121,17 @@ mod tests {
     fn the_widget_grows_from_a_square_badge_into_a_wider_panel() {
         let origin = (400, 400);
 
-        let (_, _, rest_w, rest_h) = current_rect(origin, 3, false, 0);
+        let (_, _, rest_w, rest_h) = current_rect(Some(SCREEN), origin, 3, false, 0);
         assert_eq!((rest_w, rest_h), (48, 48));
 
-        let (_, _, grown_w, grown_h) = current_rect(origin, 3, false, ANIMATION_STEPS);
+        let (_, _, grown_w, grown_h) =
+            current_rect(Some(SCREEN), origin, 3, false, ANIMATION_STEPS);
         assert_eq!(grown_w, PANEL_WIDTH);
         assert_eq!(grown_h, panel_height(3, false));
 
         let mut previous = rest_w;
         for progress in 1..ANIMATION_STEPS {
-            let (_, _, width, height) = current_rect(origin, 3, false, progress);
+            let (_, _, width, height) = current_rect(Some(SCREEN), origin, 3, false, progress);
             assert!(width >= previous, "step {progress} shrank mid-grow");
             assert!(width <= grown_w && height <= grown_h);
             previous = width;
@@ -2104,7 +2147,7 @@ mod tests {
     #[test]
     fn the_panel_keeps_the_badges_bottom_right_corner() {
         let origin = (800, 700);
-        let (x, y, width, height) = grown_rect(origin, 3, false);
+        let (x, y, width, height) = grown_rect(Some(SCREEN), origin, 3, false);
 
         assert_eq!(x + width, origin.0 + REST_SIZE);
         assert_eq!(y + height, origin.1 + REST_SIZE);
@@ -2112,10 +2155,49 @@ mod tests {
 
     #[test]
     fn a_panel_grown_from_a_corner_stays_on_screen() {
-        let (x, y, _, _) = grown_rect((0, 0), 4, true);
+        let (x, y, _, _) = grown_rect(Some(SCREEN), (0, 0), 4, true);
 
         assert!(x >= 0, "the panel ran off the left edge");
         assert!(y >= 0, "the panel ran off the top edge");
+    }
+
+    #[test]
+    fn a_small_work_area_clamps_the_panel_inside_it() {
+        // Narrower than the panel's natural position allows: a badge near the
+        // left edge of a small, offset screen.
+        let area = RECT {
+            left: 100,
+            top: 50,
+            right: 500,
+            bottom: 200,
+        };
+        let (x, y, width, height) = grown_rect(Some(area), (120, 60), 4, false);
+
+        assert!(x >= area.left && x + width <= area.right, "x = {x}");
+        assert!(y >= area.top, "y = {y}");
+        // Too tall to fit: pinned to the top rather than pushed above it.
+        assert!(height > area.bottom - area.top);
+        assert_eq!(y, area.top);
+    }
+
+    #[test]
+    fn a_saved_position_off_screen_is_brought_back() {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        assert_eq!(
+            initial_origin_in(Some(area), Some((5000.0, -40.0))),
+            (800 - REST_SIZE, 0)
+        );
+        assert_eq!(
+            initial_origin_in(Some(area), None),
+            (800 - REST_SIZE - MARGIN, 600 - REST_SIZE - MARGIN)
+        );
+        // Without a work area the position is kept, only off the negatives.
+        assert_eq!(initial_origin_in(None, Some((-3.0, 7.0))), (0, 7));
     }
 
     #[test]
