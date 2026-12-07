@@ -303,6 +303,7 @@ mod tests {
                 volume,
                 muted: false,
                 updated_at: fixed_time(1_726_000_000),
+                locked: false,
             },
         );
         let mut endpoints = HashMap::new();
@@ -318,6 +319,7 @@ mod tests {
             schema_version: 1,
             endpoints,
             settings: crate::store::Settings::default(),
+            apps: HashMap::new(),
         }
     }
 

@@ -29,6 +29,9 @@
 //! - `DeviceHotkey` (`Settings::device_hotkeys`) and the optional
 //!   `Settings::cycle_hotkey`: built from `HotkeyConfig`, so [`device_hotkeys`]
 //!   and [`cycle_hotkey`] reuse the [`hotkey_config`] shape.
+//!
+//! The per-application rules follow the same rule as `Settings`: a rule that
+//! cannot be read is dropped on its own and never rejects the document.
 
 use resonance_core::messages::{
     AccentId, DeviceHotkey, EndpointId, HotkeyConfig, ProcessKey, RoleSet, ShortcutSet, ThemeId,
@@ -48,6 +51,10 @@ pub struct ProfileStore {
     /// to the defaults instead of rejecting the profiles stored beside it.
     #[serde(default, deserialize_with = "lenient::settings")]
     pub settings: Settings,
+    /// Rules that belong to an application rather than to one device: where
+    /// it plays. Keyed like the session entries; a `pid:` key is never kept.
+    #[serde(default, deserialize_with = "lenient::apps")]
+    pub apps: HashMap<ProcessKey, AppRules>,
 }
 
 impl Default for ProfileStore {
@@ -56,7 +63,32 @@ impl Default for ProfileStore {
             schema_version: 1,
             endpoints: HashMap::new(),
             settings: Settings::default(),
+            apps: HashMap::new(),
         }
+    }
+}
+
+/// An application's device-independent rules.
+///
+/// The preferred output lives here rather than in a [`SessionEntry`]: an
+/// entry is kept per device, and an application can only play on one output,
+/// so a copy per device could only ever disagree with itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRules {
+    /// The output the application plays on, or `None` to follow the default.
+    #[serde(default, deserialize_with = "lenient::preferred_endpoint")]
+    pub preferred_endpoint: Option<EndpointId>,
+    /// The preference was cleared while the application was not playing, so
+    /// Windows still holds the old output for it. Cleared the next time one
+    /// of its sessions appears.
+    #[serde(default, deserialize_with = "lenient::flag")]
+    pub clear_pending: bool,
+}
+
+impl AppRules {
+    /// Whether the rules say anything at all; an empty entry is not kept.
+    pub fn is_empty(&self) -> bool {
+        self.preferred_endpoint.is_none() && !self.clear_pending
     }
 }
 
@@ -76,6 +108,10 @@ pub struct SessionEntry {
     pub muted: bool,
     #[serde(with = "unix_time")]
     pub updated_at: SystemTime,
+    /// Hold this level: a change made outside Resonance is put back. Absent
+    /// in documents written before the lock existed, and read leniently.
+    #[serde(default, deserialize_with = "lenient::flag")]
+    pub locked: bool,
 }
 
 /// Every field of [`Settings`] carries a serde default so that a stored
@@ -562,10 +598,12 @@ mod accent_override {
 /// cost the user the saved profiles stored beside it.
 mod lenient {
     use resonance_core::messages::{
-        AccentId, DeviceHotkey, HotkeyConfig, RoleSet, ThemeId, ThemeMode,
+        has_stable_identity, AccentId, DeviceHotkey, EndpointId, HotkeyConfig, ProcessKey, RoleSet,
+        ThemeId, ThemeMode,
     };
     use serde::{Deserialize, Deserializer};
     use serde_json::Value;
+    use std::collections::HashMap;
 
     /// Reads one value with `read`, or returns `fallback()` if it fails.
     fn read<'de, D, T>(
@@ -645,6 +683,44 @@ mod lenient {
     pub fn accent_override<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AccentId>, D::Error> {
         read(d, super::accent_override::deserialize, || None)
     }
+
+    /// A rule's on/off flag: anything but a boolean reads as off.
+    pub fn flag<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        read(d, bool::deserialize, || false)
+    }
+
+    /// A device id, or `None` for anything else, an empty string included.
+    pub fn preferred_endpoint<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<EndpointId>, D::Error> {
+        let read_id = |value: Value| -> Result<Option<EndpointId>, serde_json::Error> {
+            let id = Option::<EndpointId>::deserialize(value)?;
+            Ok(id.filter(|id| !id.is_empty()))
+        };
+        read(d, read_id, || None)
+    }
+
+    /// Anything but an object reads as no rules; inside it, an entry that
+    /// cannot be read, one under a `pid:` key and one that says nothing are
+    /// dropped on their own.
+    pub fn apps<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<HashMap<ProcessKey, super::AppRules>, D::Error> {
+        let read_map = |value: Value| -> Result<_, serde_json::Error> {
+            let entries = HashMap::<ProcessKey, Value>::deserialize(value)?;
+            Ok(entries
+                .into_iter()
+                .filter(|(process, _)| has_stable_identity(process))
+                .filter_map(|(process, rules)| {
+                    super::AppRules::deserialize(rules)
+                        .ok()
+                        .filter(|rules| !rules.is_empty())
+                        .map(|rules| (process, rules))
+                })
+                .collect())
+        };
+        read(d, read_map, HashMap::new)
+    }
 }
 
 #[cfg(test)]
@@ -680,6 +756,7 @@ mod tests {
             muted: true,
             updated_at: SystemTime::UNIX_EPOCH
                 + std::time::Duration::new(1_726_000_000, 123_000_000),
+            locked: true,
         };
         let json = serde_json::to_string(&entry).expect("serialize");
         let decoded: SessionEntry = serde_json::from_str(&json).expect("deserialize");
@@ -1300,6 +1377,7 @@ mod tests {
                 volume: 0.75,
                 muted: false,
                 updated_at: SystemTime::now(),
+                locked: false,
             },
         );
         let mut endpoints = HashMap::new();
@@ -1311,14 +1389,158 @@ mod tests {
                 sessions,
             },
         );
+        let mut apps = HashMap::new();
+        apps.insert(
+            ProcessKey::from("spotify.exe"),
+            AppRules {
+                preferred_endpoint: Some(EndpointId::from("{headset}")),
+                clear_pending: false,
+            },
+        );
+        apps.insert(
+            ProcessKey::from("discord.exe"),
+            AppRules {
+                preferred_endpoint: None,
+                clear_pending: true,
+            },
+        );
         let store = ProfileStore {
             schema_version: 1,
             endpoints,
             settings: Settings::default(),
+            apps,
         };
 
         let json = serde_json::to_string_pretty(&store).expect("serialize");
         let decoded: ProfileStore = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(store, decoded);
+    }
+
+    /// A document written before the rules existed loads with nothing
+    /// locked and no preferred outputs.
+    #[test]
+    fn a_document_without_rules_loads_with_none() {
+        let json = r#"{
+            "schema_version": 1,
+            "endpoints": {
+                "{endpoint-guid}": {
+                    "friendly_name": "Speakers",
+                    "last_seen": { "secs": 1726000000, "nanos": 0 },
+                    "sessions": {
+                        "spotify.exe": {
+                            "volume": 0.3,
+                            "muted": false,
+                            "updated_at": { "secs": 1726000000, "nanos": 0 }
+                        }
+                    }
+                }
+            },
+            "settings": { "prune_after_days": 45 }
+        }"#;
+        let store: ProfileStore = serde_json::from_str(json).expect("deserialize");
+        let entry = store.endpoints[&EndpointId::from("{endpoint-guid}")].sessions
+            [&ProcessKey::from("spotify.exe")];
+        assert!(!entry.locked);
+        assert!(store.apps.is_empty());
+        assert_eq!(store.settings.prune_after_days, 45);
+
+        // Written out, both new keys are there, and it reads back the same.
+        let written = serde_json::to_value(&store).expect("serialize");
+        assert_eq!(written["apps"], serde_json::json!({}));
+        assert_eq!(
+            written["endpoints"]["{endpoint-guid}"]["sessions"]["spotify.exe"]["locked"],
+            false
+        );
+        let reread: ProfileStore = serde_json::from_value(written).expect("reread");
+        assert_eq!(reread, store);
+    }
+
+    /// An unusable `locked` value reads as unlocked and keeps the entry and
+    /// every other profile.
+    #[test]
+    fn an_unusable_lock_reads_as_unlocked() {
+        for bad in ["null", "1", r#""yes""#, "{}", "[true]"] {
+            let json = format!(
+                r#"{{
+                    "schema_version": 1,
+                    "endpoints": {{
+                        "a": {{
+                            "friendly_name": "Speakers",
+                            "last_seen": {{ "secs": 1726000000, "nanos": 0 }},
+                            "sessions": {{
+                                "spotify.exe": {{
+                                    "volume": 0.4,
+                                    "muted": true,
+                                    "updated_at": {{ "secs": 1726000000, "nanos": 0 }},
+                                    "locked": {bad}
+                                }},
+                                "discord.exe": {{
+                                    "volume": 0.2,
+                                    "muted": false,
+                                    "updated_at": {{ "secs": 1726000000, "nanos": 0 }},
+                                    "locked": true
+                                }}
+                            }}
+                        }}
+                    }}
+                }}"#
+            );
+            let store: ProfileStore = serde_json::from_str(&json)
+                .unwrap_or_else(|err| panic!("locked = {bad} rejected the store: {err}"));
+            let sessions = &store.endpoints[&EndpointId::from("a")].sessions;
+            let spotify = sessions[&ProcessKey::from("spotify.exe")];
+            assert!(!spotify.locked, "locked = {bad}");
+            assert!(spotify.muted);
+            assert!(sessions[&ProcessKey::from("discord.exe")].locked);
+        }
+    }
+
+    /// One unreadable rule costs only itself; a `pid:` key, an empty device
+    /// id and an entry that says nothing are dropped; anything but an object
+    /// reads as no rules. None of it rejects the document.
+    #[test]
+    fn unreadable_app_rules_are_dropped_on_their_own() {
+        let json = r#"{
+            "schema_version": 1,
+            "endpoints": {},
+            "apps": {
+                "spotify.exe": { "preferred_endpoint": "{headset}" },
+                "discord.exe": { "preferred_endpoint": 7, "clear_pending": true },
+                "firefox.exe": { "preferred_endpoint": "" },
+                "vlc.exe": { "preferred_endpoint": null, "clear_pending": "x" },
+                "pid:4120": { "preferred_endpoint": "{headset}" },
+                "obs64.exe": "{headset}",
+                "steam.exe": [1, 2],
+                "mpv.exe": { "preferred_endpoint": "{speakers}", "clear_pending": null, "extra": 1 }
+            }
+        }"#;
+        let store: ProfileStore = serde_json::from_str(json).expect("deserialize");
+        let mut kept: Vec<(&str, Option<&str>, bool)> = store
+            .apps
+            .iter()
+            .map(|(process, rules)| {
+                (
+                    &**process,
+                    rules.preferred_endpoint.as_deref(),
+                    rules.clear_pending,
+                )
+            })
+            .collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            vec![
+                ("discord.exe", None, true),
+                ("mpv.exe", Some("{speakers}"), false),
+                ("spotify.exe", Some("{headset}"), false),
+            ]
+        );
+
+        for bad in ["null", "3", r#""apps""#, "[]", "true"] {
+            let json = format!(r#"{{ "schema_version": 1, "endpoints": {{}}, "apps": {bad} }}"#);
+            let store: ProfileStore = serde_json::from_str(&json)
+                .unwrap_or_else(|err| panic!("apps = {bad} rejected the store: {err}"));
+            assert!(store.apps.is_empty(), "apps = {bad}");
+        }
     }
 }

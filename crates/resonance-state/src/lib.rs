@@ -10,4 +10,4 @@ pub mod store;
 pub use json_repository::JsonFileRepository;
 pub use manager::{Dispatch, PersistRequest, PersistResult, StateManager, PERSIST_DEBOUNCE};
 pub use repository::{InMemoryRepository, ProfileRepository, RepoError};
-pub use store::{EndpointProfile, ProfileStore, SessionEntry, Settings};
+pub use store::{AppRules, EndpointProfile, ProfileStore, SessionEntry, Settings};
