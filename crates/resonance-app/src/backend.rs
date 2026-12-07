@@ -423,18 +423,28 @@ struct ReducerChannels {
 /// only I/O this thread performs is sending on channels.
 fn reducer_thread_main(mut ch: ReducerChannels) {
     let persist_poll = tick(PERSIST_POLL_INTERVAL);
+
+    // The sessions the core hooked during its bootstrap are already queued.
+    // Folding them in first marks every application that is playing as seen,
+    // so the startup cleanup below never removes one of them.
+    while let Ok(event) = ch.ev_rx.try_recv() {
+        handle_audio_event(&mut ch, event);
+    }
+    let removed = ch.state.prune(std::time::SystemTime::now());
+    if removed > 0 {
+        info!(
+            removed,
+            days = ch.state.settings().prune_after_days,
+            "removed saved levels not seen for a while"
+        );
+    }
+    send_due_persist_request(&mut ch);
     publish_snapshot(&ch.state, &ch.snapshot_tx);
 
     loop {
         select! {
             recv(ch.ev_rx) -> message => match message {
-                Ok(event) => {
-                    log_audio_event(&event);
-                    let dispatches = ch.state.handle_audio_event(event);
-                    apply_dispatches(&ch.state, dispatches, &ch.cmd_tx);
-                    log_rule_notices(&mut ch.state);
-                    publish_snapshot(&ch.state, &ch.snapshot_tx);
-                }
+                Ok(event) => handle_audio_event(&mut ch, event),
                 Err(_) => {
                     debug!("audio event channel closed, stopping reducer");
                     break;
@@ -443,8 +453,18 @@ fn reducer_thread_main(mut ch: ReducerChannels) {
             recv(ch.ui_cmd_rx) -> message => match message {
                 Ok(command) => {
                     apply_ui_side_effects(&command);
+                    let sets_autostart = matches!(command, UiCommand::SetAutostart(_));
+                    let autostart = ch.state.settings().autostart;
                     let dispatches = ch.state.handle_ui_command(command);
                     apply_dispatches(&ch.state, dispatches, &ch.cmd_tx);
+                    // An import can bring settings with it; the registry
+                    // follows the stored choice like any toggle.
+                    let now_autostart = ch.state.settings().autostart;
+                    if !sets_autostart && now_autostart != autostart {
+                        apply_ui_side_effects(&UiCommand::SetAutostart(now_autostart));
+                    }
+                    // An import or a cleanup is written at once.
+                    send_due_persist_request(&mut ch);
                     publish_snapshot(&ch.state, &ch.snapshot_tx);
                 }
                 Err(_) => {
@@ -459,11 +479,7 @@ fn reducer_thread_main(mut ch: ReducerChannels) {
                     ch.state.on_persist_result(result);
                 }
             },
-            recv(persist_poll) -> _ => {
-                if let Some(request) = ch.state.take_persist_request(Instant::now()) {
-                    let _ = ch.persist_tx.send(request);
-                }
-            },
+            recv(persist_poll) -> _ => send_due_persist_request(&mut ch),
             recv(ch.shutdown_rx) -> _ => {
                 info!("reducer received shutdown, flushing pending profile writes");
                 flush_synchronously(&mut ch.state, &ch.persist_tx, &ch.persist_result_rx);
@@ -476,6 +492,24 @@ fn reducer_thread_main(mut ch: ReducerChannels) {
     let _ = ch.cmd_tx.send(CoreCommand::Shutdown);
     // `ch.persist_tx` is dropped here, at the end of this function, which is
     // what lets the persistence thread's `persist_rx.iter()` end.
+}
+
+/// Folds one audio event into the state and publishes the result.
+fn handle_audio_event(ch: &mut ReducerChannels, event: AudioEvent) {
+    log_audio_event(&event);
+    let dispatches = ch.state.handle_audio_event(event);
+    apply_dispatches(&ch.state, dispatches, &ch.cmd_tx);
+    log_rule_notices(&mut ch.state);
+    publish_snapshot(&ch.state, &ch.snapshot_tx);
+}
+
+/// Hands the persistence thread the store once its write is due: when the
+/// debounce has elapsed, or at once after an import or a cleanup. The
+/// repository rotates the previous document into `.bak` on every write.
+fn send_due_persist_request(ch: &mut ReducerChannels) {
+    if let Some(request) = ch.state.take_persist_request(Instant::now()) {
+        let _ = ch.persist_tx.send(request);
+    }
 }
 
 /// Performs the side effects a `UiCommand` needs that live outside the state
