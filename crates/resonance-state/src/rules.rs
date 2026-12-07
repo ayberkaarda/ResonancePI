@@ -24,6 +24,23 @@ pub const LOCK_WINDOW: Duration = Duration::from_secs(1);
 /// faster than [`LOCK_REAPPLY_LIMIT`] allows.
 pub const LOCK_COOLDOWN: Duration = Duration::from_secs(30);
 
+/// How often something may be put back before it stands aside, and for how
+/// long it then does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Limits {
+    /// At most this many within any `window`.
+    pub(crate) limit: u32,
+    pub(crate) window: Duration,
+    pub(crate) cooldown: Duration,
+}
+
+/// The volume lock's limits.
+pub(crate) const LOCK_LIMITS: Limits = Limits {
+    limit: LOCK_REAPPLY_LIMIT,
+    window: LOCK_WINDOW,
+    cooldown: LOCK_COOLDOWN,
+};
+
 /// Something about the rules the wiring layer should log. The state crate
 /// has no logging dependency, so it hands these out instead.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,19 +67,25 @@ pub(crate) enum Reapply {
     Paused,
 }
 
-/// Counts the re-applies of one session's locked level over a sliding
-/// window: at most [`LOCK_REAPPLY_LIMIT`] within any [`LOCK_WINDOW`], however
-/// they fall against a clock tick.
+/// Counts the re-applies of one rule over a sliding window: at most
+/// [`Limits::limit`] within any [`Limits::window`], however they fall against
+/// a clock tick. The volume lock keeps one per session ([`LOCK_LIMITS`]).
 #[derive(Debug, Clone, Default)]
-pub(crate) struct LockGuard {
+pub(crate) struct LoopGuard {
     /// When each re-apply still inside the window happened, oldest first.
     recent: VecDeque<Instant>,
     paused_until: Option<Instant>,
 }
 
-impl LockGuard {
-    /// Decides whether a drift seen at `now` may be put back.
+impl LoopGuard {
+    /// Decides whether a drift of a locked level seen at `now` may be put
+    /// back.
     pub(crate) fn check(&mut self, now: Instant) -> Reapply {
+        self.check_within(now, LOCK_LIMITS)
+    }
+
+    /// Decides whether the rule may act at `now`, within `limits`.
+    pub(crate) fn check_within(&mut self, now: Instant, limits: Limits) -> Reapply {
         if let Some(until) = self.paused_until {
             if now < until {
                 return Reapply::Paused;
@@ -74,13 +97,13 @@ impl LockGuard {
         while self
             .recent
             .front()
-            .is_some_and(|at| now.saturating_duration_since(*at) >= LOCK_WINDOW)
+            .is_some_and(|at| now.saturating_duration_since(*at) >= limits.window)
         {
             self.recent.pop_front();
         }
-        if self.recent.len() >= LOCK_REAPPLY_LIMIT as usize {
+        if self.recent.len() >= limits.limit as usize {
             self.recent.clear();
-            self.paused_until = Some(now + LOCK_COOLDOWN);
+            self.paused_until = Some(now + limits.cooldown);
             return Reapply::GiveUp;
         }
         self.recent.push_back(now);
@@ -95,7 +118,7 @@ mod tests {
     #[test]
     fn the_guard_allows_the_limit_per_window_then_stands_aside() {
         let start = Instant::now();
-        let mut guard = LockGuard::default();
+        let mut guard = LoopGuard::default();
         for _ in 0..LOCK_REAPPLY_LIMIT {
             assert_eq!(guard.check(start), Reapply::Allowed);
         }
@@ -111,7 +134,7 @@ mod tests {
     #[test]
     fn a_new_window_starts_a_new_count() {
         let start = Instant::now();
-        let mut guard = LockGuard::default();
+        let mut guard = LoopGuard::default();
         for _ in 0..LOCK_REAPPLY_LIMIT {
             assert_eq!(guard.check(start), Reapply::Allowed);
         }
@@ -128,7 +151,7 @@ mod tests {
     #[test]
     fn no_second_ever_holds_more_than_the_limit() {
         let start = Instant::now();
-        let mut guard = LockGuard::default();
+        let mut guard = LoopGuard::default();
         let at = |ms: u64| start + Duration::from_millis(ms);
         let mut allowed = Vec::new();
         for ms in [0, 990, 990, 990, 1001, 1001, 1001, 1001] {
