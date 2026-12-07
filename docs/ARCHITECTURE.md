@@ -278,19 +278,30 @@ identity — and the system's own sounds (pid 0) are never routed.
   expired session's pid may already belong to another program. The reducer
   sends `SetProcessEndpoint` for each such process of the application once,
   for a new session as it appears or starts playing, and for sessions
-  waiting on their device when it comes back. Each command names the
-  program; the core writes only while the pid still holds an unexpired
-  session of it (and still runs it, where its image can be read), and
-  answers with `ProcessRouteResult`, applied only when both roles were
-  written. A request the core did not apply is forgotten, so the process's
-  next session retries it. Choosing Default sends `ClearProcessEndpoint` to
-  the routable processes and marks the release `clear_pending`; since
-  Windows keeps the override for the application itself, that mark is
-  stored and retried at each session until the core confirms a release. An
-  existing stream may need to reopen before Windows moves it. The core hooks
-  the sessions of a playback endpoint that becomes active after startup,
-  and releases the hook when it leaves, so a stream moved to a newly
-  attached device is seen.
+  waiting on their device when it comes back. Every change of preference
+  is a new intent with a new request id; each command carries its
+  application's current id and the core's `ProcessRouteResult` echoes it,
+  so only the newest intent's result counts and an older success can never
+  settle a newer clear. Each command also names the program: the core opens
+  the process, checks that it is running, that its creation time is the one
+  recorded when its session was hooked and, where readable, its image, and
+  keeps that handle open through both role writes, so the pid cannot be
+  handed to another process between the check and the write. The result is
+  applied only when both roles were written. What a process instance (pid
+  and program) was sent is remembered with its request id, so it never
+  suppresses a later intent; a request the core did not apply is forgotten,
+  and a session of that process that arrived while it was in flight is
+  routed again at once (otherwise the next session asks again, so a
+  failing process cannot loop). Choosing Default sends
+  `ClearProcessEndpoint` to the routable processes and marks the release
+  `clear_pending`; since Windows keeps the override for the application
+  itself, that mark is stored and retried at each session until the core
+  confirms a release of the newest intent. An existing stream may need to
+  reopen before Windows moves it. The core hooks the sessions of a playback
+  endpoint that becomes active after startup; when it releases a hook (the
+  endpoint left or went away) it reports each of its sessions disconnected,
+  so the reducer never keeps rows nothing backs. A `pid:` session never
+  gets a saved level restored, on creation or on a switch.
 
 A locked row shows a padlock after its saved mark (a saved row that is not
 playing shows it before its level), and a routed row names its output in a

@@ -124,20 +124,24 @@ errors. Resonance does not call the getter yet.
   and reports `CoreStartup::routing_available`; the reducer publishes it in
   the snapshot. `CoreCommand::SetProcessEndpoint` / `ClearProcessEndpoint`
   are executed there, or refused without the feature or the factory.
-- Each command names the program. The core writes only while the pid still
-  holds an unexpired hooked session of it (and still runs it, where its
-  image can be read), so a reused pid is never routed, and it reports
-  `AudioEvent::ProcessRouteResult`, applied only when both role writes
-  succeeded.
+- Each command names the program and carries the application's current
+  request id. The core opens the process, checks it is running, that its
+  creation time matches the one recorded when its session was hooked and,
+  where readable, its image, and holds that handle through both role
+  writes, so a reused pid is never routed. It reports
+  `AudioEvent::ProcessRouteResult` with the request id, applied only when
+  both role writes succeeded; only the newest request's result counts.
 - The preference is stored per application (`ProfileStore::apps`), not per
   device entry. It is stored only while routing is available, only for a
   present playback device and never for a `pid:` process key or pid 0. Only
-  playing (`Active`) sessions are routed. Each process is asked once; a
-  request the core did not apply is retried by its next session.
+  playing (`Active`) sessions are routed. Each process instance is asked
+  once per intent; a request the core did not apply is retried at once if
+  a session of the process arrived while it was in flight, otherwise by its
+  next session.
 - Clearing sends `ClearProcessEndpoint` for each routable process and marks
   the release `clear_pending`. Because Windows keeps the override for the
   application, the mark is stored and retried at each session until the
-  core confirms a release.
+  core confirms a release of the newest intent.
 
 ## Alternatives considered
 
