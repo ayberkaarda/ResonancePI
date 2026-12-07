@@ -265,11 +265,21 @@ impl StateManager {
         known_endpoints.extend(
             self.store
                 .endpoints
-                .iter()
-                .filter(|(id, _)| !self.live_endpoints.contains_key(*id))
-                .map(|(id, profile)| EndpointView {
+                .keys()
+                // A device bound to a shortcut stays listed even without a
+                // profile, so its shortcut can still be seen and cleared.
+                .chain(
+                    self.store
+                        .settings
+                        .device_hotkeys
+                        .iter()
+                        .map(|device| &device.endpoint_id)
+                        .filter(|id| !self.store.endpoints.contains_key(*id)),
+                )
+                .filter(|id| !self.live_endpoints.contains_key(*id))
+                .map(|id| EndpointView {
                     id: id.clone(),
-                    friendly_name: Arc::from(profile.friendly_name.as_str()),
+                    friendly_name: self.known_friendly_name(id),
                     state: EndpointState::NotPresent,
                 }),
         );
@@ -623,11 +633,21 @@ impl StateManager {
     /// Binds or unbinds one shortcut. A combination another shortcut already
     /// uses is refused and the store is left alone; so is a change that
     /// changes nothing.
+    ///
+    /// Binding a present device also records its profile, so the device —
+    /// and its name — is remembered once it is unplugged.
     fn set_shortcut(&mut self, action: &ShortcutAction, combo: Option<HotkeyConfig>) {
         let mut shortcuts = self.store.settings.shortcuts();
         if let Ok(true) = shortcuts.set(action, combo) {
             self.store.settings.set_shortcuts(shortcuts);
+            if let (ShortcutAction::SwitchTo(id), Some(_)) = (action, combo) {
+                if self.live_endpoints.contains_key(id) && !self.store.endpoints.contains_key(id) {
+                    self.touch_endpoint(id, SystemTime::now());
+                }
+            }
             self.mark_dirty();
+            // The remembered devices are part of the published snapshot.
+            self.revision += 1;
         }
     }
 
@@ -1511,6 +1531,39 @@ mod tests {
         assert_eq!(m.settings().cycle_hotkey, Some(combo(0x31)));
         assert_eq!(m.settings().device_hotkeys.len(), 1);
         assert_eq!(m.settings().device_hotkeys[0].endpoint_id, id(HEADPHONES));
+    }
+
+    #[test]
+    fn a_device_bound_to_a_shortcut_is_remembered_once_unplugged() {
+        let mut m = manager();
+        m.handle_audio_event(endpoint_added(HEADPHONES, "Headphones"));
+        m.handle_ui_command(UiCommand::SetDeviceHotkey {
+            endpoint: id(HEADPHONES),
+            hotkey: Some(combo(0x31)),
+        });
+        // Bound in a document, never seen by this build.
+        m.store
+            .settings
+            .device_hotkeys
+            .push(resonance_core::messages::DeviceHotkey {
+                endpoint_id: id("{dock}"),
+                hotkey: combo(0x32),
+            });
+        m.handle_audio_event(AudioEvent::EndpointRemoved(id(HEADPHONES)));
+
+        let snapshot = m.snapshot();
+        let known: Vec<(&str, EndpointState)> = snapshot
+            .known_endpoints
+            .iter()
+            .map(|endpoint| (&*endpoint.friendly_name, endpoint.state))
+            .collect();
+        assert_eq!(
+            known,
+            [
+                ("Headphones", EndpointState::NotPresent),
+                ("{dock}", EndpointState::NotPresent),
+            ]
+        );
     }
 
     #[test]
