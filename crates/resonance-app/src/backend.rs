@@ -21,8 +21,8 @@ use tracing::{debug, info, warn};
 
 use resonance_core::core::{self, CoreStartup, CoreThread};
 use resonance_core::messages::{
-    AccentId, AudioEvent, CoreCommand, CoreError, DataFlow, HotkeyConfig, Role, Snapshot, ThemeId,
-    ThemeMode, UiCommand,
+    AccentId, AudioEvent, CoreCommand, CoreError, DataFlow, DeviceHotkey, HotkeyConfig, Role,
+    Snapshot, ThemeId, ThemeMode, UiCommand,
 };
 use resonance_state::{
     Dispatch, JsonFileRepository, PersistRequest, PersistResult, ProfileRepository, RepoError,
@@ -93,6 +93,11 @@ pub struct BackendHandles {
     /// UI is the only thing that ever changes it, so it applies a change to
     /// itself immediately and reports it here only for persistence.
     pub initial_hotkey: HotkeyConfig,
+    /// The "next device" shortcut as loaded from the profile store, read for
+    /// the same reason as `initial_hotkey`.
+    pub initial_cycle_hotkey: Option<HotkeyConfig>,
+    /// The device shortcuts as loaded from the profile store, likewise.
+    pub initial_device_hotkeys: Vec<DeviceHotkey>,
     /// The "start with Windows" setting as loaded from the profile store.
     ///
     /// Read here for the same reason as `initial_hotkey`: a UI needs it to
@@ -225,6 +230,8 @@ pub fn spawn_backend() -> Result<BackendHandles, BackendError> {
     // is the one piece of persisted settings a caller needs before the
     // reducer thread exists to publish anything.
     let initial_hotkey = state_manager.settings().hotkey;
+    let initial_cycle_hotkey = state_manager.settings().cycle_hotkey;
+    let initial_device_hotkeys = state_manager.settings().device_hotkeys.clone();
     let initial_autostart = state_manager.settings().autostart;
     let initial_widget_visible = state_manager.settings().widget_visible;
     let initial_widget_position = state_manager.settings().widget_position;
@@ -273,6 +280,8 @@ pub fn spawn_backend() -> Result<BackendHandles, BackendError> {
         ui_cmd_tx,
         snapshot_rx,
         initial_hotkey,
+        initial_cycle_hotkey,
+        initial_device_hotkeys,
         initial_autostart,
         initial_widget_visible,
         initial_widget_position,
