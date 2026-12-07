@@ -21,6 +21,7 @@
 //! [`run`] blocks until the user quits.
 
 mod app;
+mod app_icon;
 mod hotkey;
 mod icon;
 mod overlay;
