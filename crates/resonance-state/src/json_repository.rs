@@ -267,7 +267,7 @@ fn io_error(action: &str, path: &Path, error: &std::io::Error) -> RepoError {
 mod tests {
     use super::*;
     use crate::store::{EndpointProfile, SessionEntry};
-    use resonance_core::messages::{EndpointId, ProcessKey};
+    use resonance_core::messages::{DataFlow, EndpointId, ProcessKey};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -320,6 +320,7 @@ mod tests {
             EndpointId::from("{endpoint-guid}"),
             EndpointProfile {
                 friendly_name: "Headphones".to_string(),
+                flow: DataFlow::Render,
                 last_seen: fixed_time(1_726_000_001),
                 sessions,
             },
@@ -330,6 +331,121 @@ mod tests {
             settings: crate::store::Settings::default(),
             apps: HashMap::new(),
         }
+    }
+
+    /// A `profiles.json` written by the release before recording devices
+    /// were supported (schema 2): every device in it is a playback device,
+    /// with a lock and a rule beside it.
+    const SCHEMA_2_DOCUMENT: &str = r#"{
+        "schema_version": 2,
+        "endpoints": {
+            "{0.0.0.00000000}.{speakers}": {
+                "friendly_name": "Speakers (Realtek(R) Audio)",
+                "last_seen": { "secs": 1726000000, "nanos": 0 },
+                "sessions": {
+                    "spotify.exe": {
+                        "volume": 0.4,
+                        "muted": false,
+                        "updated_at": { "secs": 1726000000, "nanos": 0 },
+                        "locked": true
+                    }
+                }
+            },
+            "{0.0.0.00000000}.{headset}": {
+                "friendly_name": "Headset",
+                "last_seen": { "secs": 1726000500, "nanos": 0 },
+                "sessions": {
+                    "discord.exe": {
+                        "volume": 0.7,
+                        "muted": true,
+                        "updated_at": { "secs": 1726000500, "nanos": 0 },
+                        "locked": false
+                    }
+                }
+            }
+        },
+        "settings": { "prune_after_days": 45, "theme_id": "ember" },
+        "apps": { "spotify.exe": { "preferred_endpoint": "{0.0.0.00000000}.{headset}" } }
+    }"#;
+
+    /// An old file on disk loads, comes forward as schema 3 with every device
+    /// a playback one, and is written back that way with nothing else lost.
+    #[test]
+    fn a_schema_2_file_is_migrated_and_written_back() {
+        let dir = TempDir::new("migrate-2");
+        fs::write(dir.store_path(), SCHEMA_2_DOCUMENT).expect("write the old file");
+        let repo = JsonFileRepository::new(dir.store_path());
+
+        let mut manager = crate::manager::StateManager::new(&repo);
+        assert!(manager.load_error().is_none());
+        let store = manager.store();
+        assert_eq!(store.schema_version, crate::store::SCHEMA_VERSION);
+        assert_eq!(store.endpoints.len(), 2);
+        assert!(store
+            .endpoints
+            .values()
+            .all(|profile| profile.flow == DataFlow::Render));
+        let speakers = &store.endpoints[&EndpointId::from("{0.0.0.00000000}.{speakers}")];
+        let spotify = speakers.sessions[&ProcessKey::from("spotify.exe")];
+        assert_eq!(spotify.volume, 0.4);
+        assert!(spotify.locked);
+        assert_eq!(
+            spotify.updated_at,
+            fixed_time(1_726_000_000),
+            "a schema 2 store already counts entries as last seen"
+        );
+        assert_eq!(store.settings.prune_after_days, 45);
+        assert_eq!(store.apps.len(), 1);
+
+        // The migration is written back.
+        let request = manager
+            .flush_persist_request()
+            .expect("the migration is saved");
+        repo.save(&request.0).expect("save");
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.store_path()).unwrap()).unwrap();
+        assert_eq!(written["schema_version"], crate::store::SCHEMA_VERSION);
+        for profile in written["endpoints"].as_object().unwrap().values() {
+            assert_eq!(profile["flow"], "render");
+        }
+        assert_eq!(
+            written["endpoints"]["{0.0.0.00000000}.{headset}"]["sessions"]["discord.exe"]["muted"],
+            true
+        );
+        assert_eq!(
+            written["apps"]["spotify.exe"]["preferred_endpoint"],
+            "{0.0.0.00000000}.{headset}"
+        );
+        // And the backup the save rotated is the old file, untouched.
+        let backup = fs::read_to_string(repo.backup_path().unwrap()).unwrap();
+        assert_eq!(backup, SCHEMA_2_DOCUMENT);
+
+        // Read again, it is current and nothing is left to migrate.
+        let again = crate::manager::StateManager::new(&repo);
+        assert!(!again.is_dirty());
+        assert_eq!(again.store(), manager.store());
+    }
+
+    /// The oldest files (schema 1) go through both steps at once: their
+    /// entries count as seen now, and their devices are playback devices.
+    #[test]
+    fn a_schema_1_file_is_migrated_in_one_load() {
+        let dir = TempDir::new("migrate-1");
+        let old = SCHEMA_2_DOCUMENT.replace(r#""schema_version": 2"#, r#""schema_version": 1"#);
+        fs::write(dir.store_path(), old).expect("write the old file");
+        let repo = JsonFileRepository::new(dir.store_path());
+
+        let manager = crate::manager::StateManager::new(&repo);
+        let store = manager.store();
+        assert_eq!(store.schema_version, crate::store::SCHEMA_VERSION);
+        assert!(manager.is_dirty());
+        let entry = store.endpoints[&EndpointId::from("{0.0.0.00000000}.{speakers}")].sessions
+            [&ProcessKey::from("spotify.exe")];
+        assert!(entry.updated_at > fixed_time(1_726_000_000), "seen now");
+        assert!(store
+            .endpoints
+            .values()
+            .all(|profile| profile.flow == DataFlow::Render));
     }
 
     #[test]
