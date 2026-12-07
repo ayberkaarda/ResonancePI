@@ -254,13 +254,18 @@ identity — and the system's own sounds (pid 0) are never routed.
   (`own_change: false`) that moves a locked session more than half a percent
   away from the saved volume, or changes its mute, is not recorded: the
   reducer sends the saved level back through the ordinary
-  `ApplySessionVolume`, whose echo is tagged as our own. The panel still
-  moves a locked level; the lock then holds the new one. Each session may be
-  put back at most four times a second (`rules.rs`); past that the lock
-  stands aside for 30 seconds, so an application that fights it cannot
-  loop, and the reducer queues a `RuleNotice` that the reducer thread logs
-  (the state crate has no logging dependency). After the pause the next
-  drift is put back again.
+  `ApplySessionVolume`, whose echo is tagged as our own. Locking also puts
+  every live session of the entry on the saved level at once. The panel
+  still moves a locked level; the lock then holds the new one. Each session
+  may be put back at most four times within any one second (a sliding
+  window, `rules.rs`); past that the lock stands aside for 30 seconds, so an
+  application that fights it cannot loop, and the reducer queues a
+  `RuleNotice` that the reducer thread logs (the state crate has no logging
+  dependency). After the pause the next drift is put back again. A resync's
+  reading arrives as its own event (`SessionVolumeRead`): it is not put back
+  and does not count, since the restore queued with the resync applies the
+  level anyway. A `pid:` entry, which only an older build could have
+  stored, never takes part in a lock.
 - **Preferred output** (`ProfileStore.apps[process].preferred_endpoint`,
   one per application: an application plays on one output, so a copy per
   device entry could only disagree; `UiCommand::SetPreferredEndpoint`). The
@@ -269,20 +274,33 @@ identity — and the system's own sounds (pid 0) are never routed.
   `routing_available`; without it the choice is shown disabled with a note,
   nothing is stored, and a preference kept from an earlier run is not
   published as in effect. Only a present playback device can be chosen.
-  The reducer sends `SetProcessEndpoint` for each live process of the
-  application once (remembered by pid until the process has no session
-  left), for a new session as it appears, and for sessions waiting on their
-  device when it comes back. Choosing Default sends `ClearProcessEndpoint`
-  to the live processes; since Windows keeps the override for the
-  application itself, a preference cleared while it is not playing is
-  marked `clear_pending` and released at its next session. An existing
-  stream may need to reopen before Windows moves it.
+  Only a playing (`Active`), name-keyed session is routed: an inactive or
+  expired session's pid may already belong to another program. The reducer
+  sends `SetProcessEndpoint` for each such process of the application once,
+  for a new session as it appears or starts playing, and for sessions
+  waiting on their device when it comes back. Each command names the
+  program; the core writes only while the pid still holds an unexpired
+  session of it (and still runs it, where its image can be read), and
+  answers with `ProcessRouteResult`, applied only when both roles were
+  written. A request the core did not apply is forgotten, so the process's
+  next session retries it. Choosing Default sends `ClearProcessEndpoint` to
+  the routable processes and marks the release `clear_pending`; since
+  Windows keeps the override for the application itself, that mark is
+  stored and retried at each session until the core confirms a release. An
+  existing stream may need to reopen before Windows moves it. The core hooks
+  the sessions of a playback endpoint that becomes active after startup,
+  and releases the hook when it leaves, so a stream moved to a newly
+  attached device is seen.
 
 A locked row shows a padlock after its saved mark (a saved row that is not
 playing shows it before its level), and a routed row names its output in a
-caption ("on Headphones"). The card's controls are reached by Tab with the
-usual focus ring; Escape closes the list of outputs, then the card, then the
-panel.
+caption ("on Headphones"). A saved level of an application that is not
+playing has the same rules button and card. A card belongs to one row (a
+session, or a saved level), so two sessions of one program never share one,
+and it closes when its row leaves the screen. Without routing the disabled
+choice reads "Unavailable", since Windows may still hold an earlier
+override. The card's controls are reached by Tab with the usual focus ring;
+Escape closes the list of outputs, then the card, then the panel.
 
 ## Visual language and themes
 

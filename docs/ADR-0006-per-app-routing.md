@@ -123,17 +123,21 @@ errors. Resonance does not call the getter yet.
 - `AudioCore` probes `AppRouter::new()` on the audio core thread at startup
   and reports `CoreStartup::routing_available`; the reducer publishes it in
   the snapshot. `CoreCommand::SetProcessEndpoint` / `ClearProcessEndpoint`
-  are executed there, or logged and dropped without the feature or the
-  factory.
+  are executed there, or refused without the feature or the factory.
+- Each command names the program. The core writes only while the pid still
+  holds an unexpired hooked session of it (and still runs it, where its
+  image can be read), so a reused pid is never routed, and it reports
+  `AudioEvent::ProcessRouteResult`, applied only when both role writes
+  succeeded.
 - The preference is stored per application (`ProfileStore::apps`), not per
   device entry. It is stored only while routing is available, only for a
-  present playback device and never for a `pid:` process key or pid 0. Each
-  live process of the application is routed once; a new session is routed
-  as it appears.
-- Clearing sends `ClearProcessEndpoint` for each live process. Because
-  Windows keeps the override for the application, a preference cleared
-  while the application is not running is marked `clear_pending` and
-  released at its next session.
+  present playback device and never for a `pid:` process key or pid 0. Only
+  playing (`Active`) sessions are routed. Each process is asked once; a
+  request the core did not apply is retried by its next session.
+- Clearing sends `ClearProcessEndpoint` for each routable process and marks
+  the release `clear_pending`. Because Windows keeps the override for the
+  application, the mark is stored and retried at each session until the
+  core confirms a release.
 
 ## Alternatives considered
 
