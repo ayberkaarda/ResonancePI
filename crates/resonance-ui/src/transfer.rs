@@ -1,0 +1,511 @@
+//! Export, import and cleanup of the saved profiles, as the Profiles view
+//! drives them.
+//!
+//! The store belongs to the backend, so every step that needs it is a
+//! `UiCommand` answered on a reply channel: the export document, an import's
+//! preview, the import itself. What only the interface can do — asking the
+//! user for a file, reading and writing it — runs on a short-lived worker
+//! thread, so a dialog or a slow disk never holds up drawing. Results come
+//! back on a channel that the panel polls each frame, and the worker asks for
+//! a repaint when it has one.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crossbeam_channel::{Receiver, Sender};
+use resonance_core::messages::{
+    ImportMode, ImportOutcome, ImportProblem, ImportSummary, ImportedSettings, UiCommand,
+};
+
+use crate::file_dialog::FileDialogs;
+
+/// The largest file an import reads. A real export is a few kilobytes; this
+/// only keeps a wrong pick from being read whole into memory.
+pub(crate) const MAX_IMPORT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// How long a worker waits for the backend to answer.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+const SECONDS_PER_DAY: u64 = 86_400;
+
+/// The last thing an export or import did, shown under the buttons.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Status {
+    Done(String),
+    Failed(String),
+}
+
+/// What the view is waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Busy {
+    /// The Save dialog is open, or the file is being written.
+    Exporting,
+    /// The Open dialog is open, or the file is being read and previewed.
+    Opening,
+    /// The backend is importing the file.
+    Importing,
+}
+
+/// A file the user picked and is looking at before importing it.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingImport {
+    pub(crate) file_name: String,
+    document: Arc<str>,
+    pub(crate) summary: ImportSummary,
+    pub(crate) mode: ImportMode,
+    pub(crate) import_settings: bool,
+}
+
+#[cfg(test)]
+impl PendingImport {
+    /// A preview as it is shown, for rendering the view without a file.
+    pub(crate) fn for_preview(file_name: &str, summary: ImportSummary) -> Self {
+        Self {
+            file_name: file_name.to_owned(),
+            document: Arc::from("{}"),
+            summary,
+            mode: ImportMode::Merge,
+            import_settings: false,
+        }
+    }
+}
+
+/// What a worker thread reports back.
+enum Report {
+    Exported(String),
+    Previewed {
+        file_name: String,
+        document: Arc<str>,
+        summary: ImportSummary,
+    },
+    Cancelled,
+    Failed(String),
+}
+
+pub(crate) struct Transfer {
+    dialogs: Arc<dyn FileDialogs>,
+    report_tx: Sender<Report>,
+    report_rx: Receiver<Report>,
+    import_reply: Option<Receiver<Result<ImportOutcome, ImportProblem>>>,
+    pub(crate) busy: Option<Busy>,
+    /// Whether an export carries the settings too.
+    pub(crate) include_settings: bool,
+    pub(crate) pending: Option<PendingImport>,
+    pub(crate) status: Option<Status>,
+}
+
+impl Transfer {
+    pub(crate) fn new(dialogs: Arc<dyn FileDialogs>) -> Self {
+        let (report_tx, report_rx) = crossbeam_channel::unbounded();
+        Self {
+            dialogs,
+            report_tx,
+            report_rx,
+            import_reply: None,
+            busy: None,
+            include_settings: true,
+            pending: None,
+            status: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_dialogs(&mut self, dialogs: Arc<dyn FileDialogs>) {
+        self.dialogs = dialogs;
+    }
+
+    /// Asks where to save, then has the backend write the document and
+    /// saves it there.
+    pub(crate) fn start_export(
+        &mut self,
+        tx: Sender<UiCommand>,
+        owner: isize,
+        waker: egui::Context,
+    ) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.busy = Some(Busy::Exporting);
+        self.status = None;
+        let dialogs = Arc::clone(&self.dialogs);
+        let report_tx = self.report_tx.clone();
+        let include_settings = self.include_settings;
+        self.spawn(waker, report_tx, move || {
+            let Some(path) = dialogs
+                .save_path(owner, &default_file_name(SystemTime::now()))
+                .map_err(|err| {
+                    tracing::warn!(error = %err, "the Save dialog failed");
+                    "Could not open the Save dialog.".to_owned()
+                })?
+            else {
+                return Ok(Report::Cancelled);
+            };
+            let (reply, answer) = crossbeam_channel::bounded(1);
+            let asked = tx.send(UiCommand::ExportProfiles {
+                include_settings,
+                reply,
+            });
+            let document = asked
+                .ok()
+                .and_then(|()| answer.recv_timeout(REPLY_TIMEOUT).ok())
+                .ok_or_else(|| NO_ANSWER.to_owned())?;
+            let name = file_name(&path);
+            write_file(&path, &document).map_err(|err| {
+                tracing::warn!(error = %err, "could not write the export");
+                format!("Could not save {name}.")
+            })?;
+            Ok(Report::Exported(name))
+        });
+    }
+
+    /// Asks which file to import, reads it and has the backend preview it.
+    pub(crate) fn start_import(
+        &mut self,
+        tx: Sender<UiCommand>,
+        owner: isize,
+        waker: egui::Context,
+    ) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.busy = Some(Busy::Opening);
+        self.status = None;
+        self.pending = None;
+        let dialogs = Arc::clone(&self.dialogs);
+        let report_tx = self.report_tx.clone();
+        self.spawn(waker, report_tx, move || {
+            let Some(path) = dialogs.open_path(owner).map_err(|err| {
+                tracing::warn!(error = %err, "the Open dialog failed");
+                "Could not open the Open dialog.".to_owned()
+            })?
+            else {
+                return Ok(Report::Cancelled);
+            };
+            let name = file_name(&path);
+            let document: Arc<str> = read_file(&path, &name)?.into();
+            let (reply, answer) = crossbeam_channel::bounded(1);
+            let asked = tx.send(UiCommand::PreviewImport {
+                document: Arc::clone(&document),
+                reply,
+            });
+            let preview = asked
+                .ok()
+                .and_then(|()| answer.recv_timeout(REPLY_TIMEOUT).ok())
+                .ok_or_else(|| NO_ANSWER.to_owned())?;
+            match preview {
+                Ok(summary) => Ok(Report::Previewed {
+                    file_name: name,
+                    document,
+                    summary,
+                }),
+                Err(problem) => Err(problem_text(problem)),
+            }
+        });
+    }
+
+    /// Imports the file being previewed, the way the user chose.
+    pub(crate) fn confirm_import(&mut self, tx: &Sender<UiCommand>) {
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        if self.busy.is_some() {
+            return;
+        }
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        let command = UiCommand::ImportProfiles {
+            document: Arc::clone(&pending.document),
+            mode: pending.mode,
+            import_settings: pending.import_settings && pending.summary.has_settings,
+            reply,
+        };
+        if tx.send(command).is_err() {
+            self.pending = None;
+            self.status = Some(Status::Failed(NO_ANSWER.to_owned()));
+            return;
+        }
+        self.busy = Some(Busy::Importing);
+        self.import_reply = Some(answer);
+    }
+
+    /// Drops the file being previewed.
+    pub(crate) fn cancel_import(&mut self) {
+        if self.busy != Some(Busy::Importing) {
+            self.pending = None;
+        }
+    }
+
+    /// Takes in what the workers and the backend have answered. Returns the
+    /// settings an import put into effect, for the interface to apply.
+    pub(crate) fn poll(&mut self) -> Option<ImportedSettings> {
+        while let Ok(report) = self.report_rx.try_recv() {
+            self.busy = None;
+            match report {
+                Report::Exported(name) => {
+                    self.status = Some(Status::Done(format!("Saved to {name}.")));
+                }
+                Report::Previewed {
+                    file_name,
+                    document,
+                    summary,
+                } => {
+                    self.pending = Some(PendingImport {
+                        file_name,
+                        document,
+                        summary,
+                        mode: ImportMode::Merge,
+                        import_settings: false,
+                    });
+                }
+                Report::Cancelled => {}
+                Report::Failed(text) => self.status = Some(Status::Failed(text)),
+            }
+        }
+
+        let outcome = match self.import_reply.as_ref()?.try_recv() {
+            Err(crossbeam_channel::TryRecvError::Empty) => return None,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => None,
+            Ok(outcome) => Some(outcome),
+        };
+        self.import_reply = None;
+        self.busy = None;
+        self.pending = None;
+        match outcome {
+            None => {
+                self.status = Some(Status::Failed(NO_ANSWER.to_owned()));
+                None
+            }
+            Some(Ok(outcome)) => {
+                self.status = Some(Status::Done(imported_text(&outcome)));
+                outcome.settings
+            }
+            Some(Err(problem)) => {
+                self.status = Some(Status::Failed(problem_text(problem)));
+                None
+            }
+        }
+    }
+
+    /// Runs `work` on its own thread and reports what it returns.
+    fn spawn(
+        &mut self,
+        waker: egui::Context,
+        report_tx: Sender<Report>,
+        work: impl FnOnce() -> Result<Report, String> + Send + 'static,
+    ) {
+        let spawned = std::thread::Builder::new()
+            .name("resonance-profile-file".into())
+            .spawn(move || {
+                let report = work().unwrap_or_else(Report::Failed);
+                let _ = report_tx.send(report);
+                waker.request_repaint();
+            });
+        if spawned.is_err() {
+            self.busy = None;
+            self.status = Some(Status::Failed("Could not start. Try again.".to_owned()));
+        }
+    }
+}
+
+/// Shown when the backend did not answer in time.
+const NO_ANSWER: &str = "Resonance did not answer. Try again.";
+
+/// What the user is told about a file that cannot be imported.
+pub(crate) fn problem_text(problem: ImportProblem) -> String {
+    match problem {
+        ImportProblem::NotJson => "This file is not valid JSON.".to_owned(),
+        ImportProblem::WrongFormat => "This is not a Resonance profile file.".to_owned(),
+        ImportProblem::UnsupportedVersion(version) => {
+            format!("This file needs a newer Resonance (format {version}).")
+        }
+        ImportProblem::Empty => "This file holds no saved levels or settings.".to_owned(),
+    }
+}
+
+fn imported_text(outcome: &ImportOutcome) -> String {
+    let summary = outcome.summary;
+    let mut text = format!(
+        "Imported {} ({} new, {} replaced)",
+        count(summary.entries, "entry", "entries"),
+        summary.new_entries,
+        summary.replaced_entries
+    );
+    if outcome.settings.is_some() {
+        text.push_str(" and settings");
+    }
+    text.push('.');
+    text
+}
+
+/// `n` and the noun that goes with it.
+pub(crate) fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Writes next to the target first, then moves it into place, so a failed
+/// write never leaves half a file where a good export used to be.
+fn write_file(path: &Path, contents: &str) -> std::io::Result<()> {
+    let mut temp = PathBuf::from(path);
+    temp.as_mut_os_string().push(".tmp");
+    std::fs::write(&temp, contents)?;
+    std::fs::rename(&temp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
+}
+
+/// Reads a file to import, refusing one far too large to be a profile file.
+fn read_file(path: &Path, name: &str) -> Result<String, String> {
+    let unreadable = |err: std::io::Error| {
+        tracing::warn!(error = %err, "could not read the import");
+        format!("Could not read {name}.")
+    };
+    let size = std::fs::metadata(path).map_err(unreadable)?.len();
+    if size > MAX_IMPORT_BYTES {
+        return Err(format!("{name} is too large to be a profile file."));
+    }
+    let bytes = std::fs::read(path).map_err(unreadable)?;
+    let text = String::from_utf8(bytes).map_err(|_| problem_text(ImportProblem::NotJson))?;
+    // An editor may have saved it with a byte-order mark.
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned())
+}
+
+/// `resonance-profiles-YYYY-MM-DD.json`, for the local date.
+pub(crate) fn default_file_name(now: SystemTime) -> String {
+    let (year, month, day) = local_date(now);
+    format!("resonance-profiles-{year:04}-{month:02}-{day:02}.json")
+}
+
+#[cfg(windows)]
+fn local_date(_now: SystemTime) -> (u32, u32, u32) {
+    // SAFETY: GetLocalTime only writes the returned structure.
+    let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    (time.wYear.into(), time.wMonth.into(), time.wDay.into())
+}
+
+#[cfg(not(windows))]
+fn local_date(now: SystemTime) -> (u32, u32, u32) {
+    let days = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) / SECONDS_PER_DAY;
+    civil_date(days)
+}
+
+/// The proleptic Gregorian date of a day counted from 1970-01-01.
+#[cfg_attr(windows, allow(dead_code))]
+fn civil_date(days: u64) -> (u32, u32, u32) {
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    (year as u32, month as u32, day as u32)
+}
+
+/// Seconds since the Unix epoch.
+pub(crate) fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// How many saved entries a cleanup at `days` would remove now: those whose
+/// time is known and strictly older. Zero when the cleanup is off.
+pub(crate) fn stale_entries(entries: &[u64], now: u64, days: u32) -> usize {
+    if days == 0 {
+        return 0;
+    }
+    let max_age = u64::from(days) * SECONDS_PER_DAY;
+    entries
+        .iter()
+        .filter(|seen| **seen > 0 && now.saturating_sub(**seen) > max_age)
+        .count()
+}
+
+/// The ages the cleanup stepper offers, shortest first; zero (never) last.
+pub(crate) const CLEANUP_STEPS: [u32; 8] = [7, 14, 30, 60, 90, 180, 365, 0];
+
+/// `days` as the stepper shows it.
+pub(crate) fn cleanup_label(days: u32) -> String {
+    match days {
+        0 => "Never".to_owned(),
+        365 => "1 year".to_owned(),
+        days => format!("{days} days"),
+    }
+}
+
+/// The next age up or down from `days`, which may lie between steps (a
+/// stored value the stepper does not offer). `None` at either end.
+pub(crate) fn cleanup_step(days: u32, up: bool) -> Option<u32> {
+    // Never sorts above every number of days.
+    let rank = |days: u32| if days == 0 { u32::MAX } else { days };
+    let current = rank(days);
+    if up {
+        CLEANUP_STEPS.into_iter().find(|step| rank(*step) > current)
+    } else {
+        CLEANUP_STEPS
+            .into_iter()
+            .rev()
+            .find(|step| rank(*step) < current)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_are_counted_from_the_epoch() {
+        assert_eq!(civil_date(0), (1970, 1, 1));
+        assert_eq!(civil_date(59), (1970, 3, 1));
+        assert_eq!(civil_date(20_794), (2026, 12, 7));
+        assert_eq!(civil_date(11_016), (2000, 2, 29));
+    }
+
+    #[test]
+    fn the_suggested_name_carries_the_date() {
+        let name = default_file_name(SystemTime::now());
+        assert!(name.starts_with("resonance-profiles-"), "{name}");
+        assert!(name.ends_with(".json"), "{name}");
+        let date = &name["resonance-profiles-".len()..name.len() - ".json".len()];
+        let parts: Vec<&str> = date.split('-').collect();
+        assert_eq!(parts.iter().map(|p| p.len()).collect::<Vec<_>>(), [4, 2, 2]);
+    }
+
+    #[test]
+    fn only_known_times_older_than_the_age_are_counted() {
+        let now = 100 * SECONDS_PER_DAY;
+        let entries = [
+            0,
+            now - 5 * SECONDS_PER_DAY,
+            now - 30 * SECONDS_PER_DAY,
+            now - 30 * SECONDS_PER_DAY - 1,
+            now - 90 * SECONDS_PER_DAY,
+        ];
+        assert_eq!(stale_entries(&entries, now, 30), 2);
+        assert_eq!(stale_entries(&entries, now, 7), 3);
+        assert_eq!(stale_entries(&entries, now, 0), 0, "off");
+    }
+
+    #[test]
+    fn the_stepper_walks_the_steps_from_any_value() {
+        assert_eq!(cleanup_step(90, true), Some(180));
+        assert_eq!(cleanup_step(90, false), Some(60));
+        assert_eq!(cleanup_step(7, false), None);
+        assert_eq!(cleanup_step(365, true), Some(0), "past a year is never");
+        assert_eq!(cleanup_step(0, true), None);
+        assert_eq!(cleanup_step(0, false), Some(365));
+        assert_eq!(cleanup_step(45, true), Some(60), "between steps");
+        assert_eq!(cleanup_step(45, false), Some(30));
+        assert_eq!(cleanup_label(0), "Never");
+        assert_eq!(cleanup_label(365), "1 year");
+        assert_eq!(cleanup_label(30), "30 days");
+    }
+}

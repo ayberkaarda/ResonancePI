@@ -131,6 +131,9 @@ impl ResonanceApp {
     /// shortcut and the snapshot bridge can ask it to repaint.
     pub(crate) fn attach(self, cc: &eframe::CreationContext<'_>) -> Self {
         install_fonts(&cc.egui_ctx);
+        // The file dialogs of the profiles view are owned by this window,
+        // which keeps them above the always-on-top panel.
+        lock(&self.state).set_owner_window(window_handle(cc));
         // The system's light/dark setting may have changed while the panel
         // was closed; nothing was listening then.
         lock(&self.state).shared().appearance.refresh_system();
@@ -266,9 +269,21 @@ impl Drop for ResonanceApp {
     fn drop(&mut self) {
         // The context is about to become invalid; stop handing it out.
         *lock(&self.waker) = None;
+        // So is the window that owned the file dialogs.
+        self.state().set_owner_window(0);
         // A recorder left listening would keep every shortcut released while
         // the panel is closed.
         self.state().cancel_recording();
+    }
+}
+
+/// The native handle of the window being created, or zero when the platform
+/// does not give one.
+fn window_handle(cc: &eframe::CreationContext<'_>) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().map(|handle| handle.as_raw()) {
+        Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
+        _ => 0,
     }
 }
 

@@ -2275,6 +2275,7 @@ dependencies = [
  "crossbeam-channel",
  "eframe",
  "egui",
+ "raw-window-handle",
  "resonance-core",
  "tracing",
  "tray-icon",

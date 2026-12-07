@@ -12,8 +12,10 @@
 //! the Windows default, one row per application playing on it, and a footer.
 //! The settings view replaces it behind a back arrow rather than stacking
 //! under the list, and the appearance view (theme presets, accent, light or
-//! dark) and the shortcuts view (the panel's shortcut, "next device", and one
-//! per device) replace the settings view the same way. Every colour comes from
+//! dark), the shortcuts view (the panel's shortcut, "next device", and one
+//! per device) and the profiles view (export, import and cleanup of the saved
+//! levels) replace the settings view the same way; an import's preview
+//! replaces the profiles view until it is confirmed or cancelled. Every colour comes from
 //! the active [`Palette`] and every size from [`metrics`]; layout is done
 //! with explicit rectangles so the pane keeps the designed geometry whichever
 //! font ends up drawing it.
@@ -30,13 +32,16 @@ use egui::{
     ViewportCommand, WidgetInfo, WidgetType,
 };
 use resonance_core::messages::{
-    EndpointId, EndpointState, EndpointView, HotkeyConfig, ProcessKey, SavedEntryView,
-    SessionInstanceId, SessionState, SessionView, ShortcutAction, Snapshot, ThemeMode, UiCommand,
+    EndpointId, EndpointState, EndpointView, HotkeyConfig, ImportMode, ImportedSettings,
+    ProcessKey, SavedEntryView, SessionInstanceId, SessionState, SessionView, ShortcutAction,
+    ShortcutSet, Snapshot, ThemeMode, UiCommand,
 };
 
 use crate::app_icon::IconLoader;
+use crate::file_dialog::NativeDialogs;
 use crate::hotkey::{self, AssignError, HotkeyControl, Status};
 use crate::theme::{self, metrics, AccentId, Palette, ThemeId, Variant};
+use crate::transfer::{self, Busy, Transfer};
 use crate::SharedSettings;
 
 /// Transparent border left around the panel in transparent mode, for its
@@ -103,6 +108,12 @@ enum View {
     Appearance,
     /// Every global shortcut, reached from the settings view.
     Shortcuts,
+    /// Export, import and cleanup of the saved levels, reached from the
+    /// settings view.
+    Profiles,
+    /// What an import would do, shown before it is confirmed. Reached from
+    /// the profiles view once a file has been read.
+    ImportPreview,
 }
 
 /// One line of feedback about the shortcut being recorded.
@@ -160,6 +171,17 @@ pub(crate) struct OverlayState {
     rules_open: Option<RulesRow>,
     /// Whether the open rules show the list of outputs to play on.
     output_list_open: bool,
+    /// The same as `focus_theme_row`, for the profiles view and its row.
+    focus_profiles_row: bool,
+    /// Export and import in progress, and what they last did.
+    transfer: Transfer,
+    /// The overlay's window, which owns the Save and Open dialogs; zero
+    /// while there is none.
+    owner_window: isize,
+    /// A cleanup age waiting for the user to confirm the entries it removes.
+    cleanup_confirm: Option<u32>,
+    /// The cleanup age last sent, shown until a snapshot carries it.
+    prune_days_sent: Option<u32>,
 }
 
 impl OverlayState {
@@ -187,6 +209,11 @@ impl OverlayState {
             focus_shortcuts_row: false,
             rules_open: None,
             output_list_open: false,
+            focus_profiles_row: false,
+            transfer: Transfer::new(Arc::new(NativeDialogs)),
+            owner_window: 0,
+            cleanup_confirm: None,
+            prune_days_sent: None,
         }
     }
 
@@ -201,10 +228,80 @@ impl OverlayState {
                 .any(|endpoint| &endpoint.id == id),
             _ => false,
         };
+        if self.prune_days_sent == Some(snapshot.prune_after_days) {
+            self.prune_days_sent = None;
+        }
         self.snapshot = Some(snapshot);
         if vanished {
             self.cancel_recording();
         }
+    }
+
+    /// Records the overlay's window, the owner of the file dialogs.
+    pub(crate) fn set_owner_window(&mut self, window: isize) {
+        self.owner_window = window;
+    }
+
+    /// Takes in what an export or import has done, and applies the settings
+    /// an import brought with it.
+    fn poll_transfer(&mut self) {
+        if let Some(settings) = self.transfer.poll() {
+            self.apply_imported_settings(&settings);
+        }
+    }
+
+    /// Puts imported settings into effect in the interface. The backend has
+    /// stored them already, so nothing is sent back; the corner widget
+    /// follows its setting when the panel closes, and the registry follows
+    /// autostart in the backend.
+    fn apply_imported_settings(&mut self, settings: &ImportedSettings) {
+        self.cancel_recording();
+        self.notice = None;
+        self.shared
+            .autostart
+            .store(settings.autostart, Ordering::Relaxed);
+        self.shared
+            .widget_visible
+            .store(settings.widget_visible, Ordering::Relaxed);
+        self.shared.appearance.set_mode(settings.theme_mode);
+        self.shared.appearance.set_theme(settings.theme_id);
+        self.shared.appearance.set_accent(settings.accent_override);
+        self.hotkey.replace(ShortcutSet {
+            open_panel: settings.hotkey,
+            cycle: settings.cycle_hotkey,
+            devices: settings.device_hotkeys.clone(),
+        });
+    }
+
+    /// The cleanup age in effect, as far as this panel knows.
+    fn prune_after_days(&self) -> u32 {
+        self.prune_days_sent
+            .or_else(|| self.snapshot.as_ref().map(|s| s.prune_after_days))
+            .unwrap_or(90)
+    }
+
+    /// How many saved entries a cleanup at `days` would remove now.
+    fn stale_entries(&self, days: u32) -> usize {
+        self.snapshot.as_ref().map_or(0, |snapshot| {
+            transfer::stale_entries(&snapshot.stored_entries, transfer::unix_now(), days)
+        })
+    }
+
+    /// Moves to a new cleanup age. One that would remove entries waits for
+    /// the user to confirm; one that removes nothing is applied at once.
+    fn choose_cleanup_age(&mut self, days: u32) {
+        if self.stale_entries(days) > 0 {
+            self.cleanup_confirm = Some(days);
+        } else {
+            self.cleanup_confirm = None;
+            self.apply_cleanup_age(days);
+        }
+    }
+
+    /// Sends a cleanup age; the backend stores it and prunes at once.
+    fn apply_cleanup_age(&mut self, days: u32) {
+        self.prune_days_sent = Some(days);
+        self.send(UiCommand::SetPruneAfterDays(days));
     }
 
     pub(crate) fn opaque_mode(&self) -> bool {
@@ -710,6 +807,13 @@ pub(crate) fn draw(ui: &mut Ui, state: &mut OverlayState, icons: &mut IconLoader
         state.close_requested = true;
     }
 
+    state.poll_transfer();
+    follow_import(state);
+    if state.transfer.busy == Some(Busy::Importing) {
+        // The answer comes on a channel nobody wakes the window for.
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
+
     handle_escape(ui, state);
 
     let palette = state.palette();
@@ -720,6 +824,18 @@ pub(crate) fn draw(ui: &mut Ui, state: &mut OverlayState, icons: &mut IconLoader
         View::Settings => draw_settings_view(ui, state, &palette, panel),
         View::Appearance => draw_appearance_view(ui, state, &palette, panel),
         View::Shortcuts => draw_shortcuts_view(ui, state, &palette, panel),
+        View::Profiles => draw_profiles_view(ui, state, &palette, panel),
+        View::ImportPreview => draw_import_view(ui, state, &palette, panel),
+    }
+}
+
+/// Shows an import's preview once the file has been read, and the profiles
+/// view again once it is imported or dropped.
+fn follow_import(state: &mut OverlayState) {
+    match (state.view, state.transfer.pending.is_some()) {
+        (View::Profiles, true) => state.view = View::ImportPreview,
+        (View::ImportPreview, false) => state.view = View::Profiles,
+        _ => {}
     }
 }
 
@@ -732,6 +848,16 @@ fn handle_escape(ui: &Ui, state: &mut OverlayState) {
 
     state.prune_rules();
     match state.view {
+        // A confirmation is the innermost thing open.
+        View::Profiles if state.cleanup_confirm.is_some() => state.cleanup_confirm = None,
+        View::Profiles => {
+            state.view = View::Settings;
+            state.focus_profiles_row = true;
+        }
+        View::ImportPreview => {
+            state.transfer.cancel_import();
+            follow_import(state);
+        }
         View::Appearance => {
             state.view = View::Settings;
             state.focus_theme_row = true;
@@ -1362,12 +1488,19 @@ fn draw_back_title(
     );
     let label = match back_to {
         View::Apps => "Back to apps",
-        View::Settings | View::Appearance | View::Shortcuts => "Back to settings",
+        View::Profiles => "Back to profiles",
+        _ => "Back to settings",
     };
     if icon_button(ui, palette, back, "back", label, paint_back).clicked() {
         state.cancel_recording();
-        if state.view == View::Shortcuts {
-            state.focus_shortcuts_row = true;
+        match state.view {
+            View::Shortcuts => state.focus_shortcuts_row = true,
+            View::Profiles => {
+                state.focus_profiles_row = true;
+                state.cleanup_confirm = None;
+            }
+            View::ImportPreview => state.transfer.cancel_import(),
+            _ => {}
         }
         state.view = back_to;
     }
@@ -2856,12 +2989,16 @@ fn draw_settings_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, 
     let left = panel.left() + 10.0;
     let right = panel.right() - 10.0;
 
-    // Keyboard.
-    let y = section_label(ui, palette, left, bar.bottom(), "Keyboard");
-    let card = Rect::from_min_max(pos2(left, y), pos2(right, y + 40.0));
-    paint_card(ui, palette, state, card, 1);
-    if shortcuts_nav_row(ui, state, palette, card) {
+    // Shortcuts and the saved profiles, each a view of its own.
+    let y = section_label(ui, palette, left, bar.bottom(), "General");
+    let card = Rect::from_min_max(pos2(left, y), pos2(right, y + 80.0));
+    paint_card(ui, palette, state, card, 2);
+    let rows = card_rows(card, 2);
+    if shortcuts_nav_row(ui, state, palette, rows[0]) {
         state.view = View::Shortcuts;
+    }
+    if profiles_nav_row(ui, state, palette, rows[1]) {
+        state.view = View::Profiles;
     }
 
     // Startup.
@@ -2907,19 +3044,6 @@ fn draw_settings_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, 
         // Per-pixel transparency is decided when the window is created.
         state.restart_requested = true;
     }
-
-    let footer = Rect::from_min_max(
-        pos2(panel.left(), panel.bottom() - metrics::FOOTER),
-        panel.max,
-    );
-    draw_footer(
-        ui,
-        palette,
-        footer,
-        "Drag the title bar to move the panel.",
-        "",
-        false,
-    );
 }
 
 /// Splits a card into `count` rows of 40.
@@ -3981,6 +4105,638 @@ fn draw_opacity_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, ro
         state.set_opacity(opacity);
     }
 }
+
+// --------------------------------------------------------- profiles view
+
+/// The settings view's way into the profiles view: how many levels are
+/// saved, beside a forward arrow. Returns whether it was activated.
+fn profiles_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, row: Rect) -> bool {
+    let saved = state
+        .snapshot
+        .as_ref()
+        .map_or(0, |snapshot| snapshot.stored_entries.len());
+    let summary = if saved == 0 {
+        "None saved".to_owned()
+    } else {
+        format!("{saved} saved")
+    };
+
+    let hit = row.shrink2(vec2(4.0, 3.0));
+    let response = ui.interact(hit, ui.id().with("profiles-nav"), Sense::click());
+    if std::mem::take(&mut state.focus_profiles_row) {
+        response.request_focus();
+    }
+    describe(
+        &response,
+        WidgetType::Button,
+        &format!("Profiles, {summary}"),
+    );
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(hit, control_radius(), palette.fill_hover);
+    }
+
+    let y = row.center().y;
+    let text = line(
+        ui,
+        "Profiles",
+        metrics::TYPE_BODY,
+        palette.ink_primary,
+        160.0,
+    );
+    draw_left(ui.painter(), text, row.left() + metrics::SPACE_CARD_PAD, y);
+    let chevron = square(pos2(row.right() - metrics::SPACE_CARD_PAD - 6.0, y), 12.0);
+    paint_forward(ui.painter(), chevron, palette.ink_secondary);
+    let text = line(
+        ui,
+        &summary,
+        metrics::TYPE_LABEL,
+        palette.ink_secondary,
+        120.0,
+    );
+    draw_right(ui.painter(), text, chevron.left() - 6.0, y);
+
+    focus_ring(ui, palette, &response, control_radius());
+    response.clicked()
+}
+
+/// How much weight a text button carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    /// The ordinary quiet face.
+    Quiet,
+    /// The one action a view is for, in the accent.
+    Accent,
+    /// An action that removes something.
+    Danger,
+}
+
+/// A text button 26 tall, laid out leftwards from `right`, in a `tone`. A
+/// disabled one is drawn in the disabled ink and cannot be focused.
+fn action_button(
+    ui: &mut Ui,
+    palette: &Palette,
+    (right, center_y): (f32, f32),
+    id: impl std::hash::Hash + std::fmt::Debug,
+    (label, name): (&str, &str),
+    tone: Tone,
+    enabled: bool,
+) -> Response {
+    let ink = match (enabled, tone) {
+        (false, _) => palette.ink_disabled,
+        (true, Tone::Quiet) => palette.ink_primary,
+        (true, Tone::Accent) => palette.on_accent,
+        (true, Tone::Danger) => palette.danger,
+    };
+    let galley = line(ui, label, metrics::TYPE_LABEL, ink, 200.0);
+    let size = vec2(galley.size().x + 20.0, 26.0);
+    let rect = Rect::from_min_size(pos2(right - size.x, center_y - size.y / 2.0), size);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(rect, ui.id().with(id), sense);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, name));
+
+    let active = enabled && (response.hovered() || response.is_pointer_button_down_on());
+    let fill = match (enabled, tone) {
+        (false, _) => palette.fill_hover,
+        (true, Tone::Quiet) if active => palette.fill_pressed,
+        (true, Tone::Quiet) => palette.fill_hover,
+        (true, Tone::Accent) if active => palette.accent.lerp_to_gamma(palette.on_accent, 0.14),
+        (true, Tone::Accent) => palette.accent,
+        (true, Tone::Danger) if active => theme::with_alpha(palette.danger, 0.24),
+        (true, Tone::Danger) => palette.danger_tint(),
+    };
+    ui.painter().rect_filled(rect, control_radius(), fill);
+    draw_centered(ui.painter(), galley, rect.center());
+    focus_ring(ui, palette, &response, control_radius());
+    response
+}
+
+/// A minus or a plus, for the cleanup stepper.
+fn paint_step(painter: &Painter, rect: Rect, color: Color32, plus: bool) {
+    let stroke = grid_stroke(rect, 1.8, color);
+    painter.line_segment([grid(rect, 4.5, 10.0), grid(rect, 15.5, 10.0)], stroke);
+    if plus {
+        painter.line_segment([grid(rect, 10.0, 4.5), grid(rect, 10.0, 15.5)], stroke);
+    }
+}
+
+/// One end of the cleanup stepper. At the end of the range it is drawn in
+/// the disabled ink and cannot be focused.
+fn step_button(
+    ui: &mut Ui,
+    palette: &Palette,
+    rect: Rect,
+    (label, plus): (&str, bool),
+    enabled: bool,
+) -> bool {
+    if !enabled {
+        paint_step(
+            ui.painter(),
+            square(rect.center(), 12.0),
+            palette.ink_disabled,
+            plus,
+        );
+        return false;
+    }
+    icon_button(
+        ui,
+        palette,
+        rect,
+        ("cleanup-step", plus),
+        label,
+        |p, r, c| {
+            paint_step(p, r, c, plus);
+        },
+    )
+    .clicked()
+}
+
+/// Export, import and cleanup of the saved levels.
+fn draw_profiles_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, panel: Rect) {
+    let bar = Rect::from_min_size(panel.min, vec2(panel.width(), metrics::TITLE_BAR));
+    draw_back_title(ui, state, palette, bar, "Profiles", View::Settings);
+
+    let left = panel.left() + 10.0;
+    let right = panel.right() - 10.0;
+    let busy = state.transfer.busy;
+
+    // Back up and restore.
+    let y = section_label(ui, palette, left, bar.bottom(), "Back up and restore");
+    let card = Rect::from_min_max(pos2(left, y), pos2(right, y + 120.0));
+    paint_card(ui, palette, state, card, 3);
+    let rows = card_rows(card, 3);
+    let button_at = |row: Rect| (row.right() - metrics::SPACE_CARD_PAD, row.center().y);
+
+    row_label(ui, rows[0], "Save to a file", palette.ink_primary);
+    let label = if busy == Some(Busy::Exporting) {
+        "Exporting…"
+    } else {
+        "Export…"
+    };
+    let export = action_button(
+        ui,
+        palette,
+        button_at(rows[0]),
+        "export",
+        (label, "Export profiles"),
+        Tone::Quiet,
+        busy.is_none(),
+    );
+    if export.clicked() {
+        let tx = state.tx.clone();
+        state
+            .transfer
+            .start_export(tx, state.owner_window, ui.ctx().clone());
+    }
+
+    let include = state.transfer.include_settings;
+    if setting_switch(
+        ui,
+        palette,
+        rows[1],
+        "include-settings",
+        "Include settings",
+        include,
+    ) {
+        state.transfer.include_settings = !include;
+    }
+
+    row_label(ui, rows[2], "Load from a file", palette.ink_primary);
+    let label = if busy == Some(Busy::Opening) {
+        "Opening…"
+    } else {
+        "Import…"
+    };
+    let import = action_button(
+        ui,
+        palette,
+        button_at(rows[2]),
+        "import",
+        (label, "Import profiles"),
+        Tone::Quiet,
+        busy.is_none(),
+    );
+    if import.clicked() {
+        let tx = state.tx.clone();
+        state
+            .transfer
+            .start_import(tx, state.owner_window, ui.ctx().clone());
+    }
+
+    // What the last export or import did; the space is kept either way so
+    // the cleanup below never jumps.
+    let status = Rect::from_min_max(
+        pos2(left, card.bottom() + 4.0),
+        pos2(right, card.bottom() + 4.0 + STATUS_LINE),
+    );
+    if let Some(text) = &state.transfer.status {
+        draw_transfer_status(ui, palette, status, text);
+    }
+
+    // Clean up.
+    let y = section_label(ui, palette, left, status.bottom() + 8.0, "Clean up");
+    let card = Rect::from_min_max(pos2(left, y), pos2(right, y + 80.0));
+    paint_card(ui, palette, state, card, 2);
+    draw_cleanup(ui, state, palette, &card_rows(card, 2));
+    let note = paragraph(
+        ui,
+        "Checked each time Resonance starts. A level counts as seen whenever its app plays.",
+        metrics::TYPE_LABEL,
+        palette.ink_secondary,
+        card.width() - 8.0,
+    );
+    ui.painter().galley(
+        pos2(left + 4.0, card.bottom() + 8.0),
+        note,
+        Color32::PLACEHOLDER,
+    );
+
+    let footer = Rect::from_min_max(
+        pos2(panel.left(), panel.bottom() - metrics::FOOTER),
+        panel.max,
+    );
+    let summary = state
+        .snapshot
+        .as_ref()
+        .map_or_else(String::new, |snapshot| {
+            match snapshot.stored_entries.len() {
+                0 => "No saved levels yet.".to_owned(),
+                entries => format!(
+                    "{} on {}.",
+                    transfer::count(entries, "saved level", "saved levels"),
+                    transfer::count(snapshot.stored_devices, "device", "devices")
+                ),
+            }
+        });
+    draw_footer(ui, palette, footer, &summary, "", true);
+}
+
+/// Height of the line that says what the last export or import did.
+const STATUS_LINE: f32 = 22.0;
+
+/// A row's text at its left, in `ink`.
+fn row_label(ui: &Ui, row: Rect, text: &str, ink: Color32) {
+    let text = line(ui, text, metrics::TYPE_BODY, ink, row.width() - 120.0);
+    draw_left(
+        ui.painter(),
+        text,
+        row.left() + metrics::SPACE_CARD_PAD,
+        row.center().y,
+    );
+}
+
+/// A tick and what was done, or a warning and what went wrong.
+fn draw_transfer_status(ui: &mut Ui, palette: &Palette, rect: Rect, status: &transfer::Status) {
+    let (text, ink, alert) = match status {
+        transfer::Status::Done(text) => (text, palette.ink_secondary, false),
+        transfer::Status::Failed(text) => (text, palette.danger, true),
+    };
+    let y = rect.center().y;
+    let glyph = square(pos2(rect.left() + 4.0 + 7.0, y), 14.0);
+    if alert {
+        paint_ringed_mark(ui.painter(), glyph, ink, true);
+    } else {
+        paint_check(ui.painter(), glyph, palette.accent);
+    }
+    let galley = line(
+        ui,
+        text,
+        metrics::TYPE_LABEL,
+        ink,
+        rect.right() - glyph.right() - 10.0,
+    );
+    let shown = draw_left(ui.painter(), galley, glyph.right() + 6.0, y);
+    // The whole text, in case it had to be cut short.
+    ui.interact(shown, ui.id().with("transfer-status"), Sense::hover())
+        .on_hover_text(text.as_str());
+}
+
+/// The cleanup age with its stepper, then what a cleanup would remove now,
+/// or the question that confirms it.
+fn draw_cleanup(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, rows: &[Rect]) {
+    let saved_days = state.prune_after_days();
+    let days = state.cleanup_confirm.unwrap_or(saved_days);
+    let pad = metrics::SPACE_CARD_PAD;
+
+    // The stepper: minus, the age, plus, from the right.
+    let y = rows[0].center().y;
+    let size = metrics::ROW_BUTTON;
+    let plus = Rect::from_min_size(
+        pos2(rows[0].right() - pad - size, y - size / 2.0),
+        Vec2::splat(size),
+    );
+    let value = Rect::from_min_max(
+        pos2(plus.left() - CLEANUP_VALUE, plus.top()),
+        pos2(plus.left(), plus.bottom()),
+    );
+    let minus = plus.translate(vec2(-(CLEANUP_VALUE + size), 0.0));
+    let longer = transfer::cleanup_step(days, true);
+    let shorter = transfer::cleanup_step(days, false);
+    if step_button(
+        ui,
+        palette,
+        plus,
+        ("Keep entries longer", true),
+        longer.is_some(),
+    ) {
+        if let Some(next) = longer {
+            state.choose_cleanup_age(next);
+        }
+    }
+    if step_button(
+        ui,
+        palette,
+        minus,
+        ("Remove entries sooner", false),
+        shorter.is_some(),
+    ) {
+        if let Some(next) = shorter {
+            state.choose_cleanup_age(next);
+        }
+    }
+    let shown = line(
+        ui,
+        &transfer::cleanup_label(days),
+        metrics::TYPE_LABEL,
+        palette.ink_primary,
+        CLEANUP_VALUE,
+    );
+    draw_centered(ui.painter(), shown, value.center());
+    let label = line(
+        ui,
+        "Remove entries not seen for",
+        metrics::TYPE_BODY,
+        palette.ink_primary,
+        minus.left() - 8.0 - (rows[0].left() + pad),
+    );
+    draw_left(ui.painter(), label, rows[0].left() + pad, y);
+
+    // What a cleanup would remove, or the question.
+    let row = rows[1];
+    let y = row.center().y;
+    let at = (row.right() - pad, y);
+    let text_left = row.left() + pad;
+    let (text, ink, button_left) = if let Some(confirm) = state.cleanup_confirm {
+        let stale = state.stale_entries(confirm);
+        let remove = action_button(
+            ui,
+            palette,
+            at,
+            "cleanup-remove",
+            (
+                "Remove",
+                &format!("Remove {}", transfer::count(stale, "entry", "entries")),
+            ),
+            Tone::Danger,
+            true,
+        );
+        let cancel = action_button(
+            ui,
+            palette,
+            (remove.rect.left() - 6.0, y),
+            "cleanup-cancel",
+            ("Cancel", "Keep the entries"),
+            Tone::Quiet,
+            true,
+        );
+        if remove.clicked() {
+            state.cleanup_confirm = None;
+            state.apply_cleanup_age(confirm);
+        } else if cancel.clicked() {
+            state.cleanup_confirm = None;
+        }
+        let text = format!("Remove {}?", transfer::count(stale, "entry", "entries"));
+        (text, palette.ink_primary, cancel.rect.left())
+    } else if days == 0 {
+        (
+            "Saved levels are kept until you forget them.".to_owned(),
+            palette.ink_secondary,
+            row.right(),
+        )
+    } else {
+        let stale = state.stale_entries(days);
+        let clean = action_button(
+            ui,
+            palette,
+            at,
+            "cleanup-now",
+            ("Clean up now", "Clean up now"),
+            Tone::Quiet,
+            stale > 0,
+        );
+        if clean.clicked() {
+            state.cleanup_confirm = Some(days);
+        }
+        let text = if stale == 0 {
+            "Nothing to remove".to_owned()
+        } else {
+            format!("{} to remove", transfer::count(stale, "entry", "entries"))
+        };
+        let ink = if stale == 0 {
+            palette.ink_secondary
+        } else {
+            palette.ink_primary
+        };
+        (text, ink, clean.rect.left())
+    };
+    let text = line(
+        ui,
+        &text,
+        metrics::TYPE_LABEL,
+        ink,
+        button_left - 8.0 - text_left,
+    );
+    draw_left(ui.painter(), text, text_left, y);
+}
+
+/// Width of the cleanup age between its minus and its plus.
+const CLEANUP_VALUE: f32 = 60.0;
+
+// ---------------------------------------------------------- import view
+
+/// What an import would do, and how to do it: merge or replace, with or
+/// without the file's settings. Confirmed or cancelled from here.
+fn draw_import_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, panel: Rect) {
+    let bar = Rect::from_min_size(panel.min, vec2(panel.width(), metrics::TITLE_BAR));
+    draw_back_title(ui, state, palette, bar, "Import profiles", View::Profiles);
+    let Some(pending) = state.transfer.pending.clone() else {
+        return;
+    };
+    let importing = state.transfer.busy == Some(Busy::Importing);
+    let left = panel.left() + 10.0;
+    let right = panel.right() - 10.0;
+    let pad = metrics::SPACE_CARD_PAD;
+
+    let y = section_label(ui, palette, left, bar.bottom(), &pending.file_name);
+
+    // The file's counts, side by side.
+    let summary = pending.summary;
+    let card = Rect::from_min_max(pos2(left, y), pos2(right, y + IMPORT_STATS));
+    paint_card(ui, palette, state, card, 1);
+    let columns = [
+        (
+            summary.endpoints,
+            if summary.endpoints == 1 {
+                "device"
+            } else {
+                "devices"
+            },
+        ),
+        (
+            summary.entries,
+            if summary.entries == 1 {
+                "entry"
+            } else {
+                "entries"
+            },
+        ),
+        (summary.new_entries, "new"),
+        (summary.replaced_entries, "replaced"),
+    ];
+    let width = card.width() / columns.len() as f32;
+    for (index, (value, label)) in columns.iter().enumerate() {
+        let x = card.left() + width * (index as f32 + 0.5);
+        let number = line(
+            ui,
+            &value.to_string(),
+            metrics::TYPE_DISPLAY,
+            palette.ink_primary,
+            width,
+        );
+        draw_centered(ui.painter(), number, pos2(x, card.top() + 24.0));
+        let caption = line(
+            ui,
+            label,
+            metrics::TYPE_CAPTION,
+            palette.ink_secondary,
+            width,
+        );
+        draw_centered(ui.painter(), caption, pos2(x, card.top() + 45.0));
+        if index > 0 {
+            let divider = card.left() + width * index as f32;
+            ui.painter().vline(
+                divider,
+                (card.top() + 14.0)..=(card.bottom() - 14.0),
+                Stroke::new(1.0, palette.hairline),
+            );
+        }
+    }
+
+    // How to import it.
+    let y = section_label(ui, palette, left, card.bottom() + 12.0, "How to import");
+    let card = Rect::from_min_max(pos2(left, y), pos2(right, y + 80.0));
+    paint_card(ui, palette, state, card, 2);
+    let rows = card_rows(card, 2);
+    let replace = pending.mode == ImportMode::Replace;
+    let picked = segmented(
+        ui,
+        palette,
+        rows[0].right() - pad,
+        rows[0].center().y,
+        "import-mode",
+        &[("Merge", !replace), ("Replace", replace)],
+        !importing,
+    );
+    if let (Some(index), Some(pending)) = (picked, state.transfer.pending.as_mut()) {
+        pending.mode = if index == 0 {
+            ImportMode::Merge
+        } else {
+            ImportMode::Replace
+        };
+    }
+    let (mode_text, mode_ink) = if replace {
+        ("Replace what is saved", palette.danger)
+    } else {
+        ("Add to what is saved", palette.ink_primary)
+    };
+    row_label(ui, rows[0], mode_text, mode_ink);
+
+    if summary.has_settings {
+        let on = pending.import_settings;
+        if setting_switch(
+            ui,
+            palette,
+            rows[1],
+            "import-settings",
+            "Also import settings",
+            on,
+        ) && !importing
+        {
+            if let Some(pending) = state.transfer.pending.as_mut() {
+                pending.import_settings = !on;
+            }
+        }
+    } else {
+        row_label(ui, rows[1], "Also import settings", palette.ink_disabled);
+        let note = line(
+            ui,
+            "Not in this file",
+            metrics::TYPE_LABEL,
+            palette.ink_disabled,
+            120.0,
+        );
+        draw_right(
+            ui.painter(),
+            note,
+            rows[1].right() - pad,
+            rows[1].center().y,
+        );
+    }
+
+    let explanation = if replace {
+        "Every saved level that is not in the file is removed. Export first to keep a copy."
+    } else {
+        "The file's levels replace the same app on the same device. Everything else stays."
+    };
+    let text = paragraph(
+        ui,
+        explanation,
+        metrics::TYPE_LABEL,
+        palette.ink_secondary,
+        card.width() - 8.0,
+    );
+    ui.painter().galley(
+        pos2(left + 4.0, card.bottom() + 8.0),
+        text,
+        Color32::PLACEHOLDER,
+    );
+
+    // Confirm or cancel, at the foot of the panel.
+    let y = panel.bottom() - metrics::FOOTER / 2.0 - 6.0;
+    let label = if importing { "Importing…" } else { "Import" };
+    let confirm = action_button(
+        ui,
+        palette,
+        (right, y),
+        "import-confirm",
+        (label, "Import"),
+        Tone::Accent,
+        !importing,
+    );
+    let cancel = action_button(
+        ui,
+        palette,
+        (confirm.rect.left() - 6.0, y),
+        "import-cancel",
+        ("Cancel", "Cancel the import"),
+        Tone::Quiet,
+        !importing,
+    );
+    if confirm.clicked() {
+        let tx = state.tx.clone();
+        state.transfer.confirm_import(&tx);
+    } else if cancel.clicked() {
+        state.transfer.cancel_import();
+        follow_import(state);
+    }
+}
+
+/// Height of the card with an import's counts.
+const IMPORT_STATS: f32 = 64.0;
 
 /// Turns this frame's key presses into a shortcut while the recorder is open.
 ///
@@ -6052,5 +6808,588 @@ mod tests {
         s.close_requested = true;
         assert!(s.take_close_request());
         assert!(!s.take_close_request());
+    }
+
+    // ------------------------------------------------------ profiles view
+
+    use crate::file_dialog::fake::{Answer, FakeDialogs};
+    use resonance_core::messages::{ImportOutcome, ImportProblem, ImportSummary};
+
+    const DAY: u64 = 86_400;
+
+    /// A directory of its own for one test's files.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("resonance-ui-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    /// The profiles view over one device with three saved entries: one seen
+    /// today, one 40 days ago and one 200 days ago; the cleanup at 90 days.
+    fn profiles_state(
+        answers: Vec<Answer>,
+    ) -> (
+        OverlayState,
+        crossbeam_channel::Receiver<UiCommand>,
+        Arc<FakeDialogs>,
+    ) {
+        let (mut s, rx) = state_with_channel();
+        let dialogs = Arc::new(FakeDialogs::answering(answers));
+        s.transfer.set_dialogs(dialogs.clone());
+        let now = transfer::unix_now();
+        let mut snap = snapshot(vec![endpoint("a", "Speakers")], Some("a"), vec![]);
+        snap.stored_entries = Arc::from(vec![now, now - 40 * DAY, now - 200 * DAY]);
+        snap.stored_devices = 1;
+        s.set_snapshot(snap);
+        s.view = View::Profiles;
+        (s, rx, dialogs)
+    }
+
+    /// Draws frames until `done` holds, for what a worker thread brings back.
+    fn settle(ui: &mut Headless, s: &mut OverlayState, done: impl Fn(&OverlayState) -> bool) {
+        for _ in 0..500 {
+            ui.frame(s, Vec::new());
+            if done(s) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the transfer never finished");
+    }
+
+    /// The next command the panel sent, waiting for a worker to send it.
+    fn next_command(rx: &crossbeam_channel::Receiver<UiCommand>) -> UiCommand {
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("a command reaches the backend")
+    }
+
+    fn activate(ui: &mut Headless, s: &mut OverlayState, label: &str) {
+        assert!(
+            ui.tab_to(s, label),
+            "{label} is reachable from the keyboard"
+        );
+        ui.press(s, egui::Key::Enter);
+    }
+
+    fn summary(has_settings: bool) -> ImportSummary {
+        ImportSummary {
+            endpoints: 2,
+            entries: 5,
+            new_entries: 3,
+            replaced_entries: 2,
+            has_settings,
+        }
+    }
+
+    #[test]
+    fn the_settings_row_opens_the_profiles_and_escape_returns_to_it() {
+        let (mut s, _rx, _dialogs) = profiles_state(vec![]);
+        s.view = View::Settings;
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        activate(&mut ui, &mut s, "Profiles, 3 saved");
+        assert_eq!(s.view, View::Profiles);
+
+        let gained = ui.press(&mut s, egui::Key::Escape);
+        assert_eq!(s.view, View::Settings);
+        assert!(
+            gained.iter().any(|label| label == "Profiles, 3 saved"),
+            "focus lands on the Profiles row, got {gained:?}"
+        );
+    }
+
+    #[test]
+    fn an_export_saves_the_backend_document_where_the_user_chose() {
+        let dir = scratch("export");
+        let path = dir.join("backup.json");
+        let (mut s, rx, dialogs) = profiles_state(vec![Answer::Path(path.clone())]);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        // Settings are left out this time.
+        activate(&mut ui, &mut s, "Include settings");
+        activate(&mut ui, &mut s, "Export profiles");
+        match next_command(&rx) {
+            UiCommand::ExportProfiles {
+                include_settings,
+                reply,
+            } => {
+                assert!(!include_settings);
+                reply
+                    .send("{\"format\":\"resonance-profiles\"}".to_owned())
+                    .unwrap();
+            }
+            _ => panic!("the export asks the backend for the document"),
+        }
+        settle(&mut ui, &mut s, |s| s.transfer.busy.is_none());
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"format\":\"resonance-profiles\"}"
+        );
+        assert_eq!(
+            s.transfer.status,
+            Some(transfer::Status::Done("Saved to backup.json.".to_owned()))
+        );
+        let suggested = dialogs.suggested.lock().unwrap().clone();
+        assert_eq!(suggested.len(), 1);
+        assert!(suggested[0].starts_with("resonance-profiles-") && suggested[0].ends_with(".json"));
+        assert!(drawn_texts(&mut ui, &mut s)
+            .iter()
+            .any(|t| t == "Saved to backup.json."));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cancelled_dialog_sends_nothing_and_says_nothing() {
+        let (mut s, rx, _dialogs) = profiles_state(vec![Answer::Cancel, Answer::Cancel]);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        activate(&mut ui, &mut s, "Export profiles");
+        settle(&mut ui, &mut s, |s| s.transfer.busy.is_none());
+        activate(&mut ui, &mut s, "Import profiles");
+        settle(&mut ui, &mut s, |s| s.transfer.busy.is_none());
+
+        assert!(rx.try_iter().next().is_none());
+        assert_eq!(s.transfer.status, None);
+        assert_eq!(s.view, View::Profiles);
+    }
+
+    #[test]
+    fn a_failing_dialog_is_reported() {
+        let (mut s, rx, _dialogs) = profiles_state(vec![Answer::Fail("no shell".into())]);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        activate(&mut ui, &mut s, "Export profiles");
+        settle(&mut ui, &mut s, |s| s.transfer.busy.is_none());
+
+        assert!(rx.try_iter().next().is_none());
+        assert_eq!(
+            s.transfer.status,
+            Some(transfer::Status::Failed(
+                "Could not open the Save dialog.".to_owned()
+            ))
+        );
+    }
+
+    /// Picks `contents` as the file to import and answers its preview with
+    /// `preview`.
+    fn open_import(
+        ui: &mut Headless,
+        s: &mut OverlayState,
+        rx: &crossbeam_channel::Receiver<UiCommand>,
+        contents: &str,
+        preview: Result<ImportSummary, ImportProblem>,
+    ) {
+        activate(ui, s, "Import profiles");
+        match next_command(rx) {
+            UiCommand::PreviewImport { document, reply } => {
+                assert_eq!(&*document, contents);
+                reply.send(preview).unwrap();
+            }
+            _ => panic!("the import asks the backend for a preview"),
+        }
+        settle(ui, s, |s| s.transfer.busy.is_none());
+    }
+
+    #[test]
+    fn an_import_is_previewed_then_confirmed_and_its_settings_applied() {
+        let dir = scratch("import");
+        let path = dir.join("profiles.json");
+        // Written with a byte-order mark, as some editors save.
+        std::fs::write(&path, "\u{feff}{\"endpoints\":{}}").unwrap();
+        let (mut s, rx, _dialogs) = profiles_state(vec![Answer::Path(path)]);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        open_import(
+            &mut ui,
+            &mut s,
+            &rx,
+            "{\"endpoints\":{}}",
+            Ok(summary(true)),
+        );
+        assert_eq!(s.view, View::ImportPreview);
+        let texts = drawn_texts(&mut ui, &mut s);
+        for expected in [
+            "profiles.json",
+            "2",
+            "devices",
+            "5",
+            "entries",
+            "3",
+            "new",
+            "replaced",
+        ] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "{expected} in {texts:?}"
+            );
+        }
+        assert!(texts.iter().any(|t| t == "Add to what is saved"));
+
+        activate(&mut ui, &mut s, "Replace");
+        activate(&mut ui, &mut s, "Also import settings");
+        assert!(drawn_texts(&mut ui, &mut s)
+            .iter()
+            .any(|t| t == "Replace what is saved"));
+        activate(&mut ui, &mut s, "Import");
+
+        let settings = ImportedSettings {
+            hotkey: combo(0x50),
+            cycle_hotkey: Some(combo(0x4E)),
+            device_hotkeys: Vec::new(),
+            autostart: true,
+            widget_visible: false,
+            theme_mode: ThemeMode::Light,
+            theme_id: ThemeId::Forest,
+            accent_override: Some(AccentId::Gold),
+        };
+        match next_command(&rx) {
+            UiCommand::ImportProfiles {
+                mode,
+                import_settings,
+                reply,
+                ..
+            } => {
+                assert_eq!(mode, ImportMode::Replace);
+                assert!(import_settings);
+                reply
+                    .send(Ok(ImportOutcome {
+                        summary: summary(true),
+                        settings: Some(settings.clone()),
+                    }))
+                    .unwrap();
+            }
+            _ => panic!("confirming imports"),
+        }
+        settle(&mut ui, &mut s, |s| s.view == View::Profiles);
+
+        assert_eq!(
+            s.transfer.status,
+            Some(transfer::Status::Done(
+                "Imported 5 entries (3 new, 2 replaced) and settings.".to_owned()
+            ))
+        );
+        assert_eq!(s.shared.appearance.theme(), ThemeId::Forest);
+        assert_eq!(s.shared.appearance.accent(), Some(AccentId::Gold));
+        assert!(s.shared.autostart.load(Ordering::Relaxed));
+        assert!(!s.shared.widget_visible.load(Ordering::Relaxed));
+        assert_eq!(s.hotkey.config(), combo(0x50));
+        assert_eq!(s.hotkey.shortcuts().cycle, Some(combo(0x4E)));
+        assert!(
+            rx.try_iter().next().is_none(),
+            "imported settings are applied, not sent back"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_without_settings_cannot_import_them() {
+        let dir = scratch("no-settings");
+        let path = dir.join("levels.json");
+        std::fs::write(&path, "{}").unwrap();
+        let (mut s, rx, _dialogs) = profiles_state(vec![Answer::Path(path)]);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        open_import(&mut ui, &mut s, &rx, "{}", Ok(summary(false)));
+        assert!(drawn_texts(&mut ui, &mut s)
+            .iter()
+            .any(|t| t == "Not in this file"));
+        assert!(!ui.tab_to(&mut s, "Also import settings"));
+        activate(&mut ui, &mut s, "Import");
+        match next_command(&rx) {
+            UiCommand::ImportProfiles {
+                mode,
+                import_settings,
+                ..
+            } => {
+                assert_eq!(mode, ImportMode::Merge, "merge unless asked");
+                assert!(!import_settings);
+            }
+            _ => panic!("confirming imports"),
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancelling_a_preview_imports_nothing() {
+        let dir = scratch("cancel");
+        let path = dir.join("profiles.json");
+        std::fs::write(&path, "{}").unwrap();
+        let (mut s, rx, _dialogs) = profiles_state(vec![Answer::Path(path)]);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        open_import(&mut ui, &mut s, &rx, "{}", Ok(summary(true)));
+        assert_eq!(s.view, View::ImportPreview);
+        ui.press(&mut s, egui::Key::Escape);
+
+        assert_eq!(s.view, View::Profiles);
+        assert!(s.transfer.pending.is_none());
+        assert!(rx.try_iter().next().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_import_the_backend_refuses_says_why() {
+        let dir = scratch("refused");
+        let path = dir.join("future.json");
+        std::fs::write(&path, "{}").unwrap();
+        let (mut s, rx, _dialogs) = profiles_state(vec![Answer::Path(path)]);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        open_import(
+            &mut ui,
+            &mut s,
+            &rx,
+            "{}",
+            Err(ImportProblem::UnsupportedVersion(3)),
+        );
+
+        assert_eq!(s.view, View::Profiles, "nothing to preview");
+        let text = "This file needs a newer Resonance (format 3).";
+        assert_eq!(
+            s.transfer.status,
+            Some(transfer::Status::Failed(text.to_owned()))
+        );
+        assert!(drawn_texts(&mut ui, &mut s).iter().any(|t| t == text));
+        for (problem, text) in [
+            (ImportProblem::NotJson, "This file is not valid JSON."),
+            (
+                ImportProblem::WrongFormat,
+                "This is not a Resonance profile file.",
+            ),
+            (
+                ImportProblem::Empty,
+                "This file holds no saved levels or settings.",
+            ),
+        ] {
+            assert_eq!(transfer::problem_text(problem), text);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_reported_without_asking_the_backend() {
+        let dir = scratch("unreadable");
+        let big = dir.join("huge.json");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(transfer::MAX_IMPORT_BYTES + 1).unwrap();
+        let (mut s, rx, _dialogs) = profiles_state(vec![
+            Answer::Path(dir.join("missing.json")),
+            Answer::Path(big),
+        ]);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        activate(&mut ui, &mut s, "Import profiles");
+        settle(&mut ui, &mut s, |s| s.transfer.busy.is_none());
+        assert_eq!(
+            s.transfer.status,
+            Some(transfer::Status::Failed(
+                "Could not read missing.json.".to_owned()
+            ))
+        );
+        activate(&mut ui, &mut s, "Import profiles");
+        settle(&mut ui, &mut s, |s| s.transfer.busy.is_none());
+        assert_eq!(
+            s.transfer.status,
+            Some(transfer::Status::Failed(
+                "huge.json is too large to be a profile file.".to_owned()
+            ))
+        );
+        assert!(rx.try_iter().next().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_shorter_age_that_removes_entries_waits_for_confirmation() {
+        let (mut s, rx, _dialogs) = profiles_state(vec![]);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        assert!(drawn_texts(&mut ui, &mut s)
+            .iter()
+            .any(|t| t == "1 entry to remove"));
+
+        // 60 days would remove the 200-day entry, so it asks.
+        activate(&mut ui, &mut s, "Remove entries sooner");
+        assert_eq!(s.cleanup_confirm, Some(60));
+        assert!(drawn_texts(&mut ui, &mut s)
+            .iter()
+            .any(|t| t == "Remove 1 entry?"));
+        ui.press(&mut s, egui::Key::Escape);
+        assert_eq!(s.cleanup_confirm, None, "Escape keeps the entries");
+        assert_eq!(s.view, View::Profiles);
+        assert!(rx.try_iter().next().is_none());
+
+        // Stepping on from a pending age goes on from it: 60, then 30.
+        activate(&mut ui, &mut s, "Remove entries sooner");
+        activate(&mut ui, &mut s, "Remove entries sooner");
+        assert_eq!(s.cleanup_confirm, Some(30));
+        assert!(drawn_texts(&mut ui, &mut s)
+            .iter()
+            .any(|t| t == "Remove 2 entries?"));
+        activate(&mut ui, &mut s, "Remove 2 entries");
+
+        let sent: Vec<u32> = rx
+            .try_iter()
+            .filter_map(|command| match command {
+                UiCommand::SetPruneAfterDays(days) => Some(days),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, vec![30]);
+        assert_eq!(s.prune_after_days(), 30);
+    }
+
+    #[test]
+    fn an_age_that_removes_nothing_applies_at_once() {
+        let (mut s, rx, _dialogs) = profiles_state(vec![]);
+        let mut snap = s.snapshot.clone().unwrap();
+        snap.prune_after_days = 180;
+        s.set_snapshot(snap);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        activate(&mut ui, &mut s, "Keep entries longer");
+        activate(&mut ui, &mut s, "Keep entries longer");
+        assert_eq!(s.cleanup_confirm, None);
+        let sent: Vec<u32> = rx
+            .try_iter()
+            .filter_map(|command| match command {
+                UiCommand::SetPruneAfterDays(days) => Some(days),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, vec![365, 0], "a year, then never");
+        assert!(drawn_texts(&mut ui, &mut s)
+            .iter()
+            .any(|t| t == "Saved levels are kept until you forget them."));
+        assert!(
+            !ui.tab_to(&mut s, "Keep entries longer"),
+            "never is the end"
+        );
+    }
+
+    #[test]
+    fn clean_up_now_removes_what_is_due_after_confirmation() {
+        let (mut s, rx, _dialogs) = profiles_state(vec![]);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        activate(&mut ui, &mut s, "Clean up now");
+        assert_eq!(s.cleanup_confirm, Some(90));
+        assert!(rx.try_iter().next().is_none(), "nothing before confirming");
+        activate(&mut ui, &mut s, "Keep the entries");
+        assert_eq!(s.cleanup_confirm, None);
+
+        activate(&mut ui, &mut s, "Clean up now");
+        activate(&mut ui, &mut s, "Remove 1 entry");
+        assert!(rx
+            .try_iter()
+            .any(|command| matches!(command, UiCommand::SetPruneAfterDays(90))));
+    }
+
+    #[test]
+    fn with_nothing_due_clean_up_is_not_offered() {
+        let (mut s, _rx, _dialogs) = profiles_state(vec![]);
+        let mut snap = s.snapshot.clone().unwrap();
+        snap.stored_entries = Arc::from(vec![transfer::unix_now()]);
+        s.set_snapshot(snap);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        assert!(drawn_texts(&mut ui, &mut s)
+            .iter()
+            .any(|t| t == "Nothing to remove"));
+        assert!(!ui.tab_to(&mut s, "Clean up now"));
+    }
+
+    /// Renders the settings view, the profiles view in its states and the
+    /// import preview, for a person to look at. Off by default; run with
+    /// `RESONANCE_PREVIEW_DIR=<dir> cargo test -p resonance-ui profiles_previews -- --ignored`.
+    #[test]
+    #[ignore = "writes preview images; run by hand"]
+    fn profiles_previews() {
+        let Some(dir) = std::env::var_os("RESONANCE_PREVIEW_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("preview directory");
+        let backdrop = Color32::from_rgb(0x5A, 0x6B, 0x7C);
+
+        for (theme_name, mode, theme_id, accent) in [
+            ("violet-dark", ThemeMode::Dark, ThemeId::Violet, None),
+            (
+                "forest-gold-light",
+                ThemeMode::Light,
+                ThemeId::Forest,
+                Some(AccentId::Gold),
+            ),
+        ] {
+            let (mut s, _rx, _dialogs) = profiles_state(vec![]);
+            s.shared.appearance.set_mode(mode);
+            s.shared.appearance.set_theme(theme_id);
+            s.shared.appearance.set_accent(accent);
+            let mut snap = s.snapshot.clone().unwrap();
+            let now = transfer::unix_now();
+            let mut entries: Vec<u64> = (0..21).map(|i| now - i * 3 * DAY).collect();
+            entries.extend([now - 200 * DAY, now - 240 * DAY, now - 400 * DAY]);
+            snap.stored_entries = entries.into();
+            snap.stored_devices = 3;
+            s.set_snapshot(snap);
+            let mut preview = Preview::new(&s);
+            let mut shot = |s: &mut OverlayState, name: &str| {
+                preview.write(s, backdrop, &dir.join(format!("{name}-{theme_name}.bmp")));
+            };
+
+            s.view = View::Settings;
+            shot(&mut s, "settings");
+
+            s.view = View::Profiles;
+            s.transfer.status = Some(transfer::Status::Done(
+                "Saved to resonance-profiles-2026-12-07.json.".to_owned(),
+            ));
+            shot(&mut s, "profiles");
+
+            s.cleanup_confirm = Some(30);
+            s.transfer.status = Some(transfer::Status::Failed(
+                "This is not a Resonance profile file.".to_owned(),
+            ));
+            shot(&mut s, "profiles-confirm");
+            s.cleanup_confirm = None;
+            s.transfer.status = None;
+
+            s.transfer.pending = Some(transfer::PendingImport::for_preview(
+                "resonance-profiles-2026-11-30.json",
+                ImportSummary {
+                    endpoints: 3,
+                    entries: 24,
+                    new_entries: 18,
+                    replaced_entries: 6,
+                    has_settings: true,
+                },
+            ));
+            s.view = View::ImportPreview;
+            shot(&mut s, "import-merge");
+            if let Some(pending) = s.transfer.pending.as_mut() {
+                pending.mode = ImportMode::Replace;
+                pending.import_settings = true;
+            }
+            shot(&mut s, "import-replace");
+            if let Some(pending) = s.transfer.pending.as_mut() {
+                pending.summary.has_settings = false;
+                pending.mode = ImportMode::Merge;
+            }
+            shot(&mut s, "import-no-settings");
+            s.transfer.pending = None;
+        }
     }
 }

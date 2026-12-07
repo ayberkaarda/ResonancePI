@@ -22,6 +22,7 @@
 
 mod app;
 mod app_icon;
+mod file_dialog;
 mod hotkey;
 mod icon;
 mod layered;
@@ -31,6 +32,7 @@ mod switching;
 mod theme;
 mod theme_presets;
 mod toast;
+mod transfer;
 mod tray;
 mod widget;
 
