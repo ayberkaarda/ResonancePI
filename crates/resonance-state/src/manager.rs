@@ -32,7 +32,7 @@ use crate::repository::{ProfileRepository, RepoError};
 use crate::store::{EndpointProfile, ProfileStore, SessionEntry, Settings};
 use resonance_core::messages::{
     AudioEvent, CoreCommand, DataFlow, EndpointId, EndpointState, EndpointView, ProcessKey, Role,
-    SessionInstanceId, SessionState, SessionView, Snapshot, UiCommand,
+    SavedEntryView, SessionInstanceId, SessionState, SessionView, Snapshot, UiCommand,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -113,6 +113,10 @@ pub struct StateManager {
     /// Most recent persistence failure reported through
     /// [`StateManager::on_persist_result`].
     persist_error: Option<RepoError>,
+    /// Whether the audio core can change the default endpoint. A property of
+    /// the running machine and build, reported once at startup; not
+    /// persisted.
+    switching_available: bool,
 }
 
 impl StateManager {
@@ -145,6 +149,17 @@ impl StateManager {
             switch_generation: 0,
             load_error: None,
             persist_error: None,
+            switching_available: false,
+        }
+    }
+
+    /// Records whether the audio core can change the default endpoint, which
+    /// is published in every [`Snapshot`] so the UI can drop the controls
+    /// that would ask for it.
+    pub fn set_switching_available(&mut self, available: bool) {
+        if self.switching_available != available {
+            self.switching_available = available;
+            self.revision += 1;
         }
     }
 
@@ -204,10 +219,37 @@ impl StateManager {
         let mut live_sessions: Vec<SessionView> = self.live_sessions.values().cloned().collect();
         live_sessions.sort_by(|a, b| a.process.cmp(&b.process).then(a.instance.cmp(&b.instance)));
 
+        // Saved entries are only listed for endpoints that are present: an
+        // entry for an unplugged device has nowhere to be shown.
+        let mut saved: Vec<SavedEntryView> = self
+            .store
+            .endpoints
+            .iter()
+            .filter(|(endpoint, _)| self.live_endpoints.contains_key(*endpoint))
+            .flat_map(|(endpoint, profile)| {
+                profile
+                    .sessions
+                    .iter()
+                    .map(move |(process, entry)| SavedEntryView {
+                        endpoint: endpoint.clone(),
+                        process: process.clone(),
+                        volume: clamp_volume(entry.volume),
+                        muted: entry.muted,
+                    })
+            })
+            .collect();
+        saved.sort_by(|a, b| {
+            a.endpoint
+                .cmp(&b.endpoint)
+                .then_with(|| a.process.cmp(&b.process))
+        });
+
         Snapshot {
             endpoints: endpoints.into(),
             default_endpoint: self.default_endpoint.clone(),
             live_sessions: live_sessions.into(),
+            saved: saved.into(),
+            switching_available: self.switching_available,
             revision: self.revision,
         }
     }
@@ -237,6 +279,7 @@ impl StateManager {
                 let view = SessionView {
                     instance: session.instance.clone(),
                     process: session.process.clone(),
+                    pid: session.pid,
                     endpoint: endpoint.clone(),
                     volume: clamp_volume(session.volume),
                     muted: session.muted,
@@ -478,6 +521,8 @@ impl StateManager {
                     .is_some();
                 if removed {
                     self.mark_dirty();
+                    // The saved set is part of the published snapshot.
+                    self.revision += 1;
                 }
                 Vec::new()
             }
@@ -563,9 +608,9 @@ impl StateManager {
                 },
             ));
         }
-        if !dispatches.is_empty() {
-            self.revision += 1;
-        }
+        // Always a new revision: even with no live session to apply to, the
+        // saved entry the snapshot publishes has changed.
+        self.revision += 1;
         dispatches
     }
 
@@ -786,6 +831,7 @@ mod tests {
             session: SessionInfo {
                 instance: SessionInstanceId::from(instance),
                 process: ProcessKey::from(process),
+                pid: 4242,
                 endpoint: id(endpoint),
                 volume,
                 muted: false,
@@ -1411,6 +1457,65 @@ mod tests {
         assert_eq!(snapshot.default_endpoint, Some(id(HEADPHONES)));
         assert_eq!(snapshot.revision, m.revision());
         assert!(snapshot.revision > 0);
+    }
+
+    #[test]
+    fn snapshot_lists_saved_entries_for_present_endpoints_only() {
+        let mut m = manager();
+        m.handle_audio_event(endpoint_added(HEADPHONES, "Headphones"));
+        m.handle_audio_event(session_created(HEADPHONES, "spotify.exe", "s1", 0.40));
+        m.handle_audio_event(session_created(HEADPHONES, "pid:77", "s2", 0.50));
+        // An entry for an endpoint that is not present right now.
+        m.handle_ui_command(UiCommand::SetSessionVolume {
+            endpoint: id(SPEAKERS),
+            process: ProcessKey::from("discord.exe"),
+            volume: 0.2,
+        });
+
+        let snapshot = m.snapshot();
+        let saved: Vec<(&str, &str)> = snapshot
+            .saved
+            .iter()
+            .map(|e| (&*e.endpoint, &*e.process))
+            .collect();
+
+        // The seeded entry is listed, the pid placeholder is never saved, and
+        // the absent endpoint's entry stays out of the read model.
+        assert_eq!(saved, vec![(HEADPHONES, "spotify.exe")]);
+        assert!((snapshot.saved[0].volume - 0.40).abs() < 1e-6);
+        assert_eq!(snapshot.live_sessions[0].pid, 4242);
+    }
+
+    #[test]
+    fn forgetting_an_entry_publishes_a_new_revision() {
+        let mut m = manager();
+        m.handle_audio_event(endpoint_added(HEADPHONES, "Headphones"));
+        m.handle_audio_event(session_created(HEADPHONES, "spotify.exe", "s1", 0.40));
+        let before = m.revision();
+
+        m.handle_ui_command(UiCommand::ForgetProfileEntry {
+            endpoint: id(HEADPHONES),
+            process: ProcessKey::from("spotify.exe"),
+        });
+
+        assert!(m.revision() > before);
+        assert!(m.snapshot().saved.is_empty());
+    }
+
+    #[test]
+    fn switching_availability_is_published_and_defaults_to_off() {
+        let mut m = manager();
+        assert!(!m.snapshot().switching_available);
+
+        let before = m.revision();
+        m.set_switching_available(true);
+        assert!(m.snapshot().switching_available);
+        assert!(m.revision() > before);
+
+        // Reporting the same value again is not a change.
+        let unchanged = m.revision();
+        m.set_switching_available(true);
+        assert_eq!(m.revision(), unchanged);
     }
 
     #[test]

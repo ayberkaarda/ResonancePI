@@ -106,6 +106,10 @@ pub enum DisconnectReason {
 pub struct SessionInfo {
     pub instance: SessionInstanceId,
     pub process: ProcessKey,
+    /// Id of the process that owns the session, as the audio service reports
+    /// it. Not an identity — ids are reused — only a handle a UI can use to
+    /// look the running process up (for its icon) while the session is live.
+    pub pid: u32,
     pub endpoint: EndpointId,
     pub volume: f32,
     pub muted: bool,
@@ -122,6 +126,8 @@ pub struct EndpointView {
 pub struct SessionView {
     pub instance: SessionInstanceId,
     pub process: ProcessKey,
+    /// See [`SessionInfo::pid`].
+    pub pid: u32,
     pub endpoint: EndpointId,
     pub volume: f32,
     pub muted: bool,
@@ -214,10 +220,28 @@ pub enum UiCommand {
     Quit,
 }
 
+/// One saved profile entry: the level an application gets on an endpoint.
+#[derive(Debug, Clone)]
+pub struct SavedEntryView {
+    pub endpoint: EndpointId,
+    pub process: ProcessKey,
+    pub volume: f32,
+    pub muted: bool,
+}
+
 #[derive(Clone)]
 pub struct Snapshot {
     pub endpoints: Arc<[EndpointView]>,
     pub default_endpoint: Option<EndpointId>,
     pub live_sessions: Arc<[SessionView]>,
+    /// Every saved profile entry for the endpoints currently present, so a UI
+    /// can tell a saved application from one that is only playing, and list
+    /// what will apply to applications that are not playing yet.
+    pub saved: Arc<[SavedEntryView]>,
+    /// Whether the default endpoint can be changed from this application. When
+    /// it cannot (the `switching` feature is off, or the system refused the
+    /// interface at startup) Resonance runs in profile-only mode: levels still
+    /// follow a default changed in Windows, but nothing offers to change it.
+    pub switching_available: bool,
     pub revision: u64,
 }

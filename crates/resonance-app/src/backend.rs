@@ -300,6 +300,8 @@ fn seed_startup_state(
     startup: &CoreStartup,
     cmd_tx: &Sender<CoreCommand>,
 ) {
+    state.set_switching_available(startup.switching_available);
+
     // Endpoints first: the default handler below records the endpoint's
     // display name into its stored profile by reading the live view, so the
     // endpoint has to be live before the default is applied.
