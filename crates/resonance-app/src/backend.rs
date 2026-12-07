@@ -611,6 +611,23 @@ fn log_audio_event(event: &AudioEvent) {
             muted,
             own_change,
         } => debug!(%instance, volume, muted, own_change, "SessionVolumeChanged"),
+        AudioEvent::SessionVolumeRead {
+            instance,
+            volume,
+            muted,
+        } => debug!(%instance, volume, muted, "SessionVolumeRead"),
+        AudioEvent::ProcessRouteResult {
+            pid,
+            process,
+            endpoint,
+            applied,
+        } => debug!(
+            pid,
+            %process,
+            endpoint = endpoint.as_deref().unwrap_or("<default>"),
+            applied,
+            "ProcessRouteResult"
+        ),
         AudioEvent::SessionStateChanged { instance, state } => {
             debug!(%instance, ?state, "SessionStateChanged");
         }

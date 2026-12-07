@@ -245,7 +245,7 @@ fn core_thread_main(
                     core.on_device_state_changed(id, state);
                 }
                 Ok(RawCoreEvent::DeviceRemoved { id }) => {
-                    core.emit(AudioEvent::EndpointRemoved(id));
+                    core.on_device_removed(id);
                 }
                 Err(_) => {
                     // Unreachable in practice: `core` owns a sender for this
@@ -554,7 +554,7 @@ impl AudioCore {
     /// reading its display name therefore happens here, on the core thread, so
     /// the event that leaves carries a name a user recognises instead of the
     /// GUID-shaped id.
-    fn on_device_added(&self, id: EndpointId) {
+    fn on_device_added(&mut self, id: EndpointId) {
         // A device can be gone again by the time this lookup runs, and a
         // property store read can fail transiently. Neither is worth dropping
         // the event over — an endpoint listed under its id is still an endpoint
@@ -573,17 +573,47 @@ impl AudioCore {
         let flow = device.as_ref().and_then(device_flow);
         debug!(%id, %friendly_name, ?flow, "endpoint added");
         self.emit(AudioEvent::EndpointAdded {
-            id,
+            id: id.clone(),
             friendly_name,
             flow,
         });
+        // Announced first, so the sessions the hook finds arrive after the
+        // endpoint they play on.
+        if let Some(device) = device {
+            if flow == Some(DataFlow::Render) && device_is_active(&device) {
+                self.hook_endpoint(&device, &id);
+            }
+        }
     }
 
     /// Finish the work `OnDeviceStateChanged` could not do itself: tell a
-    /// playback device from a recording one.
-    fn on_device_state_changed(&self, id: EndpointId, state: EndpointState) {
-        let flow = self.lookup_device(&id).as_ref().and_then(device_flow);
-        self.emit(AudioEvent::EndpointStateChanged { id, state, flow });
+    /// playback device from a recording one. A playback device that becomes
+    /// active gets its sessions hooked (one plugged in after startup would
+    /// otherwise never report a session), and one that stops being active
+    /// gives its hook up, so it is hooked afresh when it returns.
+    fn on_device_state_changed(&mut self, id: EndpointId, state: EndpointState) {
+        let device = self.lookup_device(&id);
+        let flow = device.as_ref().and_then(device_flow);
+        self.emit(AudioEvent::EndpointStateChanged {
+            id: id.clone(),
+            state,
+            flow,
+        });
+        if state != EndpointState::Active {
+            if self.endpoints.remove(&id).is_some() {
+                debug!(%id, ?state, "endpoint left the active state, session hook released");
+            }
+        } else if let (Some(device), Some(DataFlow::Render)) = (device, flow) {
+            self.hook_endpoint(&device, &id);
+        }
+    }
+
+    /// A device went away: release its session hook, then report it.
+    fn on_device_removed(&mut self, id: EndpointId) {
+        if self.endpoints.remove(&id).is_some() {
+            debug!(%id, "endpoint removed, session hook released");
+        }
+        self.emit(AudioEvent::EndpointRemoved(id));
     }
 
     /// Look one endpoint up by id. `None` means the device could not be
@@ -619,11 +649,10 @@ impl AudioCore {
 
         for (instance, reading) in readings {
             match reading {
-                Ok((volume, muted)) => self.emit(AudioEvent::SessionVolumeChanged {
+                Ok((volume, muted)) => self.emit(AudioEvent::SessionVolumeRead {
                     instance,
                     volume,
                     muted,
-                    own_change: false,
                 }),
                 Err(e) => {
                     warn!(%endpoint, %instance, error = %e, "could not read session volume during resync");
@@ -699,36 +728,72 @@ impl AudioCore {
     /// Make `endpoint` the output `pid` plays on, or with `None` remove the
     /// override. Like switching, routing is unsupported API: a failure is a
     /// log line, and the process keeps playing where it was.
+    ///
+    /// The pid is checked first: it must still hold a live session of
+    /// `process` and, when its image can be read, run that executable. A pid
+    /// reused by another program is never written for. The outcome goes back
+    /// to the reducer either way.
+    fn route_process(&self, pid: u32, process: ProcessKey, endpoint: Option<EndpointId>) {
+        let applied = if self.owns_live_session(pid, &process) {
+            self.write_route(pid, &process, endpoint.as_ref())
+        } else {
+            warn!(pid, %process, "per-app output not written: the pid no longer holds a live session of that program");
+            false
+        };
+        self.emit(AudioEvent::ProcessRouteResult {
+            pid,
+            process,
+            endpoint,
+            applied,
+        });
+    }
+
+    /// Whether `pid` still holds a session of `process` that has not expired
+    /// and, when its image name can be read now, still runs `process`.
+    fn owns_live_session(&self, pid: u32, process: &ProcessKey) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let hooked = self
+            .endpoints
+            .values()
+            .flat_map(|hook| hook.sessions.values())
+            .any(|handle| handle.pid == pid && &handle.process == process && !handle.is_expired());
+        hooked && process_image_name(pid).is_none_or(|name| *name == **process)
+    }
+
     #[cfg(feature = "app-routing")]
-    fn route_process(&self, pid: u32, endpoint: Option<&EndpointId>) {
+    fn write_route(&self, pid: u32, process: &ProcessKey, endpoint: Option<&EndpointId>) -> bool {
         let Some(router) = self.router.as_ref() else {
-            warn!(pid, "per-app routing ignored: unavailable on this system");
-            return;
+            warn!(pid, %process, "per-app routing ignored: unavailable on this system");
+            return false;
         };
         let result = match endpoint {
             Some(endpoint) => router.set_process_endpoint(pid, endpoint),
             None => router.clear_process_endpoint(pid),
         };
         match result {
-            Ok(()) => debug!(
-                pid,
-                endpoint = endpoint.map(|id| &**id),
-                "per-app output written"
-            ),
+            Ok(()) => {
+                debug!(pid, %process, endpoint = endpoint.map(|id| &**id), "per-app output written");
+                true
+            }
             Err(e) => {
-                warn!(pid, endpoint = endpoint.map(|id| &**id), error = %e, "per-app output could not be written")
+                warn!(pid, %process, endpoint = endpoint.map(|id| &**id), error = %e, "per-app output could not be written");
+                false
             }
         }
     }
 
-    /// Without the `app-routing` feature the request is logged and dropped.
+    /// Without the `app-routing` feature the request is logged and refused.
     #[cfg(not(feature = "app-routing"))]
-    fn route_process(&self, pid: u32, endpoint: Option<&EndpointId>) {
+    fn write_route(&self, pid: u32, process: &ProcessKey, endpoint: Option<&EndpointId>) -> bool {
         warn!(
             pid,
+            %process,
             endpoint = endpoint.map(|id| &**id),
             "per-app routing ignored: built without the `app-routing` feature"
         );
+        false
     }
 
     fn handle(&mut self, command: CoreCommand) {
@@ -741,10 +806,14 @@ impl AudioCore {
             } => self.apply_session_volume(&instance, volume, muted),
             CoreCommand::SetDefaultEndpoint { id, roles } => self.set_default_endpoint(&id, roles),
             CoreCommand::ResyncEndpoint(id) => self.resync_endpoint(&id),
-            CoreCommand::SetProcessEndpoint { pid, endpoint } => {
-                self.route_process(pid, Some(&endpoint));
+            CoreCommand::SetProcessEndpoint {
+                pid,
+                process,
+                endpoint,
+            } => self.route_process(pid, process, Some(endpoint)),
+            CoreCommand::ClearProcessEndpoint { pid, process } => {
+                self.route_process(pid, process, None);
             }
-            CoreCommand::ClearProcessEndpoint { pid } => self.route_process(pid, None),
         }
     }
 }
@@ -971,6 +1040,10 @@ impl IAudioSessionNotification_Impl for SessionNotifier_Impl {
 /// One hooked session. Owns the COM pointers for that session and keeps its
 /// event sink alive; created, used and dropped on the core thread only.
 struct SessionHandle {
+    /// The process that owns the session and the key it was resolved to,
+    /// checked before a route is written for the pid.
+    pid: u32,
+    process: ProcessKey,
     control: IAudioSessionControl2,
     volume: ISimpleAudioVolume,
     /// Keeps the `#[implement]` object alive while it is registered.
@@ -978,6 +1051,14 @@ struct SessionHandle {
 }
 
 impl SessionHandle {
+    /// Whether the session has expired. A state that cannot be read counts
+    /// as expired, so a doubtful session is never routed.
+    fn is_expired(&self) -> bool {
+        // SAFETY: runs on the audio core thread that owns `self.control`;
+        // `GetState` writes into a stack slot owned by the wrapper.
+        unsafe { self.control.GetState() }.map_or(true, |state| state == AudioSessionStateExpired)
+    }
+
     fn read_volume(&self) -> ComResult<(f32, bool)> {
         // SAFETY: runs on the audio core thread that owns `self.volume`; both
         // calls only write into stack slots owned by the wrapper.
@@ -1226,6 +1307,8 @@ fn hook_session(
         .map_err(|e| session_error(format!("RegisterAudioSessionNotification failed: {e}")))?;
 
     let handle = SessionHandle {
+        pid,
+        process: process.clone(),
         control,
         volume,
         sink,
@@ -1483,6 +1566,15 @@ fn endpoint_id_from_pcwstr(raw: &PCWSTR) -> Option<EndpointId> {
             None
         }
     }
+}
+
+/// Whether `device` is active right now. A state that cannot be read counts
+/// as not active.
+fn device_is_active(device: &IMMDevice) -> bool {
+    // SAFETY: `device` is a live interface pointer owned by the caller on the
+    // audio core thread; `GetState` writes into a stack slot owned by the
+    // wrapper.
+    unsafe { device.GetState() }.is_ok_and(|state| state == DEVICE_STATE_ACTIVE)
 }
 
 fn endpoint_view(device: &IMMDevice) -> Result<EndpointView, CoreError> {
