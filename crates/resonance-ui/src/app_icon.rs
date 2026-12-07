@@ -21,10 +21,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
-use crossbeam_channel::{Receiver, Sender};
-use resonance_core::messages::ProcessKey;
+use crossbeam_channel::{Receiver, Sender, TrySendError};
+use resonance_core::messages::SessionInstanceId;
 
 use crate::{wake, Waker};
 
@@ -118,9 +118,16 @@ fn sized_key(key: &str, size: u32) -> String {
     format!("{size}:{key}")
 }
 
-/// One session the loader is asked about. The process key is part of it so
-/// a pid that Windows hands to a different program is looked up afresh.
-type Session = (u32, ProcessKey);
+/// One audio session the loader is asked about: its process id, used for the
+/// lookup, and its session instance id, which is what identifies it. A pid
+/// that Windows hands to another program comes with a new session, so it is
+/// looked up afresh whatever that program is called.
+type Session = (u32, SessionInstanceId);
+
+/// How many requests may wait for the worker. While a stalled shell icon
+/// provider holds it up, further requests are not queued behind it but asked
+/// again on a later frame, so reopening the panel cannot pile them up.
+const QUEUE_LIMIT: usize = 64;
 
 struct Request {
     session: Session,
@@ -130,8 +137,8 @@ struct Request {
     /// Cleared when the loader that asked is dropped, so a closed panel's
     /// queued requests are skipped instead of extracted.
     alive: Arc<AtomicBool>,
-    /// Sized keys the asking loader already holds a texture for, shared with
-    /// the worker so it can skip extracting them again.
+    /// Sized keys the asking loader holds a texture for, so the worker can
+    /// skip extracting them again. Only the loader writes it.
     known: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -140,8 +147,7 @@ struct Loaded {
     size: u32,
     /// What the session resolved to, if it could be read.
     key: Option<String>,
-    /// Pixels, the first time a key is extracted at a size. Later sessions of
-    /// the same program come back with only the key.
+    /// Pixels, unless the loader already held a texture for the key.
     pixels: Option<IconPixels>,
 }
 
@@ -151,26 +157,43 @@ enum Slot {
     Missing,
 }
 
+/// The queue of the one icon worker of the process, once it runs.
+static WORKER: Mutex<Option<Sender<Request>>> = Mutex::new(None);
+
 /// The one icon worker of the process, started on first use.
 ///
 /// One thread serves every overlay window in turn: a shell icon provider that
 /// stalls can hold up icons, but it cannot make each reopened panel start
-/// another thread behind it.
-fn worker() -> Option<&'static Sender<Request>> {
-    static WORKER: OnceLock<Option<Sender<Request>>> = OnceLock::new();
-    WORKER
-        .get_or_init(|| {
-            let (request_tx, request_rx) = crossbeam_channel::unbounded::<Request>();
-            std::thread::Builder::new()
-                .name("resonance-icons".into())
-                .spawn(move || run_worker(request_rx))
-                .map_err(|_| {
-                    tracing::warn!("could not start the icon worker; rows will show initials")
-                })
-                .ok()
-                .map(|_| request_tx)
-        })
-        .as_ref()
+/// another thread behind it. A failed start is not remembered, so a later
+/// request tries again.
+fn worker() -> Option<Sender<Request>> {
+    ensure_worker(&WORKER, || {
+        let (request_tx, request_rx) = crossbeam_channel::bounded::<Request>(QUEUE_LIMIT);
+        std::thread::Builder::new()
+            .name("resonance-icons".into())
+            .spawn(move || run_worker(request_rx))
+            .map_err(|_| tracing::warn!("could not start the icon worker; rows show initials"))
+            .ok()
+            .map(|_| request_tx)
+    })
+}
+
+/// The sender in `slot`, starting a worker with `start` when there is none.
+fn ensure_worker(
+    slot: &Mutex<Option<Sender<Request>>>,
+    start: impl FnOnce() -> Option<Sender<Request>>,
+) -> Option<Sender<Request>> {
+    let mut slot = crate::app::lock(slot);
+    if slot.is_none() {
+        *slot = start();
+    }
+    slot.clone()
+}
+
+/// Forgets the worker, so the next request starts a new one. Its queue is
+/// only ever disconnected if it has ended.
+fn forget_worker() {
+    *crate::app::lock(&WORKER) = None;
 }
 
 /// Asks for icons and holds the textures they became, for one overlay window.
@@ -185,6 +208,9 @@ pub(crate) struct IconLoader {
     /// Edge length in physical pixels the textures were extracted at. A change
     /// of display scale starts the cache over at the new size.
     size: u32,
+    /// Snapshot revision the cache was last trimmed against; the set of live
+    /// sessions only changes with a new snapshot.
+    trimmed_revision: Option<u64>,
 }
 
 impl IconLoader {
@@ -201,7 +227,13 @@ impl IconLoader {
             sessions: HashMap::new(),
             textures: HashMap::new(),
             size: 0,
+            trimmed_revision: None,
         }
+    }
+
+    /// The snapshot revision the cache was last trimmed against.
+    pub(crate) fn trimmed_revision(&self) -> Option<u64> {
+        self.trimmed_revision
     }
 
     /// Folds in whatever the worker finished since the last frame.
@@ -217,12 +249,14 @@ impl IconLoader {
         if loaded.size != self.size {
             return;
         }
-        // The session ended while its icon was being extracted.
+        // The session ended while its icon was being extracted. Nothing is
+        // recorded for it, so a later session of the same program extracts
+        // the icon again rather than being told it is already held.
         if !self.sessions.contains_key(&loaded.session) {
             return;
         }
 
-        let slot = match (loaded.key, loaded.pixels) {
+        match (loaded.key, loaded.pixels) {
             (Some(key), Some(pixels)) => {
                 let image = egui::ColorImage::from_rgba_unmultiplied(
                     [pixels.width as usize, pixels.height as usize],
@@ -234,23 +268,43 @@ impl IconLoader {
                     egui::TextureOptions::LINEAR,
                 );
                 self.textures.insert(key.clone(), texture);
-                Slot::Key(key)
+                crate::app::lock(&self.known).insert(sized_key(&key, self.size));
+                self.sessions.insert(loaded.session, Slot::Key(key));
             }
-            // Another session of the same program already brought the icon;
-            // if that texture has been dropped since, this one shows an
-            // initial until it is asked for again.
-            (Some(key), None) => Slot::Key(key),
-            (None, _) => Slot::Missing,
-        };
-        self.sessions.insert(loaded.session, slot);
+            // Another session of the same program brought the icon.
+            (Some(key), None) if self.textures.contains_key(&key) => {
+                self.sessions.insert(loaded.session, Slot::Key(key));
+            }
+            // Answered "already held", but the texture went in the meantime:
+            // forget both, so the next frame extracts it again.
+            (Some(key), None) => {
+                crate::app::lock(&self.known).remove(&sized_key(&key, self.size));
+                self.sessions.remove(&loaded.session);
+            }
+            (None, _) => {
+                self.sessions.insert(loaded.session, Slot::Missing);
+            }
+        }
     }
 
     /// Drops everything that belongs to sessions no longer live, so the
     /// textures held stay bounded by what the panel can currently show.
-    pub(crate) fn retain<'a>(&mut self, live: impl IntoIterator<Item = (u32, &'a ProcessKey)>) {
-        let live: HashSet<(u32, &ProcessKey)> = live.into_iter().collect();
+    ///
+    /// The live set only changes with a new snapshot, so this does nothing
+    /// for a revision it has already trimmed against.
+    pub(crate) fn retain<'a>(
+        &mut self,
+        revision: u64,
+        live: impl IntoIterator<Item = (u32, &'a SessionInstanceId)>,
+    ) {
+        if self.trimmed_revision == Some(revision) {
+            return;
+        }
+        self.trimmed_revision = Some(revision);
+
+        let live: HashSet<(u32, &SessionInstanceId)> = live.into_iter().collect();
         self.sessions
-            .retain(|(pid, process), _| live.contains(&(*pid, process)));
+            .retain(|(pid, instance), _| live.contains(&(*pid, instance)));
 
         let used: HashSet<&String> = self
             .sessions
@@ -266,22 +320,12 @@ impl IconLoader {
             .filter(|key| !used.contains(key))
             .cloned()
             .collect();
-        {
-            let mut known = crate::app::lock(&self.known);
-            for key in dropped {
-                self.textures.remove(&key);
-                known.remove(&sized_key(&key, self.size));
-            }
-        }
 
-        // A session whose program's texture is not held (dropped above, or
-        // answered "already extracted" after it was dropped) is forgotten, so
-        // the next frame asks for it again.
-        let textures = &self.textures;
-        self.sessions.retain(|_, slot| match slot {
-            Slot::Key(key) => textures.contains_key(key),
-            Slot::Pending | Slot::Missing => true,
-        });
+        let mut known = crate::app::lock(&self.known);
+        for key in dropped {
+            self.textures.remove(&key);
+            known.remove(&sized_key(&key, self.size));
+        }
     }
 
     /// The icon for a session's process, asking for it if it has not been
@@ -290,7 +334,7 @@ impl IconLoader {
     pub(crate) fn icon(
         &mut self,
         pid: u32,
-        process: &ProcessKey,
+        instance: &SessionInstanceId,
         pixels_per_point: f32,
         points: f32,
     ) -> Option<egui::TextureId> {
@@ -307,25 +351,32 @@ impl IconLoader {
             crate::app::lock(&self.known).clear();
         }
 
-        let session = (pid, process.clone());
+        let session = (pid, instance.clone());
         match self.sessions.get(&session) {
             Some(Slot::Key(key)) => self.textures.get(key).map(egui::TextureHandle::id),
             Some(Slot::Pending | Slot::Missing) => None,
             None => {
-                let sent = worker().is_some_and(|worker| {
-                    worker
-                        .send(Request {
-                            session: session.clone(),
-                            size,
-                            reply: self.reply_tx.clone(),
-                            waker: self.waker.clone(),
-                            alive: Arc::clone(&self.alive),
-                            known: Arc::clone(&self.known),
-                        })
-                        .is_ok()
-                });
-                let slot = if sent { Slot::Pending } else { Slot::Missing };
-                self.sessions.insert(session, slot);
+                let Some(worker) = worker() else {
+                    self.sessions.insert(session, Slot::Missing);
+                    return None;
+                };
+                let request = Request {
+                    session: session.clone(),
+                    size,
+                    reply: self.reply_tx.clone(),
+                    waker: self.waker.clone(),
+                    alive: Arc::clone(&self.alive),
+                    known: Arc::clone(&self.known),
+                };
+                match worker.try_send(request) {
+                    Ok(()) => {
+                        self.sessions.insert(session, Slot::Pending);
+                    }
+                    // The worker is busy; nothing is recorded, so a later
+                    // frame asks again.
+                    Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Disconnected(_)) => forget_worker(),
+                }
                 None
             }
         }
@@ -338,7 +389,7 @@ impl Drop for IconLoader {
     }
 }
 
-/// Serves requests for the rest of the process's life, one at a time.
+/// Serves requests until its queue is dropped, one at a time.
 fn run_worker(requests: Receiver<Request>) {
     let _com = platform::ComApartment::enter();
 
@@ -366,11 +417,10 @@ fn run_worker(requests: Receiver<Request>) {
 
         if let Some(identity) = identity {
             let key = cache_key(&identity.path, identity.app_user_model_id.as_deref());
-            let sized = sized_key(&key, size);
-            if crate::app::lock(&known).contains(&sized) {
+            let held = crate::app::lock(&known).contains(&sized_key(&key, size));
+            if held {
                 loaded.key = Some(key);
             } else if let Some(pixels) = platform::extract(&identity, size) {
-                crate::app::lock(&known).insert(sized);
                 loaded.key = Some(key);
                 loaded.pixels = Some(pixels);
             }
@@ -718,8 +768,8 @@ mod tests {
         loader
     }
 
-    fn pending(loader: &mut IconLoader, pid: u32, process: &str) -> Session {
-        let session = (pid, ProcessKey::from(process));
+    fn pending(loader: &mut IconLoader, pid: u32, instance: &str) -> Session {
+        let session = (pid, SessionInstanceId::from(instance));
         loader.sessions.insert(session.clone(), Slot::Pending);
         session
     }
@@ -731,6 +781,10 @@ mod tests {
             key: Some(key.to_owned()),
             pixels: with_pixels.then(pixels),
         }
+    }
+
+    fn known(loader: &IconLoader, key: &str) -> bool {
+        crate::app::lock(&loader.known).contains(&sized_key(key, loader.size))
     }
 
     #[test]
@@ -749,44 +803,92 @@ mod tests {
     fn textures_of_ended_sessions_are_released() {
         let ctx = egui::Context::default();
         let mut loader = loader_at(20);
-        let player = pending(&mut loader, 10, "player.exe");
-        let browser = pending(&mut loader, 11, "browser.exe");
+        let player = pending(&mut loader, 10, "s-player");
+        let browser = pending(&mut loader, 11, "s-browser");
         loader.accept(&ctx, loaded(&player, 20, "exe:player", true));
         loader.accept(&ctx, loaded(&browser, 20, "exe:browser", true));
-        crate::app::lock(&loader.known).insert(sized_key("exe:player", 20));
         assert_eq!(loader.textures.len(), 2);
+        assert!(known(&loader, "exe:player"));
 
         // Only the browser is still playing.
-        let browser_key = ProcessKey::from("browser.exe");
-        loader.retain([(11, &browser_key)]);
+        let still = SessionInstanceId::from("s-browser");
+        loader.retain(2, [(11, &still)]);
 
         assert_eq!(loader.textures.len(), 1);
         assert!(loader.textures.contains_key("exe:browser"));
-        assert!(!crate::app::lock(&loader.known).contains(&sized_key("exe:player", 20)));
+        assert!(!known(&loader, "exe:player"));
     }
 
     #[test]
-    fn a_reused_pid_is_looked_up_again() {
+    fn trimming_is_skipped_while_the_revision_is_unchanged() {
         let ctx = egui::Context::default();
         let mut loader = loader_at(20);
-        let old = pending(&mut loader, 42, "player.exe");
+        let player = pending(&mut loader, 10, "s-player");
+        loader.accept(&ctx, loaded(&player, 20, "exe:player", true));
+
+        let live = SessionInstanceId::from("s-player");
+        loader.retain(5, [(10, &live)]);
+        // Same revision, even with a different list: nothing is rebuilt.
+        loader.retain(5, std::iter::empty());
+        assert_eq!(loader.textures.len(), 1);
+
+        loader.retain(6, std::iter::empty());
+        assert!(loader.textures.is_empty());
+    }
+
+    #[test]
+    fn an_icon_finished_after_its_session_ended_is_extracted_again_later() {
+        let ctx = egui::Context::default();
+        let mut loader = loader_at(20);
+        let first = pending(&mut loader, 10, "s-first");
+        // The session ends while the worker is extracting.
+        loader.retain(1, std::iter::empty());
+        loader.accept(&ctx, loaded(&first, 20, "exe:player", true));
+
+        // Nothing was recorded, so the next session of the program is not
+        // told the icon is already held.
+        assert!(loader.textures.is_empty());
+        assert!(!known(&loader, "exe:player"));
+    }
+
+    #[test]
+    fn a_held_answer_without_a_texture_is_asked_for_again() {
+        let ctx = egui::Context::default();
+        let mut loader = loader_at(20);
+        let session = pending(&mut loader, 5, "s-player");
+        crate::app::lock(&loader.known).insert(sized_key("exe:player", 20));
+
+        // The worker answered "already held", but no texture is.
+        loader.accept(&ctx, loaded(&session, 20, "exe:player", false));
+
+        assert!(
+            !loader.sessions.contains_key(&session),
+            "asked again next frame"
+        );
+        assert!(
+            !known(&loader, "exe:player"),
+            "and extracted, not answered from the set"
+        );
+    }
+
+    #[test]
+    fn a_reused_pid_is_a_new_session() {
+        let ctx = egui::Context::default();
+        let mut loader = loader_at(20);
+        let old = pending(&mut loader, 42, "s-old");
         loader.accept(&ctx, loaded(&old, 20, "exe:player", true));
 
-        // The same pid now belongs to a different program: it is a different
-        // session, with no icon yet.
-        let reused = (42, ProcessKey::from("editor.exe"));
+        // The same pid, for a new audio session — even of a program with the
+        // same file name — is looked up afresh.
+        let reused = (42, SessionInstanceId::from("s-new"));
         assert!(!loader.sessions.contains_key(&reused));
-        assert!(matches!(
-            loader.sessions.get(&old),
-            Some(Slot::Key(key)) if key == "exe:player"
-        ));
     }
 
     #[test]
     fn results_extracted_at_an_old_scale_are_ignored() {
         let ctx = egui::Context::default();
         let mut loader = loader_at(30);
-        let session = pending(&mut loader, 7, "player.exe");
+        let session = pending(&mut loader, 7, "s-player");
 
         loader.accept(&ctx, loaded(&session, 20, "exe:player", true));
         assert!(loader.textures.is_empty());
@@ -797,19 +899,14 @@ mod tests {
     }
 
     #[test]
-    fn a_key_whose_texture_was_dropped_is_asked_for_again() {
-        let ctx = egui::Context::default();
-        let mut loader = loader_at(20);
-        let session = pending(&mut loader, 5, "player.exe");
-        // The worker answered "already extracted", but no texture is held.
-        loader.accept(&ctx, loaded(&session, 20, "exe:player", false));
+    fn a_failed_worker_start_is_tried_again() {
+        let slot: Mutex<Option<Sender<Request>>> = Mutex::new(None);
+        assert!(ensure_worker(&slot, || None).is_none());
 
-        let key = ProcessKey::from("player.exe");
-        loader.retain([(5, &key)]);
-        assert!(
-            !loader.sessions.contains_key(&session),
-            "the slot is cleared so the next frame asks again"
-        );
+        let (tx, _rx) = crossbeam_channel::bounded::<Request>(1);
+        assert!(ensure_worker(&slot, || Some(tx)).is_some());
+        // Once running, it is not started again.
+        assert!(ensure_worker(&slot, || panic!("started twice")).is_some());
     }
 
     /// Builds a real icon handle from known pixels and reads it back through
