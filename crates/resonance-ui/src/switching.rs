@@ -256,6 +256,7 @@ mod tests {
             endpoints: endpoints.into(),
             default_endpoint: Some(Arc::from(default)),
             role_defaults: all_roles(Some(default)),
+            role_sequence: 0,
             switch_roles: RoleSet::all(),
             live_sessions: Arc::from(Vec::new()),
             saved: Arc::from(Vec::new()),
