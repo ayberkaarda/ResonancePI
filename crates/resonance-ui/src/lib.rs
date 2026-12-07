@@ -569,3 +569,20 @@ fn spawn_snapshot_bridge(
         tracing::error!("could not start the snapshot bridge; the overlay will not update");
     }
 }
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use resonance_core::messages::RoleDefaults;
+    use std::sync::Arc;
+
+    /// Every role on `default`, the way Windows reports a device that was
+    /// made the default for all of them.
+    pub(crate) fn all_roles(default: Option<&str>) -> RoleDefaults {
+        let id = default.map(Arc::from);
+        RoleDefaults {
+            console: id.clone(),
+            multimedia: id.clone(),
+            communications: id,
+        }
+    }
+}

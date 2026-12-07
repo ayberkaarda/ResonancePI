@@ -692,6 +692,7 @@ extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::all_roles;
     use crate::theme::{preset_palette, resolve_palette, AccentId, ThemeId, Variant};
     use resonance_core::messages::{EndpointState, EndpointView};
 
@@ -877,6 +878,7 @@ mod tests {
             id: Arc::from(id),
             friendly_name: Arc::from(name),
             state,
+            flow: resonance_core::messages::DataFlow::Render,
         }
     }
 
@@ -891,6 +893,8 @@ mod tests {
             endpoints: present.into(),
             known_endpoints: known.into(),
             default_endpoint: default.map(Arc::from),
+            role_defaults: all_roles(default),
+            switch_roles: resonance_core::messages::RoleSet::all(),
             live_sessions: Arc::from(Vec::new()),
             saved: Arc::from(Vec::new()),
             switching_available: true,
