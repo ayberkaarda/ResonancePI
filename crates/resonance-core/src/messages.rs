@@ -407,8 +407,9 @@ pub struct EndpointView {
     pub id: EndpointId,
     pub friendly_name: Arc<str>,
     pub state: EndpointState,
-    /// Playback or recording. Only playback endpoints are ever switched to.
-    pub flow: DataFlow,
+    /// Playback or recording, or `None` when the device would not say. Only
+    /// an endpoint known to be for playback is ever switched or cycled to.
+    pub flow: Option<DataFlow>,
 }
 
 #[derive(Debug, Clone)]
@@ -441,7 +442,7 @@ pub enum AudioEvent {
     EndpointStateChanged {
         id: EndpointId,
         state: EndpointState,
-        flow: DataFlow,
+        flow: Option<DataFlow>,
     },
     /// An endpoint appeared. `friendly_name` is the display name read from
     /// the device itself, so a consumer never has to invent one: an endpoint
@@ -450,7 +451,7 @@ pub enum AudioEvent {
     EndpointAdded {
         id: EndpointId,
         friendly_name: Arc<str>,
-        flow: DataFlow,
+        flow: Option<DataFlow>,
     },
     EndpointRemoved(EndpointId),
     SessionCreated {
@@ -565,7 +566,7 @@ impl EndpointView {
     /// Whether this is a playback endpoint that is connected and enabled:
     /// the only kind a switch may target.
     pub fn can_play(&self) -> bool {
-        self.flow == DataFlow::Render && self.state == EndpointState::Active
+        self.flow == Some(DataFlow::Render) && self.state == EndpointState::Active
     }
 }
 
@@ -605,17 +606,41 @@ impl Snapshot {
             .map(|endpoint| endpoint.friendly_name.clone())
     }
 
-    /// The device the "next device" shortcut moves to: the first present one
-    /// after the default, in the order the panel lists its tabs, wrapping
-    /// around. With no default (or a default that is not listed) it is the
-    /// first present device; with the default the only present device, it is
-    /// the default itself. `None` when no device is present at all.
+    /// The device that holds the roles a switch changes: the default for the
+    /// first configured role Windows has reported, multimedia first. With no
+    /// role configured, the multimedia default. This is where "next device"
+    /// moves on from, whichever roles are configured.
+    pub fn switch_holder(&self) -> Option<&EndpointId> {
+        let roles = self.switch_roles;
+        [
+            (roles.multimedia, Role::Multimedia),
+            (roles.console, Role::Console),
+            (roles.communications, Role::Communications),
+        ]
+        .into_iter()
+        .filter(|(selected, _)| *selected)
+        .find_map(|(_, role)| self.role_defaults.get(role))
+        .or(self.default_endpoint.as_ref())
+    }
+
+    /// The device the "next device" shortcut moves to from the default. See
+    /// [`Snapshot::cycle_target_from`].
     pub fn cycle_target(&self) -> Option<&EndpointView> {
+        self.cycle_target_from(self.default_endpoint.as_ref())
+    }
+
+    /// The device the "next device" shortcut moves to from `current`: the
+    /// first present playback device after it, in the order the panel lists
+    /// its tabs, wrapping around. With no `current` (or one that is not
+    /// listed) it is the first present device; with `current` the only
+    /// present device, it is `current` itself. `None` when no device is
+    /// present at all.
+    pub fn cycle_target_from(&self, current: Option<&EndpointId>) -> Option<&EndpointView> {
         let present = |endpoint: &&EndpointView| endpoint.can_play();
-        let start = self.default_endpoint.as_ref().and_then(|default| {
+        let start = current.and_then(|current| {
             self.endpoints
                 .iter()
-                .position(|endpoint| &endpoint.id == default)
+                .position(|endpoint| &endpoint.id == current)
         });
         match start {
             Some(start) => self
@@ -787,13 +812,13 @@ mod tests {
             id: Arc::from(id),
             friendly_name: Arc::from(id.to_uppercase()),
             state,
-            flow: DataFlow::Render,
+            flow: Some(DataFlow::Render),
         }
     }
 
     fn microphone(id: &str) -> EndpointView {
         EndpointView {
-            flow: DataFlow::Capture,
+            flow: Some(DataFlow::Capture),
             ..endpoint(id, EndpointState::Active)
         }
     }
@@ -861,6 +886,49 @@ mod tests {
 
         let snap = snapshot(vec![microphone("m")], None);
         assert_eq!(target(&snap), None);
+
+        // A device whose flow could not be read is never taken for playback.
+        let unknown = EndpointView {
+            flow: None,
+            ..endpoint("u", EndpointState::Active)
+        };
+        let snap = snapshot(
+            vec![endpoint("a", EndpointState::Active), unknown],
+            Some("a"),
+        );
+        assert_eq!(target(&snap), Some("a"));
+        assert!(!snap.is_present(&Arc::from("u")));
+    }
+
+    /// With only communications configured, the cycle moves on from where
+    /// calls are, not from the multimedia default.
+    #[test]
+    fn cycling_moves_on_from_the_device_holding_the_configured_roles() {
+        let active = EndpointState::Active;
+        let mut snap = snapshot(
+            vec![
+                endpoint("a", active),
+                endpoint("b", active),
+                endpoint("c", active),
+            ],
+            Some("a"),
+        );
+        snap.role_defaults
+            .set(Role::Multimedia, Some(Arc::from("a")));
+        snap.role_defaults
+            .set(Role::Communications, Some(Arc::from("b")));
+        snap.switch_roles = RoleSet {
+            console: false,
+            multimedia: false,
+            communications: true,
+        };
+
+        assert_eq!(snap.switch_holder().map(|id| &**id), Some("b"));
+        let next = snap.cycle_target_from(snap.switch_holder());
+        assert_eq!(next.map(|endpoint| &*endpoint.id), Some("c"));
+
+        snap.switch_roles = RoleSet::all();
+        assert_eq!(snap.switch_holder().map(|id| &**id), Some("a"));
     }
 
     #[test]
