@@ -619,17 +619,24 @@ impl AudioCore {
             })
             .unwrap_or_else(|| id.clone());
         let flow = device.as_ref().and_then(device_flow);
-        debug!(%id, %friendly_name, ?flow, "endpoint added");
+        // A device that is gone again, or whose state cannot be read, is not
+        // taken for one that is connected.
+        let state = device
+            .as_ref()
+            .and_then(device_state)
+            .unwrap_or(EndpointState::NotPresent);
+        debug!(%id, %friendly_name, ?flow, ?state, "endpoint added");
         self.emit(AudioEvent::EndpointAdded {
             id: id.clone(),
             friendly_name,
             flow,
+            state,
         });
         // Announced first, so the sessions the hook finds arrive after the
         // endpoint they play on. A device whose flow is unknown is not
         // hooked: its sessions could not be told apart from the others.
         if let Some(device) = device {
-            if flow.is_some() && device_is_active(&device) {
+            if flow.is_some() && state == EndpointState::Active {
                 self.hook_endpoint(&device, &id);
             }
         }
@@ -1741,13 +1748,12 @@ fn endpoint_id_from_pcwstr(raw: &PCWSTR) -> Option<EndpointId> {
     }
 }
 
-/// Whether `device` is active right now. A state that cannot be read counts
-/// as not active.
-fn device_is_active(device: &IMMDevice) -> bool {
+/// `device`'s state right now, if it can be read.
+fn device_state(device: &IMMDevice) -> Option<EndpointState> {
     // SAFETY: `device` is a live interface pointer owned by the caller on the
     // audio core thread; `GetState` writes into a stack slot owned by the
     // wrapper.
-    unsafe { device.GetState() }.is_ok_and(|state| state == DEVICE_STATE_ACTIVE)
+    unsafe { device.GetState() }.ok().and_then(endpoint_state)
 }
 
 /// Describes an endpoint listed as one of `listed_as`.

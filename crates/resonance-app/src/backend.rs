@@ -346,6 +346,7 @@ fn seed_startup_state(
             id: endpoint.id.clone(),
             friendly_name: endpoint.friendly_name.clone(),
             flow: endpoint.flow,
+            state: endpoint.state,
         });
         apply_dispatches(state, dispatches, cmd_tx);
     }
@@ -695,8 +696,9 @@ fn log_audio_event(event: &AudioEvent) {
             id,
             friendly_name,
             flow,
+            state,
         } => {
-            debug!(%id, %friendly_name, ?flow, "EndpointAdded");
+            debug!(%id, %friendly_name, ?flow, ?state, "EndpointAdded");
         }
         AudioEvent::EndpointRemoved(id) => debug!(%id, "EndpointRemoved"),
         AudioEvent::SessionCreated { endpoint, session } => {

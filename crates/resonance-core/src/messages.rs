@@ -467,10 +467,15 @@ pub enum AudioEvent {
     /// the device itself, so a consumer never has to invent one: an endpoint
     /// seen for the first time still gets a readable label rather than its
     /// id. Windows reports recording devices here too; `flow` says which.
+    ///
+    /// Windows announces a device when it is installed or paired, connected
+    /// or not; `state` says which, and a device that is not active has not
+    /// arrived in any sense a user would mean.
     EndpointAdded {
         id: EndpointId,
         friendly_name: Arc<str>,
         flow: Option<DataFlow>,
+        state: EndpointState,
     },
     EndpointRemoved(EndpointId),
     SessionCreated {
