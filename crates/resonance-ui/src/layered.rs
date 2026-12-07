@@ -10,10 +10,11 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GdiFlush,
-    GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
-    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, FW_NORMAL, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA,
+    AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_END_ELLIPSIS,
+    DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FONT_WEIGHT, FW_NORMAL, HDC, HFONT, HGDIOBJ,
+    OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, UpdateLayeredWindow, SPI_GETWORKAREA,
@@ -58,6 +59,8 @@ pub(crate) struct TextRun {
     pub(crate) colour: COLORREF,
     /// Character height in pixels.
     pub(crate) size: i32,
+    /// `FW_NORMAL`, `FW_SEMIBOLD` and so on.
+    pub(crate) weight: i32,
     pub(crate) format: DRAW_TEXT_FORMAT,
 }
 
@@ -68,8 +71,14 @@ impl TextRun {
             text: text.encode_utf16().collect(),
             colour: colourref(colour),
             size: size.round() as i32,
+            weight: FW_NORMAL.0 as i32,
             format: DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
         }
+    }
+
+    pub(crate) fn with_weight(mut self, weight: FONT_WEIGHT) -> Self {
+        self.weight = weight.0 as i32;
+        self
     }
 
     pub(crate) fn with_format(mut self, format: DRAW_TEXT_FORMAT) -> Self {
@@ -124,6 +133,99 @@ pub(crate) fn paint(hwnd: HWND, frame: &Frame) -> Result<(), String> {
 }
 
 fn paint_into(hwnd: HWND, screen_dc: HDC, frame: &Frame) -> Result<(), String> {
+    let width = frame.canvas.width;
+    let height = frame.canvas.height;
+    with_surface(screen_dc, frame, |memory_dc, _| {
+        let blend = blend(0xFF);
+        let size = SIZE {
+            cx: width as i32,
+            cy: height as i32,
+        };
+        let destination = POINT {
+            x: frame.position.0,
+            y: frame.position.1,
+        };
+        let source = POINT { x: 0, y: 0 };
+
+        // SAFETY: Every pointer passed in refers to a local that outlives the
+        // call. The source context holds the frame's bitmap, and the colour
+        // key is unused because the blend is per-pixel alpha.
+        unsafe {
+            UpdateLayeredWindow(
+                hwnd,
+                Some(screen_dc),
+                Some(&destination),
+                Some(&size),
+                Some(memory_dc),
+                Some(&source),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+        }
+        .map_err(|e| e.to_string())
+    })?
+}
+
+/// The blend a layered window is pushed with: per-pixel alpha, scaled by
+/// `opacity` on top.
+fn blend(opacity: u8) -> BLENDFUNCTION {
+    BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: opacity,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    }
+}
+
+/// Fades the picture a layered window already holds, without sending it
+/// again: `opacity` scales every pixel's own alpha.
+pub(crate) fn set_opacity(hwnd: HWND, opacity: u8) -> Result<(), String> {
+    let blend = blend(opacity);
+    // SAFETY: Without a source context the call keeps the window's picture,
+    // position and size, and only applies the blend, which is a local that
+    // outlives the call.
+    unsafe {
+        UpdateLayeredWindow(
+            hwnd,
+            None,
+            None,
+            None,
+            None,
+            None,
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        )
+    }
+    .map_err(|e| e.to_string())
+}
+
+/// Composes `frame` into a fresh off-screen bitmap — its pixels, then its
+/// text — and returns the premultiplied BGRA rows, top down. What
+/// [`paint`] would push, without a window to push it to.
+#[cfg(test)]
+pub(crate) fn render_offscreen(frame: &Frame) -> Result<Vec<u8>, String> {
+    // SAFETY: As in `paint`: a screen context used only as the format
+    // reference, released below.
+    let screen_dc = unsafe { GetDC(None) };
+    if screen_dc.is_invalid() {
+        return Err("could not obtain a screen device context".to_owned());
+    }
+    let result = with_surface(screen_dc, frame, |_, pixels| pixels.to_vec());
+    // SAFETY: Releasing the context obtained above, on the thread that
+    // obtained it.
+    unsafe { ReleaseDC(None, screen_dc) };
+    result
+}
+
+/// Builds the frame's bitmap in a memory context, draws its text, restores
+/// its alpha, and hands both to `use_surface` before releasing them.
+fn with_surface<R>(
+    screen_dc: HDC,
+    frame: &Frame,
+    use_surface: impl FnOnce(HDC, &[u8]) -> R,
+) -> Result<R, String> {
     let width = frame.canvas.width;
     let height = frame.canvas.height;
     let pixels = premultiplied_bgra(&frame.canvas.pixels);
@@ -205,41 +307,7 @@ fn paint_into(hwnd: HWND, screen_dc: HDC, frame: &Frame) -> Result<(), String> {
     let dib = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), expected) };
     restore_alpha(dib, &alpha_mask);
 
-    let blend = BLENDFUNCTION {
-        BlendOp: AC_SRC_OVER as u8,
-        BlendFlags: 0,
-        // The per-pixel alpha carries the whole shape; nothing further is
-        // applied on top of it.
-        SourceConstantAlpha: 0xFF,
-        AlphaFormat: AC_SRC_ALPHA as u8,
-    };
-
-    let size = SIZE {
-        cx: width as i32,
-        cy: height as i32,
-    };
-    let destination = POINT {
-        x: frame.position.0,
-        y: frame.position.1,
-    };
-    let source = POINT { x: 0, y: 0 };
-
-    // SAFETY: Every pointer passed in refers to a local that outlives the
-    // call. The source context holds the bitmap selected above, and the colour
-    // key is unused because the blend is per-pixel alpha.
-    let updated = unsafe {
-        UpdateLayeredWindow(
-            hwnd,
-            Some(screen_dc),
-            Some(&destination),
-            Some(&size),
-            Some(memory_dc),
-            Some(&source),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        )
-    };
+    let result = use_surface(memory_dc, dib);
 
     // SAFETY: Putting the original object back before deleting ours, then
     // deleting the bitmap and the context in that order. Both handles were
@@ -250,7 +318,7 @@ fn paint_into(hwnd: HWND, screen_dc: HDC, frame: &Frame) -> Result<(), String> {
         let _ = DeleteDC(memory_dc);
     }
 
-    updated.map_err(|e| e.to_string())
+    Ok(result)
 }
 
 /// The face layered windows draw their text in: Segoe UI Variable where Windows
@@ -273,7 +341,7 @@ pub(crate) fn font_face() -> PCWSTR {
     }
 }
 
-pub(crate) fn create_font(size: i32, face: PCWSTR) -> HFONT {
+pub(crate) fn create_font(size: i32, weight: i32, face: PCWSTR) -> HFONT {
     // Grayscale antialiasing rather than subpixel: the panel is composed off
     // screen, so there is no known subpixel geometry to match. A negative
     // height asks for a character height rather than a cell height.
@@ -285,7 +353,7 @@ pub(crate) fn create_font(size: i32, face: PCWSTR) -> HFONT {
             0,
             0,
             0,
-            FW_NORMAL.0 as i32,
+            weight,
             0,
             0,
             0,
@@ -297,6 +365,40 @@ pub(crate) fn create_font(size: i32, face: PCWSTR) -> HFONT {
             face,
         )
     }
+}
+
+/// How wide `text` is, in pixels, drawn at `size` and `weight` in the face
+/// [`font_face`] picks. `None` if GDI cannot say.
+pub(crate) fn measure_text(text: &str, size: f32, weight: FONT_WEIGHT) -> Option<i32> {
+    let font = create_font(size.round() as i32, weight.0 as i32, font_face());
+    if font.is_invalid() {
+        return None;
+    }
+    // SAFETY: A memory context compatible with the screen, used only to
+    // measure with the font created above and deleted below.
+    let dc = unsafe { CreateCompatibleDC(None) };
+    if dc.is_invalid() {
+        // SAFETY: Deleting the font created above, selected nowhere.
+        let _ = unsafe { DeleteObject(HGDIOBJ::from(font)) };
+        return None;
+    }
+
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let mut extent = SIZE::default();
+    // SAFETY: `dc` and `font` are live objects created above; the font is
+    // put back out of the context before either is deleted, and `wide` and
+    // `extent` are locals that outlive the call.
+    let measured = unsafe {
+        let previous = SelectObject(dc, HGDIOBJ::from(font));
+        let measured = GetTextExtentPoint32W(dc, &wide, &mut extent).as_bool();
+        if !previous.is_invalid() {
+            SelectObject(dc, previous);
+        }
+        let _ = DeleteDC(dc);
+        let _ = DeleteObject(HGDIOBJ::from(font));
+        measured
+    };
+    measured.then_some(extent.cx)
 }
 
 /// Records what a `SelectObject` call replaced, keeping the first successful
@@ -319,8 +421,9 @@ fn draw_texts(dc: HDC, texts: &[TextRun]) {
     }
 
     let face = font_face();
-    // A handful of sizes at most; each font is created once per frame.
-    let mut fonts: Vec<(i32, HFONT)> = Vec::new();
+    // A handful of sizes and weights at most; each font is created once per
+    // frame.
+    let mut fonts: Vec<((i32, i32), HFONT)> = Vec::new();
     let mut previous_font: Option<HGDIOBJ> = None;
 
     // SAFETY: `dc` is a live memory context owned by this thread; asking for
@@ -329,15 +432,16 @@ fn draw_texts(dc: HDC, texts: &[TextRun]) {
     unsafe { SetBkMode(dc, TRANSPARENT) };
 
     for run in texts {
-        let font = match fonts.iter().find(|(size, _)| *size == run.size) {
+        let key = (run.size, run.weight);
+        let font = match fonts.iter().find(|(cut, _)| *cut == key) {
             Some((_, font)) => *font,
             None => {
-                let font = create_font(run.size, face);
+                let font = create_font(run.size, run.weight, face);
                 if font.is_invalid() {
                     tracing::warn!("could not create a layered window's font; a label is skipped");
                     continue;
                 }
-                fonts.push((run.size, font));
+                fonts.push((key, font));
                 font
             }
         };
@@ -420,6 +524,39 @@ pub(crate) fn premultiplied_bgra(rgba: &[u8]) -> Vec<u8> {
 /// that a fully opaque pixel comes back unchanged.
 fn premultiply(channel: u8, alpha: u8) -> u8 {
     ((u32::from(channel) * u32::from(alpha) + 127) / 255) as u8
+}
+
+/// Writes a 24-bit BMP of `width` by `height`, asking `pixel` for each
+/// pixel's red, green and blue. For preview images a person looks at.
+#[cfg(test)]
+pub(crate) fn write_bmp(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    pixel: impl Fn(u32, u32) -> [u8; 3],
+) {
+    let row = (width * 3).div_ceil(4) * 4;
+    let size = 54 + row * height;
+    let mut out = Vec::with_capacity(size as usize);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(height as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&[0; 24]);
+    for y in (0..height).rev() {
+        let start = out.len();
+        for x in 0..width {
+            let [r, g, b] = pixel(x, y);
+            out.extend_from_slice(&[b, g, r]);
+        }
+        out.resize(start + row as usize, 0);
+    }
+    std::fs::write(path, out).expect("preview written");
 }
 
 #[cfg(test)]
