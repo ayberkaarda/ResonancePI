@@ -110,7 +110,14 @@ impl From<StoreFile> for ProfileStore {
     fn from(file: StoreFile) -> Self {
         let mut endpoints = file.endpoints;
         for (id, mut profile) in file.capture_endpoints {
+            // A device listed under both keys (only a hand-merged document
+            // can do that) keeps its playback record and the levels in it;
+            // the recording one holds nothing worth more.
+            if endpoints.contains_key(&id) {
+                continue;
+            }
             profile.flow = DataFlow::Capture;
+            profile.sessions.clear();
             endpoints.insert(id, profile);
         }
         Self {
@@ -1011,6 +1018,22 @@ mod tests {
                 .unwrap_or_else(|err| panic!("capture_endpoints = {bad}: {err}"));
             assert!(store.endpoints.is_empty());
         }
+
+        // A device under both keys keeps its playback record and levels.
+        let both: ProfileStore = serde_json::from_str(
+            r#"{ "schema_version": 3,
+                 "endpoints": { "speakers": { "friendly_name": "Speakers",
+                    "last_seen": { "secs": 1, "nanos": 0 },
+                    "sessions": { "spotify.exe": { "volume": 0.4, "muted": false,
+                        "updated_at": { "secs": 1, "nanos": 0 } } } } },
+                 "capture_endpoints": { "speakers": { "friendly_name": "Mic",
+                    "last_seen": { "secs": 1, "nanos": 0 }, "sessions": {} } } }"#,
+        )
+        .expect("deserialize");
+        let speakers = &both.endpoints[&EndpointId::from("speakers")];
+        assert_eq!(speakers.flow, DataFlow::Render);
+        assert_eq!(speakers.friendly_name, "Speakers");
+        assert_eq!(speakers.sessions.len(), 1);
 
         // Without recording devices the key is not written at all.
         let plain = serde_json::to_value(ProfileStore::default()).unwrap();
