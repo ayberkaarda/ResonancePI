@@ -1,7 +1,7 @@
 //! Profile export, import, and pruning without I/O.
 
 use crate::store::{AppRules, EndpointProfile, ProfileStore, Settings};
-use resonance_core::messages::{EndpointId, ProcessKey};
+use resonance_core::messages::{EndpointId, ProcessKey, MAX_DOCUMENT_BYTES};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -10,6 +10,13 @@ use std::time::{Duration, UNIX_EPOCH};
 
 pub const EXPORT_FORMAT: &str = "resonance-profiles";
 pub const EXPORT_VERSION: u32 = 1;
+
+/// Most devices a document may hold; also bounds its device shortcuts.
+pub const MAX_IMPORT_ENDPOINTS: usize = 1_000;
+/// Most saved entries, over all devices, a document may hold.
+pub const MAX_IMPORT_ENTRIES: usize = 10_000;
+/// Most application rules a document may hold.
+pub const MAX_IMPORT_APPS: usize = 10_000;
 
 // A parsed import needs to carry settings presence alongside its default-filled
 // Settings. Zero is reserved for imports that omitted settings.
@@ -58,6 +65,7 @@ pub enum ImportError {
     WrongFormat,
     UnsupportedVersion(u32),
     Empty,
+    TooLarge,
 }
 
 impl fmt::Display for ImportError {
@@ -68,7 +76,8 @@ impl fmt::Display for ImportError {
             Self::UnsupportedVersion(version) => {
                 write!(f, "Profile export version {version} is unsupported")
             }
-            Self::Empty => f.write_str("The import contains no endpoints or settings"),
+            Self::Empty => f.write_str("The import contains no usable profiles or settings"),
+            Self::TooLarge => f.write_str("The import is larger than a profile document can be"),
         }
     }
 }
@@ -88,8 +97,15 @@ pub struct ImportPreview {
 /// Reads an export or a bare backup for use with [`apply_import`].
 ///
 /// A store without settings carries schema version zero until it is applied
-/// or exported.
+/// or exported. A record that cannot be read is skipped rather than turned
+/// into a default; a document left with nothing usable (no saved entry, no
+/// application rule, no settings object) is [`ImportError::Empty`], and one
+/// past the size limits is [`ImportError::TooLarge`] before anything in it is
+/// expanded.
 pub fn parse_import(text: &str) -> Result<ProfileStore, ImportError> {
+    if text.len() > MAX_DOCUMENT_BYTES {
+        return Err(ImportError::TooLarge);
+    }
     let value: Value = serde_json::from_str(text).map_err(|_| ImportError::NotJson)?;
     let root = value.as_object().ok_or(ImportError::WrongFormat)?;
     let document = if root.contains_key("format")
@@ -112,34 +128,86 @@ pub fn parse_import(text: &str) -> Result<ProfileStore, ImportError> {
         root
     };
 
+    check_limits(document)?;
     let endpoints: Map<String, Value> = document
         .get("endpoints")
         .and_then(Value::as_object)
         .into_iter()
         .flatten()
-        .map(|(id, endpoint)| (id.clone(), normalize_endpoint(endpoint)))
+        .filter_map(|(id, endpoint)| Some((id.clone(), normalize_endpoint(endpoint)?)))
         .collect();
-    let settings = document.get("settings");
+    // Only an object can be settings; anything else is no settings at all.
+    let settings = document
+        .get("settings")
+        .filter(|settings| settings.is_object());
     let apps = document.get("apps");
-    let has_apps = apps
-        .and_then(Value::as_object)
-        .is_some_and(|apps| !apps.is_empty());
-    if endpoints.is_empty() && settings.is_none() && !has_apps {
-        return Err(ImportError::Empty);
-    }
     let schema_version = if settings.is_some() {
         let version = document.get("schema_version").and_then(read_u32);
         persisted_schema_version(version.unwrap_or(WITHOUT_SETTINGS))
     } else {
         WITHOUT_SETTINGS
     };
-    serde_json::from_value(json!({
+    let store: ProfileStore = serde_json::from_value(json!({
         "schema_version": schema_version,
         "endpoints": endpoints,
         "settings": settings,
         "apps": apps,
     }))
-    .map_err(|_| ImportError::WrongFormat)
+    .map_err(|_| ImportError::WrongFormat)?;
+    // Counted after the lenient reading, so a record it dropped is no reason
+    // to accept the document.
+    let entries: usize = store
+        .endpoints
+        .values()
+        .map(|profile| profile.sessions.len())
+        .sum();
+    if entries == 0 && store.apps.is_empty() && settings.is_none() {
+        return Err(ImportError::Empty);
+    }
+    Ok(store)
+}
+
+// Bounds what a document may hold before any of it is expanded.
+fn check_limits(document: &Map<String, Value>) -> Result<(), ImportError> {
+    let endpoints = document.get("endpoints").and_then(Value::as_object);
+    let entries: usize = endpoints
+        .into_iter()
+        .flat_map(|endpoints| endpoints.values())
+        .filter_map(|endpoint| endpoint.get("sessions").and_then(Value::as_object))
+        .map(Map::len)
+        .sum();
+    let apps = document
+        .get("apps")
+        .and_then(Value::as_object)
+        .map_or(0, Map::len);
+    let device_hotkeys = document
+        .get("settings")
+        .and_then(|settings| settings.get("device_hotkeys"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let too_large = endpoints.map_or(0, Map::len) > MAX_IMPORT_ENDPOINTS
+        || entries > MAX_IMPORT_ENTRIES
+        || apps > MAX_IMPORT_APPS
+        || device_hotkeys > MAX_IMPORT_ENDPOINTS;
+    if too_large {
+        Err(ImportError::TooLarge)
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether `store` fits the limits [`parse_import`] enforces, so an export of
+/// it can be imported again.
+pub fn fits_import_limits(store: &ProfileStore) -> bool {
+    let entries: usize = store
+        .endpoints
+        .values()
+        .map(|profile| profile.sessions.len())
+        .sum();
+    store.endpoints.len() <= MAX_IMPORT_ENDPOINTS
+        && entries <= MAX_IMPORT_ENTRIES
+        && store.apps.len() <= MAX_IMPORT_APPS
+        && store.settings.device_hotkeys.len() <= MAX_IMPORT_ENDPOINTS
 }
 
 fn persisted_schema_version(schema_version: u32) -> u32 {
@@ -154,30 +222,44 @@ fn read_u32(value: &Value) -> Option<u32> {
     u32::try_from(value.as_u64()?).ok()
 }
 
-// Fill fields required by the store's deserializer while keeping valid siblings.
-fn normalize_endpoint(endpoint: &Value) -> Value {
-    let sessions: Map<String, Value> = endpoint["sessions"]
-        .as_object()
+// Fill fields required by the store's deserializer while keeping valid
+// siblings. An endpoint that is not an object is skipped.
+fn normalize_endpoint(endpoint: &Value) -> Option<Value> {
+    let endpoint = endpoint.as_object()?;
+    let sessions: Map<String, Value> = endpoint
+        .get("sessions")
+        .and_then(Value::as_object)
         .into_iter()
         .flatten()
         .filter(|(process, _)| !process.starts_with("pid:"))
-        .map(|(process, entry)| {
-            let entry = json!({
-                "volume": entry["volume"].as_f64()
-                    .filter(|volume| (0.0..=1.0).contains(volume))
-                    .unwrap_or(1.0),
-                "muted": entry["muted"].as_bool().unwrap_or_default(),
-                "updated_at": normalize_timestamp(&entry["updated_at"]),
-                "locked": entry["locked"].as_bool().unwrap_or_default(),
-            });
-            (process.clone(), entry)
-        })
+        .filter_map(|(process, entry)| Some((process.clone(), normalize_session(entry)?)))
         .collect();
-    json!({
-        "friendly_name": endpoint["friendly_name"].as_str().unwrap_or_default(),
-        "last_seen": normalize_timestamp(&endpoint["last_seen"]),
+    Some(json!({
+        "friendly_name": endpoint.get("friendly_name").and_then(Value::as_str).unwrap_or_default(),
+        "last_seen": normalize_timestamp(endpoint.get("last_seen").unwrap_or(&Value::Null)),
         "sessions": sessions,
-    })
+    }))
+}
+
+// A saved entry needs a level in range; a mute or lock that is present must
+// be a flag. Anything else is a damaged record and is skipped, never read as
+// a default full-volume entry. A missing or unreadable time reads as unknown.
+fn normalize_session(entry: &Value) -> Option<Value> {
+    let entry = entry.as_object()?;
+    let volume = entry
+        .get("volume")?
+        .as_f64()
+        .filter(|volume| (0.0..=1.0).contains(volume))?;
+    let flag = |key: &str| match entry.get(key) {
+        None => Some(false),
+        Some(value) => value.as_bool(),
+    };
+    Some(json!({
+        "volume": volume,
+        "muted": flag("muted")?,
+        "updated_at": normalize_timestamp(entry.get("updated_at").unwrap_or(&Value::Null)),
+        "locked": flag("locked")?,
+    }))
 }
 
 fn normalize_timestamp(value: &Value) -> Value {
@@ -265,8 +347,9 @@ pub fn apply_import(
     (result, preview)
 }
 
-// A release pending on another machine means nothing here, so only the
-// imported preferences are taken.
+// An imported preference wins. An imported pending release is honoured
+// unless the application keeps a preference: a release Windows does not
+// need is harmless, a missing one leaves an override behind.
 fn import_apps(
     current: &HashMap<ProcessKey, AppRules>,
     imported: &HashMap<ProcessKey, AppRules>,
@@ -281,6 +364,9 @@ fn import_apps(
             let target = apps.entry(process.clone()).or_default();
             target.preferred_endpoint = Some(endpoint.clone());
             target.clear_pending = false;
+        } else if rules.clear_pending {
+            let target = apps.entry(process.clone()).or_default();
+            target.clear_pending = target.preferred_endpoint.is_none();
         }
     }
     for (process, rules) in current {
@@ -426,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_bad_fields_and_keeps_valid_siblings() {
+    fn skips_damaged_records_and_keeps_valid_siblings() {
         let imported = parse_import(
             r#"{
                 "schema_version": false,
@@ -437,12 +523,19 @@ mod tests {
                         "last_seen": { "secs": 18446744073709551615, "nanos": 0 },
                         "sessions": {
                             "music.exe": {
-                                "volume": "bad", "muted": true,
+                                "volume": 0.25, "muted": true,
                                 "updated_at": { "secs": 12, "nanos": 90 }
                             },
+                            "untimed.exe": { "volume": 0.5, "updated_at": "soon" },
+                            "bad-volume.exe": { "volume": "bad" },
+                            "loud.exe": { "volume": 1.5 },
+                            "no-volume.exe": { "muted": true },
+                            "bad-mute.exe": { "volume": 0.5, "muted": "yes" },
+                            "bad-lock.exe": { "volume": 0.5, "locked": 1 },
                             "broken.exe": null
                         }
-                    }
+                    },
+                    "not-a-device": 4
                 },
                 "store": true
             }"#,
@@ -453,19 +546,106 @@ mod tests {
             ProfileStore::default().schema_version
         );
         assert_eq!(imported.settings, sample_store().settings);
+        assert_eq!(imported.endpoints.len(), 1);
         let endpoint = &imported.endpoints["speakers"];
         assert_eq!(endpoint.friendly_name, "");
         assert_eq!(endpoint.last_seen, UNIX_EPOCH);
         assert_eq!(
             endpoint.sessions["music.exe"],
             SessionEntry {
-                volume: 1.0,
+                volume: 0.25,
                 muted: true,
                 updated_at: UNIX_EPOCH + Duration::new(12, 90),
                 locked: false,
             }
         );
-        assert_eq!(endpoint.sessions["broken.exe"], session(1.0, 0));
+        assert_eq!(endpoint.sessions["untimed.exe"], session(0.5, 0));
+        assert_eq!(endpoint.sessions.len(), 2, "damaged records are skipped");
+    }
+
+    /// A damaged record never stands in for a saved level: merging it leaves
+    /// the current, locked, quiet entry alone.
+    #[test]
+    fn a_null_record_does_not_overwrite_a_saved_level() {
+        let mut current = sample_store();
+        current
+            .endpoints
+            .get_mut("speakers")
+            .unwrap()
+            .sessions
+            .get_mut("music.exe")
+            .unwrap()
+            .locked = true;
+        let imported = parse_import(
+            r#"{"endpoints":{"speakers":{"sessions":{"music.exe":null,"other.exe":{"volume":0.3}}}}}"#,
+        )
+        .unwrap();
+        let (merged, preview) = apply_import(&current, &imported, MergeMode::Merge, false);
+        assert_eq!(
+            merged.endpoints["speakers"].sessions["music.exe"],
+            current.endpoints["speakers"].sessions["music.exe"]
+        );
+        assert_eq!(preview.entries, 1);
+        assert_eq!(preview.replaced_entries, 0);
+    }
+
+    /// Validity is judged after the lenient reading: a file whose only
+    /// records are unusable is empty, so Replace can never erase everything
+    /// for nothing.
+    #[test]
+    fn a_document_with_no_usable_record_is_empty() {
+        for document in [
+            r#"{"apps":{"x.exe":{"preferred_endpoint":5}}}"#,
+            r#"{"apps":{"pid:4":{"preferred_endpoint":"a"}}}"#,
+            r#"{"endpoints":{"speakers":{"sessions":{"a.exe":null}}}}"#,
+            r#"{"endpoints":{"speakers":{"sessions":{"pid:9":{"volume":0.5}}}}}"#,
+            r#"{"endpoints":{"speakers":{}}}"#,
+            r#"{"settings":null}"#,
+            r#"{"settings":[1,2]}"#,
+            r#"{"format":"resonance-profiles","version":1,"store":{"endpoints":{"s":3}}}"#,
+        ] {
+            assert_eq!(
+                parse_import(document),
+                Err(ImportError::Empty),
+                "{document}"
+            );
+        }
+    }
+
+    #[test]
+    fn documents_past_the_limits_are_refused_before_expansion() {
+        let padded = format!(
+            "{{\"endpoints\":{{}},\"pad\":\"{}\"}}",
+            "x".repeat(MAX_DOCUMENT_BYTES)
+        );
+        assert_eq!(parse_import(&padded), Err(ImportError::TooLarge));
+
+        let sessions: Vec<String> = (0..=MAX_IMPORT_ENTRIES)
+            .map(|i| format!("\"app{i}.exe\":{{}}"))
+            .collect();
+        let entries = format!(
+            "{{\"endpoints\":{{\"s\":{{\"sessions\":{{{}}}}}}}}}",
+            sessions.join(",")
+        );
+        assert_eq!(parse_import(&entries), Err(ImportError::TooLarge));
+
+        let devices: Vec<String> = (0..=MAX_IMPORT_ENDPOINTS)
+            .map(|i| format!("\"d{i}\":{{}}"))
+            .collect();
+        let endpoints = format!("{{\"endpoints\":{{{}}}}}", devices.join(","));
+        assert_eq!(parse_import(&endpoints), Err(ImportError::TooLarge));
+
+        let rules: Vec<String> = (0..=MAX_IMPORT_APPS)
+            .map(|i| format!("\"a{i}\":{{}}"))
+            .collect();
+        let apps = format!("{{\"apps\":{{{}}}}}", rules.join(","));
+        assert_eq!(parse_import(&apps), Err(ImportError::TooLarge));
+
+        let bindings = vec!["{}"; MAX_IMPORT_ENDPOINTS + 1].join(",");
+        let hotkeys = format!("{{\"settings\":{{\"device_hotkeys\":[{bindings}]}}}}");
+        assert_eq!(parse_import(&hotkeys), Err(ImportError::TooLarge));
+
+        assert!(fits_import_limits(&sample_store()));
     }
 
     #[test]
@@ -560,24 +740,30 @@ mod tests {
     #[test]
     fn settings_flag_distinguishes_omitted_settings_from_explicit_defaults() {
         let current = sample_store();
-        let omitted = parse_import(r#"{"endpoints":{"speakers":{}}}"#).unwrap();
+        let omitted =
+            parse_import(r#"{"endpoints":{"speakers":{"sessions":{"a.exe":{"volume":0.5}}}}}"#)
+                .unwrap();
         let explicit = parse_import(r#"{"settings":{}}"#).unwrap();
-        let malformed = parse_import(r#"{"settings":null}"#).unwrap();
+        let malformed = parse_import(
+            r#"{"settings":null,"endpoints":{"speakers":{"sessions":{"a.exe":{"volume":0.5}}}}}"#,
+        )
+        .unwrap();
 
         for mode in [MergeMode::Merge, MergeMode::Replace] {
             let (kept, preview) = apply_import(&current, &explicit, mode, false);
             assert!(preview.has_settings);
             assert_eq!(kept.settings, current.settings);
 
-            let (kept, preview) = apply_import(&current, &omitted, mode, true);
-            assert!(!preview.has_settings);
-            assert_eq!(kept.settings, current.settings);
-
-            for imported in [&explicit, &malformed] {
-                let (reset, preview) = apply_import(&current, imported, mode, true);
-                assert!(preview.has_settings);
-                assert_eq!(reset.settings, Settings::default());
+            // Settings that are not an object are no settings at all.
+            for imported in [&omitted, &malformed] {
+                let (kept, preview) = apply_import(&current, imported, mode, true);
+                assert!(!preview.has_settings);
+                assert_eq!(kept.settings, current.settings);
             }
+
+            let (reset, preview) = apply_import(&current, &explicit, mode, true);
+            assert!(preview.has_settings);
+            assert_eq!(reset.settings, Settings::default());
         }
     }
 
@@ -664,6 +850,7 @@ mod tests {
                 (ProcessKey::from("pending.exe"), rules(None, true)),
                 (ProcessKey::from("moved.exe"), rules(Some("headset"), false)),
                 (ProcessKey::from("new.exe"), rules(Some("headset"), false)),
+                (ProcessKey::from("released.exe"), rules(None, true)),
             ])
         );
 
@@ -675,7 +862,17 @@ mod tests {
                 (ProcessKey::from("pending.exe"), rules(None, true)),
                 (ProcessKey::from("moved.exe"), rules(Some("headset"), false)),
                 (ProcessKey::from("new.exe"), rules(Some("headset"), false)),
+                (ProcessKey::from("released.exe"), rules(None, true)),
             ])
+        );
+
+        // A release pending in the file does not undo a preference kept here.
+        let mut release = sample_store();
+        release.apps = HashMap::from([(ProcessKey::from("kept.exe"), rules(None, true))]);
+        let (merged, _) = apply_import(&current, &release, MergeMode::Merge, false);
+        assert_eq!(
+            merged.apps[&ProcessKey::from("kept.exe")],
+            rules(Some("speakers"), false)
         );
     }
 
