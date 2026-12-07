@@ -31,6 +31,8 @@
 //! - `DeviceHotkey` (`Settings::device_hotkeys`) and the optional
 //!   `Settings::cycle_hotkey`: built from `HotkeyConfig`, so [`device_hotkeys`]
 //!   and [`cycle_hotkey`] reuse the [`hotkey_config`] shape.
+//! - `DevicePriority` (`Settings::device_priority`) is this crate's own type
+//!   and derives its shape; [`lenient`] reads it one device at a time.
 //!
 //! The per-application rules follow the same rule as `Settings`: a rule that
 //! cannot be read is dropped on its own and never rejects the document.
@@ -56,6 +58,11 @@ use std::time::SystemTime;
 /// and drops rather than reading a microphone as an output. A store of
 /// version 2 or older only ever held playback devices, and its devices read
 /// as such.
+///
+/// The device priority lists (`Settings::device_priority`) did not need a new
+/// version: they are one more settings key, read leniently, which a document
+/// without it reads as both lists off and empty, and which an older release
+/// simply does not read.
 pub const SCHEMA_VERSION: u32 = 3;
 
 /// The first schema version whose entry times mean "last seen".
@@ -320,6 +327,70 @@ pub struct Settings {
         deserialize_with = "lenient::accent_override"
     )]
     pub accent_override: Option<AccentId>,
+    /// The device priority rules, one per flow (default: both off and
+    /// empty). Read one device at a time, like the device shortcuts.
+    #[serde(default, deserialize_with = "lenient::device_priority")]
+    pub device_priority: DevicePriority,
+}
+
+/// A device in a priority list: its id, and the name it last had, so a
+/// device that is not connected — or was only ever seen on another machine,
+/// for a list that came with an import — can still be named.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriorityEntry {
+    pub id: EndpointId,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// One flow's priority rule: whether it is on, and the devices it prefers,
+/// most wanted first. At most
+/// [`MAX_PRIORITY_DEVICES`](resonance_core::messages::MAX_PRIORITY_DEVICES),
+/// each once.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriorityList {
+    #[serde(default, deserialize_with = "lenient::flag")]
+    pub enabled: bool,
+    #[serde(default, deserialize_with = "lenient::priority_entries")]
+    pub devices: Vec<PriorityEntry>,
+}
+
+impl PriorityList {
+    /// Whether `id` is in the list.
+    pub fn contains(&self, id: &EndpointId) -> bool {
+        self.devices.iter().any(|entry| &entry.id == id)
+    }
+}
+
+/// The two priority rules: the default output's and the default input's.
+/// Each is off until the user turns it on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevicePriority {
+    #[serde(default, deserialize_with = "lenient::priority_list")]
+    pub outputs: PriorityList,
+    #[serde(default, deserialize_with = "lenient::priority_list")]
+    pub inputs: PriorityList,
+}
+
+impl DevicePriority {
+    pub fn list(&self, flow: DataFlow) -> &PriorityList {
+        match flow {
+            DataFlow::Render => &self.outputs,
+            DataFlow::Capture => &self.inputs,
+        }
+    }
+
+    pub fn list_mut(&mut self, flow: DataFlow) -> &mut PriorityList {
+        match flow {
+            DataFlow::Render => &mut self.outputs,
+            DataFlow::Capture => &mut self.inputs,
+        }
+    }
+
+    /// Whether `id` is in either list.
+    pub fn contains(&self, id: &EndpointId) -> bool {
+        self.outputs.contains(id) || self.inputs.contains(id)
+    }
 }
 
 /// Matches `Settings::default()`. `RoleSet` derives `Default`, but that
@@ -365,6 +436,7 @@ impl Default for Settings {
             theme_mode: ThemeMode::System,
             theme_id: ThemeId::Violet,
             accent_override: None,
+            device_priority: DevicePriority::default(),
         }
     }
 }
@@ -725,11 +797,11 @@ mod accent_override {
 mod lenient {
     use resonance_core::messages::{
         clamp_prune_days, has_stable_identity, AccentId, DataFlow, DeviceHotkey, EndpointId,
-        HotkeyConfig, ProcessKey, RoleSet, ThemeId, ThemeMode,
+        HotkeyConfig, ProcessKey, RoleSet, ThemeId, ThemeMode, MAX_PRIORITY_DEVICES,
     };
     use serde::{Deserialize, Deserializer};
     use serde_json::Value;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     /// Reads one value with `read`, or returns `fallback()` if it fails.
     fn read<'de, D, T>(
@@ -814,6 +886,72 @@ mod lenient {
 
     pub fn accent_override<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AccentId>, D::Error> {
         read(d, super::accent_override::deserialize, || None)
+    }
+
+    /// Both priority rules. Anything but an object reads as both off and
+    /// empty; serde would read a list positionally.
+    pub fn device_priority<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<super::DevicePriority, D::Error> {
+        let read_rules = |value: Value| -> Result<super::DevicePriority, serde_json::Error> {
+            if !value.is_object() {
+                return Ok(super::DevicePriority::default());
+            }
+            super::DevicePriority::deserialize(value)
+        };
+        read(d, read_rules, super::DevicePriority::default)
+    }
+
+    /// One flow's rule; anything but an object reads as off and empty.
+    pub fn priority_list<'de, D: Deserializer<'de>>(d: D) -> Result<super::PriorityList, D::Error> {
+        let read_list = |value: Value| -> Result<super::PriorityList, serde_json::Error> {
+            if !value.is_object() {
+                return Ok(super::PriorityList::default());
+            }
+            super::PriorityList::deserialize(value)
+        };
+        read(d, read_list, super::PriorityList::default)
+    }
+
+    /// A priority list's devices, in order. Anything but a list reads as
+    /// none. Each entry is an object with an `id` and a `name`, or a bare
+    /// id; one that names no device is dropped on its own, as is a repeat
+    /// (the first place counts) and anything past
+    /// [`MAX_PRIORITY_DEVICES`].
+    pub fn priority_entries<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Vec<super::PriorityEntry>, D::Error> {
+        let read_entry = |value: Value| -> Option<super::PriorityEntry> {
+            let (id, name) = match value {
+                Value::String(id) => (id, String::new()),
+                Value::Object(mut entry) => {
+                    let Some(Value::String(id)) = entry.remove("id") else {
+                        return None;
+                    };
+                    let name = match entry.remove("name") {
+                        Some(Value::String(name)) => name,
+                        _ => String::new(),
+                    };
+                    (id, name)
+                }
+                _ => return None,
+            };
+            (!id.trim().is_empty()).then(|| super::PriorityEntry {
+                id: EndpointId::from(id),
+                name,
+            })
+        };
+        let read_list = |value: Value| -> Result<Vec<super::PriorityEntry>, serde_json::Error> {
+            let entries = Vec::<Value>::deserialize(value)?;
+            let mut seen = HashSet::new();
+            Ok(entries
+                .into_iter()
+                .filter_map(read_entry)
+                .filter(|entry| seen.insert(entry.id.clone()))
+                .take(MAX_PRIORITY_DEVICES)
+                .collect())
+        };
+        read(d, read_list, Vec::new)
     }
 
     /// A map of devices; anything but an object reads as none, and a device
@@ -1052,6 +1190,152 @@ mod tests {
             settings.hotkey,
             resonance_core::messages::HotkeyConfig::default()
         );
+    }
+
+    /// Both priority rules are off and empty until the user sets them up.
+    #[test]
+    fn device_priority_is_off_and_empty_by_default() {
+        let priority = Settings::default().device_priority;
+        for flow in [DataFlow::Render, DataFlow::Capture] {
+            assert!(!priority.list(flow).enabled);
+            assert!(priority.list(flow).devices.is_empty());
+        }
+    }
+
+    fn entry(id: &str, name: &str) -> PriorityEntry {
+        PriorityEntry {
+            id: EndpointId::from(id),
+            name: name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn device_priority_round_trips_through_json() {
+        let mut settings = Settings::default();
+        settings.device_priority.outputs = PriorityList {
+            enabled: true,
+            devices: vec![entry("{h}", "Headphones"), entry("{s}", "Speakers")],
+        };
+        settings.device_priority.inputs = PriorityList {
+            enabled: false,
+            devices: vec![entry("{m}", "Microphone")],
+        };
+
+        let json = serde_json::to_value(&settings).expect("serialize");
+        assert_eq!(json["device_priority"]["outputs"]["enabled"], true);
+        assert_eq!(
+            json["device_priority"]["outputs"]["devices"][1],
+            serde_json::json!({ "id": "{s}", "name": "Speakers" })
+        );
+        let decoded: Settings = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(decoded, settings);
+    }
+
+    /// A document written before the priority lists existed — at the
+    /// current schema, and at the oldest — loads with both rules off and
+    /// empty and everything else as it was; nothing about the lists needs
+    /// a newer schema version.
+    #[test]
+    fn a_document_without_device_priority_loads_with_both_rules_off() {
+        for schema in [1, 2, 3] {
+            let json = format!(
+                r#"{{
+                    "schema_version": {schema},
+                    "endpoints": {{}},
+                    "settings": {{ "autostart": true, "theme_id": "forest" }}
+                }}"#
+            );
+            let store: ProfileStore = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(store.settings.device_priority, DevicePriority::default());
+            assert!(store.settings.autostart);
+            assert_eq!(store.settings.theme_id, ThemeId::Forest);
+        }
+        assert_eq!(SCHEMA_VERSION, 3, "the lists did not bump the schema");
+    }
+
+    /// Each device of a list is read on its own: a bare id is a device
+    /// without a name, and one that names no device, a repeat or anything
+    /// past the limit is dropped without costing the others. A rule whose
+    /// switch cannot be read is off.
+    #[test]
+    fn an_unreadable_priority_entry_is_dropped_on_its_own() {
+        let settings: Settings = serde_json::from_str(
+            r#"{
+                "device_priority": {
+                    "outputs": {
+                        "enabled": "yes",
+                        "devices": [
+                            { "id": "a", "name": "Headphones" },
+                            "b",
+                            { "id": "c" },
+                            { "id": "c", "name": "Again" },
+                            { "id": "", "name": "Blank" },
+                            { "id": "   " },
+                            { "id": 7, "name": "Number" },
+                            { "name": "No id" },
+                            { "id": "d", "name": 5 },
+                            null,
+                            [ "e" ]
+                        ]
+                    },
+                    "inputs": { "enabled": true, "devices": "m" }
+                },
+                "prune_after_days": 30
+            }"#,
+        )
+        .expect("deserialize");
+
+        let outputs = &settings.device_priority.outputs;
+        assert!(!outputs.enabled);
+        assert_eq!(
+            outputs.devices,
+            vec![
+                entry("a", "Headphones"),
+                entry("b", ""),
+                entry("c", ""),
+                entry("d", ""),
+            ]
+        );
+        let inputs = &settings.device_priority.inputs;
+        assert!(inputs.enabled);
+        assert!(inputs.devices.is_empty());
+        assert_eq!(settings.prune_after_days, 30);
+    }
+
+    #[test]
+    fn a_priority_list_holds_at_most_the_limit() {
+        use resonance_core::messages::MAX_PRIORITY_DEVICES;
+        let devices: Vec<String> = (0..MAX_PRIORITY_DEVICES + 8)
+            .map(|i| format!(r#""device-{i}""#))
+            .collect();
+        let json = format!(
+            r#"{{ "device_priority": {{ "outputs": {{ "devices": [{}] }} }} }}"#,
+            devices.join(",")
+        );
+        let settings: Settings = serde_json::from_str(&json).expect("deserialize");
+        let kept = &settings.device_priority.outputs.devices;
+        assert_eq!(kept.len(), MAX_PRIORITY_DEVICES);
+        assert_eq!(&*kept[0].id, "device-0", "the first places count");
+    }
+
+    /// Either rule, or both, holding something that is not an object reads
+    /// as off and empty; serde would otherwise read a list by position.
+    #[test]
+    fn a_priority_rule_that_is_not_an_object_reads_as_off() {
+        for bad in ["[true, [\"a\"]]", "true", "\"a\"", "null"] {
+            let json = format!(
+                r#"{{ "device_priority": {{ "outputs": {bad}, "inputs": {{ "enabled": true }} }} }}"#
+            );
+            let settings: Settings = serde_json::from_str(&json)
+                .unwrap_or_else(|err| panic!("{bad} rejected the settings: {err}"));
+            assert_eq!(settings.device_priority.outputs, PriorityList::default());
+            assert!(settings.device_priority.inputs.enabled, "{bad}");
+
+            let json = format!(r#"{{ "device_priority": {bad}, "autostart": true }}"#);
+            let settings: Settings = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(settings.device_priority, DevicePriority::default());
+            assert!(settings.autostart);
+        }
     }
 
     #[test]
@@ -1300,6 +1584,7 @@ mod tests {
         assert_eq!(store.settings.accent_override, Some(AccentId::Gold));
         assert!(!store.settings.switch_roles.communications);
         assert_eq!(store.endpoints.len(), 1);
+        assert_eq!(store.settings.device_priority, DevicePriority::default());
 
         // And it round-trips with the two new keys written out.
         let written = serde_json::to_value(&store).expect("serialize");
@@ -1492,6 +1777,7 @@ mod tests {
             "theme_mode",
             "theme_id",
             "accent_override",
+            "device_priority",
         ];
         for key in keys {
             let mut probes = everywhere.to_vec();
