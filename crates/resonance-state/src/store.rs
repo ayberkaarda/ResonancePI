@@ -26,9 +26,13 @@
 //! - `ThemeId` (`Settings::theme_id`) and `AccentId`
 //!   (`Settings::accent_override`): the same again, encoded as lower-case
 //!   names by [`theme_id`] and [`accent_override`].
+//! - `DeviceHotkey` (`Settings::device_hotkeys`) and the optional
+//!   `Settings::cycle_hotkey`: built from `HotkeyConfig`, so [`device_hotkeys`]
+//!   and [`cycle_hotkey`] reuse the [`hotkey_config`] shape.
 
 use resonance_core::messages::{
-    AccentId, EndpointId, HotkeyConfig, ProcessKey, RoleSet, ThemeId, ThemeMode,
+    AccentId, DeviceHotkey, EndpointId, HotkeyConfig, ProcessKey, RoleSet, ShortcutSet, ThemeId,
+    ThemeMode,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -120,6 +124,22 @@ pub struct Settings {
         deserialize_with = "lenient::hotkey"
     )]
     pub hotkey: HotkeyConfig,
+    /// The "next device" shortcut, or `None` (default) for none.
+    #[serde(
+        default,
+        serialize_with = "cycle_hotkey::serialize",
+        deserialize_with = "lenient::cycle_hotkey"
+    )]
+    pub cycle_hotkey: Option<HotkeyConfig>,
+    /// One shortcut per output device that has one (default: none). Read one
+    /// entry at a time: an entry that cannot be read is dropped and the rest
+    /// are kept.
+    #[serde(
+        default,
+        serialize_with = "device_hotkeys::serialize",
+        deserialize_with = "lenient::device_hotkeys"
+    )]
+    pub device_hotkeys: Vec<DeviceHotkey>,
     /// Whether the corner widget is on screen (default `true`).
     #[serde(
         default = "default_widget_visible",
@@ -196,12 +216,32 @@ impl Default for Settings {
             autostart: false,
             prune_after_days: 90,
             hotkey: HotkeyConfig::default(),
+            cycle_hotkey: None,
+            device_hotkeys: Vec::new(),
             widget_visible: true,
             widget_position: None,
             theme_mode: ThemeMode::System,
             theme_id: ThemeId::Violet,
             accent_override: None,
         }
+    }
+}
+
+impl Settings {
+    /// Every global shortcut, as one value the conflict rules apply to.
+    pub fn shortcuts(&self) -> ShortcutSet {
+        ShortcutSet {
+            open_panel: self.hotkey,
+            cycle: self.cycle_hotkey,
+            devices: self.device_hotkeys.clone(),
+        }
+    }
+
+    /// Stores every global shortcut from `shortcuts`.
+    pub fn set_shortcuts(&mut self, shortcuts: ShortcutSet) {
+        self.hotkey = shortcuts.open_panel;
+        self.cycle_hotkey = shortcuts.cycle;
+        self.device_hotkeys = shortcuts.devices;
     }
 }
 
@@ -292,7 +332,7 @@ mod hotkey_config {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     #[derive(Serialize, Deserialize)]
-    struct HotkeyConfigShadow {
+    pub(super) struct HotkeyConfigShadow {
         ctrl: bool,
         alt: bool,
         shift: bool,
@@ -300,32 +340,99 @@ mod hotkey_config {
         key: u32,
     }
 
+    impl From<HotkeyConfig> for HotkeyConfigShadow {
+        fn from(hotkey: HotkeyConfig) -> Self {
+            Self {
+                ctrl: hotkey.ctrl,
+                alt: hotkey.alt,
+                shift: hotkey.shift,
+                win: hotkey.win,
+                key: hotkey.key,
+            }
+        }
+    }
+
+    impl From<HotkeyConfigShadow> for HotkeyConfig {
+        fn from(shadow: HotkeyConfigShadow) -> Self {
+            Self {
+                ctrl: shadow.ctrl,
+                alt: shadow.alt,
+                shift: shadow.shift,
+                win: shadow.win,
+                key: shadow.key,
+            }
+        }
+    }
+
     pub fn serialize<S>(hotkey: &HotkeyConfig, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        HotkeyConfigShadow {
-            ctrl: hotkey.ctrl,
-            alt: hotkey.alt,
-            shift: hotkey.shift,
-            win: hotkey.win,
-            key: hotkey.key,
-        }
-        .serialize(serializer)
+        HotkeyConfigShadow::from(*hotkey).serialize(serializer)
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<HotkeyConfig, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let shadow = HotkeyConfigShadow::deserialize(deserializer)?;
-        Ok(HotkeyConfig {
-            ctrl: shadow.ctrl,
-            alt: shadow.alt,
-            shift: shadow.shift,
-            win: shadow.win,
-            key: shadow.key,
-        })
+        HotkeyConfigShadow::deserialize(deserializer).map(HotkeyConfig::from)
+    }
+}
+
+/// `Option<HotkeyConfig>` <-> `null` or the [`hotkey_config`] shape.
+mod cycle_hotkey {
+    use super::hotkey_config::HotkeyConfigShadow;
+    use resonance_core::messages::HotkeyConfig;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S>(hotkey: &Option<HotkeyConfig>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        hotkey.map(HotkeyConfigShadow::from).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<HotkeyConfig>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Option::<HotkeyConfigShadow>::deserialize(deserializer).map(|shadow| shadow.map(Into::into))
+    }
+}
+
+/// `Vec<DeviceHotkey>` <-> a list of `{ "endpoint_id", "hotkey" }` objects.
+mod device_hotkeys {
+    use super::hotkey_config::HotkeyConfigShadow;
+    use resonance_core::messages::{DeviceHotkey, EndpointId};
+    use serde::{Deserialize, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    pub(super) struct DeviceHotkeyShadow {
+        endpoint_id: EndpointId,
+        hotkey: HotkeyConfigShadow,
+    }
+
+    impl From<DeviceHotkeyShadow> for DeviceHotkey {
+        fn from(shadow: DeviceHotkeyShadow) -> Self {
+            Self {
+                endpoint_id: shadow.endpoint_id,
+                hotkey: shadow.hotkey.into(),
+            }
+        }
+    }
+
+    pub fn serialize<S>(devices: &[DeviceHotkey], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        devices
+            .iter()
+            .map(|device| DeviceHotkeyShadow {
+                endpoint_id: device.endpoint_id.clone(),
+                hotkey: device.hotkey.into(),
+            })
+            .collect::<Vec<_>>()
+            .serialize(serializer)
     }
 }
 
@@ -454,7 +561,9 @@ mod accent_override {
 /// product default instead of an error. A malformed preference must never
 /// cost the user the saved profiles stored beside it.
 mod lenient {
-    use resonance_core::messages::{AccentId, HotkeyConfig, RoleSet, ThemeId, ThemeMode};
+    use resonance_core::messages::{
+        AccentId, DeviceHotkey, HotkeyConfig, RoleSet, ThemeId, ThemeMode,
+    };
     use serde::{Deserialize, Deserializer};
     use serde_json::Value;
 
@@ -497,6 +606,28 @@ mod lenient {
 
     pub fn hotkey<'de, D: Deserializer<'de>>(d: D) -> Result<HotkeyConfig, D::Error> {
         read(d, super::hotkey_config::deserialize, HotkeyConfig::default)
+    }
+
+    pub fn cycle_hotkey<'de, D: Deserializer<'de>>(d: D) -> Result<Option<HotkeyConfig>, D::Error> {
+        read(d, super::cycle_hotkey::deserialize, || None)
+    }
+
+    /// Anything but a list reads as no device shortcuts; inside a list, an
+    /// entry that cannot be read is dropped on its own. An empty device id
+    /// names nothing and is dropped too.
+    pub fn device_hotkeys<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<DeviceHotkey>, D::Error> {
+        let read_list = |value: Value| -> Result<Vec<DeviceHotkey>, serde_json::Error> {
+            let entries = Vec::<Value>::deserialize(value)?;
+            Ok(entries
+                .into_iter()
+                .filter_map(|entry| {
+                    super::device_hotkeys::DeviceHotkeyShadow::deserialize(entry).ok()
+                })
+                .map(DeviceHotkey::from)
+                .filter(|device| !device.endpoint_id.is_empty())
+                .collect())
+        };
+        read(d, read_list, Vec::new)
     }
 
     pub fn widget_visible<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
@@ -674,6 +805,8 @@ mod tests {
         assert_eq!(settings.overlay_position, None);
         assert!(!settings.autostart);
         assert_eq!(settings.hotkey, HotkeyConfig::default());
+        assert_eq!(settings.cycle_hotkey, None);
+        assert!(settings.device_hotkeys.is_empty());
         assert!(settings.widget_visible);
         assert_eq!(settings.widget_position, None);
         assert_eq!(settings.theme_mode, ThemeMode::System);
@@ -729,6 +862,135 @@ mod tests {
             .and_then(|profile| profile.sessions.get(&ProcessKey::from("spotify.exe")))
             .expect("session preserved");
         assert!(entry.muted);
+    }
+
+    /// A document written before device shortcuts existed — every key of the
+    /// release that added presets present — loads unchanged, with no cycle
+    /// shortcut and no device shortcuts.
+    #[test]
+    fn profile_store_from_document_without_device_shortcuts_loads() {
+        let json = r#"{
+            "schema_version": 1,
+            "endpoints": {
+                "{endpoint-guid}": {
+                    "friendly_name": "Speakers",
+                    "last_seen": { "secs": 1726000000, "nanos": 0 },
+                    "sessions": {
+                        "spotify.exe": {
+                            "volume": 0.3,
+                            "muted": false,
+                            "updated_at": { "secs": 1726000000, "nanos": 0 }
+                        }
+                    }
+                }
+            },
+            "settings": {
+                "switch_roles": { "console": true, "multimedia": true, "communications": false },
+                "overlay_position": null,
+                "overlay_opacity": 0.8,
+                "autostart": true,
+                "prune_after_days": 45,
+                "hotkey": { "ctrl": true, "alt": false, "shift": true, "win": false, "key": 77 },
+                "widget_visible": false,
+                "widget_position": [10.0, 20.0],
+                "theme_mode": "dark",
+                "theme_id": "ember",
+                "accent_override": "gold"
+            }
+        }"#;
+
+        let store: ProfileStore = serde_json::from_str(json).expect("deserialize");
+
+        assert_eq!(store.settings.cycle_hotkey, None);
+        assert!(store.settings.device_hotkeys.is_empty());
+        // The panel's shortcut is the one the document holds, untouched.
+        assert_eq!(
+            store.settings.hotkey,
+            HotkeyConfig {
+                ctrl: true,
+                alt: false,
+                shift: true,
+                win: false,
+                key: 77,
+            }
+        );
+        assert_eq!(store.settings.theme_id, ThemeId::Ember);
+        assert_eq!(store.settings.accent_override, Some(AccentId::Gold));
+        assert!(!store.settings.switch_roles.communications);
+        assert_eq!(store.endpoints.len(), 1);
+
+        // And it round-trips with the two new keys written out.
+        let written = serde_json::to_value(&store).expect("serialize");
+        assert!(written["settings"]["cycle_hotkey"].is_null());
+        assert_eq!(written["settings"]["device_hotkeys"], serde_json::json!([]));
+        let reread: ProfileStore = serde_json::from_value(written).expect("reread");
+        assert_eq!(reread, store);
+    }
+
+    #[test]
+    fn device_and_cycle_shortcuts_round_trip_through_json() {
+        let combo = |key| HotkeyConfig {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            win: false,
+            key,
+        };
+        let settings = Settings {
+            cycle_hotkey: Some(combo(0x4E)),
+            device_hotkeys: vec![
+                DeviceHotkey {
+                    endpoint_id: EndpointId::from("{0.0.0.00000000}.{a}"),
+                    hotkey: combo(0x31),
+                },
+                DeviceHotkey {
+                    endpoint_id: EndpointId::from("{0.0.0.00000000}.{b}"),
+                    hotkey: combo(0x32),
+                },
+            ],
+            ..Settings::default()
+        };
+
+        let json = serde_json::to_value(&settings).expect("serialize");
+        assert_eq!(json["cycle_hotkey"]["key"], 0x4E);
+        assert_eq!(
+            json["device_hotkeys"][1]["endpoint_id"],
+            "{0.0.0.00000000}.{b}"
+        );
+        assert_eq!(json["device_hotkeys"][1]["hotkey"]["key"], 0x32);
+        let decoded: Settings = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(decoded, settings);
+        assert_eq!(decoded.shortcuts().bindings().len(), 4);
+    }
+
+    /// One unreadable entry costs only itself: the other device shortcuts,
+    /// and everything else in the settings, are kept.
+    #[test]
+    fn an_unreadable_device_shortcut_is_dropped_on_its_own() {
+        let settings: Settings = serde_json::from_str(
+            r#"{
+                "device_hotkeys": [
+                    { "endpoint_id": "a", "hotkey": { "ctrl": true, "alt": false, "shift": false, "win": false, "key": 49 } },
+                    { "endpoint_id": "b", "hotkey": null },
+                    { "endpoint_id": 7, "hotkey": { "ctrl": true, "alt": false, "shift": false, "win": false, "key": 50 } },
+                    { "endpoint_id": "", "hotkey": { "ctrl": true, "alt": false, "shift": false, "win": false, "key": 51 } },
+                    "c",
+                    { "endpoint_id": "d", "hotkey": { "ctrl": false, "alt": true, "shift": false, "win": false, "key": 52 } }
+                ],
+                "cycle_hotkey": { "ctrl": true },
+                "prune_after_days": 12
+            }"#,
+        )
+        .expect("deserialize");
+
+        let kept: Vec<&str> = settings
+            .device_hotkeys
+            .iter()
+            .map(|device| &*device.endpoint_id)
+            .collect();
+        assert_eq!(kept, ["a", "d"]);
+        assert_eq!(settings.cycle_hotkey, None);
+        assert_eq!(settings.prune_after_days, 12);
     }
 
     #[test]
@@ -841,6 +1103,8 @@ mod tests {
             "autostart",
             "prune_after_days",
             "hotkey",
+            "cycle_hotkey",
+            "device_hotkeys",
             "widget_visible",
             "widget_position",
             "theme_mode",
