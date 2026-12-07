@@ -3333,6 +3333,20 @@ mod tests {
             self.ctx.memory(|m| m.focused())
         }
 
+        /// A primary-button click at `at`: move there, press, release.
+        fn click(&mut self, state: &mut OverlayState, at: Pos2) {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(state, vec![egui::Event::PointerMoved(at)]);
+            self.frame(state, vec![button(true)]);
+            self.frame(state, vec![button(false)]);
+            self.frame(state, Vec::new());
+        }
+
         /// Tabs until a widget with `label` has focus, or gives up.
         fn tab_to(&mut self, state: &mut OverlayState, label: &str) -> bool {
             for _ in 0..40 {
@@ -3462,6 +3476,189 @@ mod tests {
             command,
             UiCommand::ForgetProfileEntry { ref process, .. } if &**process == "spotify.exe"
         )));
+    }
+
+    /// The panel's rect inside the headless window, as `paint_panel` lays
+    /// it out in transparent mode.
+    fn headless_panel() -> Rect {
+        Rect::from_min_size(Pos2::ZERO, window_size(false)).shrink(PANEL_MARGIN)
+    }
+
+    fn appearance_state() -> (OverlayState, crossbeam_channel::Receiver<UiCommand>) {
+        let (mut s, rx) = state_with_channel();
+        s.view = View::Appearance;
+        (s, rx)
+    }
+
+    #[test]
+    fn picking_a_preset_or_accent_is_shared_and_sent_to_the_backend() {
+        let (s, rx) = state_with_channel();
+        let before = s.palette();
+
+        s.set_theme(ThemeId::Forest);
+        assert_eq!(s.shared.appearance.theme(), ThemeId::Forest);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiCommand::SetTheme(ThemeId::Forest))
+        ));
+        assert_ne!(s.palette(), before, "the panel redraws in the new preset");
+
+        s.set_accent(Some(AccentId::Gold));
+        assert_eq!(s.shared.appearance.accent(), Some(AccentId::Gold));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiCommand::SetAccent(Some(AccentId::Gold)))
+        ));
+        assert_eq!(
+            s.palette().accent,
+            theme::accent_colour(AccentId::Gold, Variant::Dark)
+        );
+    }
+
+    #[test]
+    fn the_appearance_view_fits_the_panel() {
+        let panel = headless_panel();
+        let layout = appearance_layout(panel);
+        for (i, a) in layout.swatches.iter().enumerate() {
+            assert!(panel.contains_rect(*a));
+            for b in &layout.swatches[i + 1..] {
+                assert!(!a.intersects(*b), "swatches overlap");
+            }
+        }
+        for (i, a) in layout.accents.iter().enumerate() {
+            assert!(panel.contains_rect(*a));
+            for b in &layout.accents[i + 1..] {
+                assert!(!a.intersects(*b), "accent dots overlap");
+            }
+        }
+        assert!(layout.accent_caption > layout.swatches[5].bottom());
+        assert!(layout.card.top() > layout.accents[0].bottom());
+        assert!(
+            layout.card.bottom() <= panel.bottom() - metrics::FOOTER,
+            "the card clears the footer"
+        );
+    }
+
+    #[test]
+    fn clicking_a_swatch_sends_the_theme() {
+        let (mut s, rx) = appearance_state();
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        let layout = appearance_layout(headless_panel());
+
+        let sakura = ThemeId::ALL
+            .iter()
+            .position(|theme| *theme == ThemeId::Sakura)
+            .expect("Sakura is listed");
+        ui.click(&mut s, layout.swatches[sakura].center());
+
+        let commands: Vec<UiCommand> = rx.try_iter().collect();
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, UiCommand::SetTheme(ThemeId::Sakura))),
+            "the click picks Sakura"
+        );
+        assert_eq!(s.shared.appearance.theme(), ThemeId::Sakura);
+        assert_eq!(s.view, View::Appearance, "the picker stays open");
+    }
+
+    #[test]
+    fn clicking_an_accent_dot_overrides_and_theme_default_clears() {
+        let (mut s, rx) = appearance_state();
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        let layout = appearance_layout(headless_panel());
+
+        // The first dot is "Theme default"; the accents follow in order.
+        let rose = 1 + AccentId::Rose.index();
+        ui.click(&mut s, layout.accents[rose].center());
+        assert!(rx
+            .try_iter()
+            .any(|command| matches!(command, UiCommand::SetAccent(Some(AccentId::Rose)))));
+        assert_eq!(s.shared.appearance.accent(), Some(AccentId::Rose));
+
+        ui.click(&mut s, layout.accents[0].center());
+        assert!(rx
+            .try_iter()
+            .any(|command| matches!(command, UiCommand::SetAccent(None))));
+        assert_eq!(s.shared.appearance.accent(), None);
+    }
+
+    #[test]
+    fn presets_and_accents_are_reachable_from_the_keyboard() {
+        let (mut s, rx) = appearance_state();
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        assert!(ui.tab_to(&mut s, "Ember theme"));
+        ui.press(&mut s, egui::Key::Enter);
+        assert!(rx
+            .try_iter()
+            .any(|command| matches!(command, UiCommand::SetTheme(ThemeId::Ember))));
+
+        assert!(ui.tab_to(&mut s, "Sky accent"));
+        ui.press(&mut s, egui::Key::Space);
+        assert!(rx
+            .try_iter()
+            .any(|command| matches!(command, UiCommand::SetAccent(Some(AccentId::Sky)))));
+    }
+
+    #[test]
+    fn the_settings_theme_row_opens_the_picker_and_escape_returns() {
+        let (mut s, _rx) = state_with_channel();
+        s.view = View::Settings;
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        assert!(ui.tab_to(&mut s, "Theme, Violet"));
+        ui.press(&mut s, egui::Key::Enter);
+        assert_eq!(s.view, View::Appearance);
+
+        ui.press(&mut s, egui::Key::Escape);
+        assert_eq!(s.view, View::Settings);
+    }
+
+    #[test]
+    fn turning_off_follow_windows_keeps_the_variant_showing() {
+        let (mut s, rx) = appearance_state();
+        s.set_theme_mode(ThemeMode::System);
+        let showing = s.shared.appearance.variant();
+        let _ = rx.try_iter().count();
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        assert!(ui.tab_to(&mut s, "Follow Windows light/dark"));
+        ui.press(&mut s, egui::Key::Enter);
+        let expected = match showing {
+            Variant::Light => ThemeMode::Light,
+            Variant::Dark => ThemeMode::Dark,
+        };
+        assert_eq!(s.shared.appearance.mode(), expected);
+        assert_eq!(s.shared.appearance.variant(), showing);
+        assert!(rx
+            .try_iter()
+            .any(|command| matches!(command, UiCommand::SetThemeMode(mode) if mode == expected)));
+
+        // With the switch off, Light and Dark pick the variant directly.
+        let other = match showing {
+            Variant::Light => "Dark",
+            Variant::Dark => "Light",
+        };
+        assert!(ui.tab_to(&mut s, other));
+        ui.press(&mut s, egui::Key::Enter);
+        assert_ne!(s.shared.appearance.variant(), showing);
+    }
+
+    #[test]
+    fn light_and_dark_cannot_be_picked_while_following_windows() {
+        let (mut s, _rx) = appearance_state();
+        s.set_theme_mode(ThemeMode::System);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        assert!(!ui.tab_to(&mut s, "Light"));
+        assert!(!ui.tab_to(&mut s, "Dark"));
     }
 
     #[test]
