@@ -189,24 +189,35 @@ working. While the panel's recorder listens every combination is released,
 so pressing one this application already uses reaches the recorder and is
 reported as taken instead of firing. A combination another application
 registered never reaches the recorder at all, so it gives up after ten
-seconds, says so and takes the shortcuts back; it also stops when its
+seconds — checked before any key is read — says so (keeping a conflict it
+already reported) and takes the shortcuts back; it also stops when its
 device's row disappears. A combination without a modifier is never bound,
 and one found in a stored document is dropped. A post to the hotkey, toast
 or widget thread that fails is retried briefly and then reported, never
 taken for delivered; such a thread is joined only once it has been told to
-quit, and only for a bounded time.
+quit, and only for a bounded time. A shortcut change the hotkey thread has
+not taken in time is withdrawn, so it is never applied late.
 
 A device shortcut resolves its device against the newest snapshot. Only
 playback endpoints count: endpoint events and views carry their flow, read
-from the device on the core thread, and the reducer drops recording
-devices. A device that is not present is left alone; the cycle goes to the
-next present device in the panel's tab order. A device counts as already
-the default only when every role a switch changes (`Settings.switch_roles`)
-is on it, so the snapshot carries the default for each role. A requested
-switch stays pending until a snapshot shows every configured role on the
-device — unrelated snapshots leave it pending, and a quick second press of
-the cycle goes on from it — and fails if none does within 2.5 s. In
-profile-only mode nothing is switched. Each outcome is confirmed by a
+from the device on the core thread (a flow the device will not report stays
+unknown, and such an endpoint is never switched or cycled to), and the
+reducer drops recording devices. Removals reach the reducer through the
+core thread too, after any state change reported before them, and the
+reducer ignores state changes for an endpoint it saw removed until it is
+added again. A device that is not present is left alone; the cycle goes to the
+next present device in the panel's tab order, moving on from the pending
+device or else from the one holding the configured roles. A device counts
+as already the default only when every role a switch changes
+(`Settings.switch_roles`) is on it, so the snapshot carries the default for
+each role; a role Windows did not report at startup stays unknown. Presses,
+snapshots and the confirmation deadline are handled by one state machine on
+the snapshot bridge thread (`switching.rs`): a press is followed before its
+command leaves, each snapshot is published before it settles the pending
+switch, and the latest press always replaces a pending one. A switch is
+confirmed by a snapshot with every configured role on the device; after
+2.5 s without one it is reported as partly done if some roles moved, and
+as failed otherwise. In profile-only mode nothing is switched. Each outcome is confirmed by a
 toast — a switch only once it is confirmed, and a failed one without
 naming the device it never reached: the brand mark, a caption and the device's name, in the active
 preset and accent, held for 1.2 s and then faded (at once when Windows'
