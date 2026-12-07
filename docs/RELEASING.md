@@ -11,7 +11,8 @@
 
 The workflow builds with the lockfile on `windows-latest` and attaches two files
 to the GitHub Release for the tag. Release archives are built with the `switching`
-feature so the app can enable default-device switching when supported.
+and `app-routing` features so the app can enable default-device switching and
+per-app output when Windows supports them.
 
 - `resonance-<version>-x86_64-windows.zip` contains `resonance-app.exe`,
   `LICENSE-MIT`, `LICENSE-APACHE`, and `README.md` at the archive root.

@@ -45,7 +45,7 @@ jobs:
         run: rustup toolchain install
 
       - name: Build Resonance
-        run: cargo build --release -p resonance-app --locked --features resonance-core/switching
+        run: cargo build --release -p resonance-app --locked --features resonance-core/switching,resonance-core/app-routing
 
       - name: Package Windows release
         id: package
