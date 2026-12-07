@@ -128,6 +128,15 @@ marked *pending* still need a pass on real hardware with the release build.
 | Icon handle → RGBA (alpha icons, mask-only legacy icons, premultiplied shell bitmaps) | `app_icon::tests`, including a real `CreateIconIndirect` round trip | Passing |
 | Widget geometry: 48 px badge, 32 px rows, hit zones, profile-only rows not clickable, every composed frame premultiplied | `widget::tests` | Passing |
 | Panel and widget layout in light and dark, including the empty, profile-only, settings and shortcut-recording states | Offscreen renders (egui tessellated and rasterised on the CPU; the widget composed with its real GDI text path into a memory DC) | Matches the design |
+| A document without the cycle or device shortcuts loads unchanged; an unreadable device entry is dropped on its own; hand-edited conflicts keep the first binding | `store::tests`, `manager::tests` | Passing |
+| No combination is bound twice: refused in `ShortcutSet`, in the reducer and in the recorder (named in the notice) | `messages::tests`, `manager::tests`, `overlay::tests` | Passing |
+| "Next device" follows the tab order over present devices and wraps; a quick second press goes on from the first press's device | `messages::tests`, `toast::tests` | Passing |
+| A device that is not present is not switched to and is named in the toast; profile-only mode explains instead of switching | `toast::tests` | Passing |
+| Shortcut registration: diffed per combination, a refused new combination keeps the old one, everything released while recording | `hotkey::tests` (stand-in registrar, never the real hotkey table) | Passing |
+| Shortcuts view: record and clear from the keyboard, conflict and "in use" error states, Escape returns to the Settings row | `overlay::tests` (headless egui) | Passing |
+| Toast: click-through and never activated (styles, `HTTRANSPARENT`, `MA_NOACTIVATE`), placed above the widget or bottom centre, kept on screen, drawn in the active preset | `toast::tests` | Passing |
+| Shortcuts view and toast in light and dark presets | Offscreen renders (`shortcuts_previews`, `toast_previews`, run by hand) | Matches the design |
+| Device shortcuts fire from another application, the toast never takes focus, and a combination owned by another application is reported | Manual, on a real desktop | *pending* |
 | Overlay memory with real application icons loaded stays within ADR-0004 (≤90 MB open, ≤70 MB closed-after-open) | `Get-Process` on the release build | *pending* |
 | Light/dark switch in Windows Settings repaints the widget and an open panel | Manual | *pending* |
 | Tray check items stay in sync after changes from the panel and the widget | Manual | *pending* |

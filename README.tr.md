@@ -12,9 +12,12 @@ kendisi bunu geri yüklemek için hiçbir şey yapmaz. Resonance canlı ses
 oturumlarını izler, cihaz başına yaptığınız ses/sessize alma
 değişikliklerini kaydeder ve bir oturum belirdiği ya da varsayılan cihaz
 değiştiği anda doğru değerleri yeniden uygular — bunu küçük, her zaman üstte
-duran bir overlay, bir tepsi ikonu ve genel bir klavye kısayoluyla
-(varsayılan olarak `Ctrl+Alt+V`, overlay'in ayarlar panelinden
-değiştirilebilir) sunar.
+duran bir overlay, bir tepsi ikonu ve genel klavye kısayollarıyla sunar:
+overlay'i açan kısayol varsayılan olarak `Ctrl+Alt+V`'dir; bunun yanında
+doğrudan belirli bir çıkış cihazına ya da sıradaki cihaza geçen isteğe bağlı
+kısayollar da tanımlanabilir ve her geçiş ekranda küçük bir bildirimle
+onaylanır. Hepsi overlay'in ayarlar panelindeki Kısayollar bölümünden
+ayarlanır.
 
 ## Gereksinimler
 
