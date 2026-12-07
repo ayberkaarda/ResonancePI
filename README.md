@@ -43,8 +43,11 @@ Press and hold the icon to drag it anywhere on screen; it stays there
 across restarts. Right-click it and choose "Hide icon" to hide it; bring it
 back from the tray menu's "Show corner icon" item or the panel's settings.
 "Start with Windows" (in the tray menu or the settings) launches it
-automatically at sign-in, and the settings' Theme control picks System,
-Light or Dark — System follows Windows' own light/dark app mode.
+automatically at sign-in. Settings › Theme opens the Appearance view: six
+colour presets (Violet, Midnight, Graphite, Sakura, Ember, Forest), an
+optional accent colour, and "Follow Windows light/dark" or a fixed Light or
+Dark. Changes apply at once to the panel, the corner icon and the tray
+icon.
 
 The screenshots above predate the current visual design and will be
 refreshed.
