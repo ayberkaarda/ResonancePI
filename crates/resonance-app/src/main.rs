@@ -602,6 +602,19 @@ fn print_startup(startup: &CoreStartup) {
         None => println!("default render endpoint (console role): <none>"),
     }
     println!(
+        "active capture endpoints ({}):",
+        startup.capture_endpoints.len()
+    );
+    for (index, endpoint) in startup.capture_endpoints.iter().enumerate() {
+        println!("  [{index}] {}", endpoint.friendly_name);
+        println!("       id    = {}", endpoint.id);
+        println!("       state = {:?}", endpoint.state);
+    }
+    match &startup.capture_defaults.console {
+        Some(id) => println!("default capture endpoint (console role): {id}"),
+        None => println!("default capture endpoint (console role): <none>"),
+    }
+    println!(
         "default endpoint switching available: {}",
         startup.switching_available
     );

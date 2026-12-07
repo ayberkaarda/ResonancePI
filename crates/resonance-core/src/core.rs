@@ -107,10 +107,15 @@ fn init_event_context() -> Result<GUID, CoreError> {
 pub struct CoreStartup {
     /// Active render endpoints, in enumeration order.
     pub endpoints: Vec<EndpointView>,
+    /// Active capture endpoints, in enumeration order. Empty when they could
+    /// not be listed; playback goes on without them.
+    pub capture_endpoints: Vec<EndpointView>,
     /// Default render endpoint for the console role, if one exists.
     pub default_render: Option<EndpointId>,
     /// Default render endpoint for each role, as far as Windows reports one.
     pub role_defaults: RoleDefaults,
+    /// Default capture endpoint for each role, as far as Windows reports one.
+    pub capture_defaults: RoleDefaults,
     /// Whether `CoreCommand::SetDefaultEndpoint` can take effect: the
     /// `switching` feature is compiled in and its startup check succeeded.
     pub switching_available: bool,
@@ -144,8 +149,8 @@ impl CoreThread {
 }
 
 /// Start the audio core thread and block until it has initialised COM,
-/// enumerated the active render endpoints and registered for device
-/// notifications.
+/// enumerated the active render and capture endpoints and registered for
+/// device notifications.
 ///
 /// Returns the initial endpoint snapshot, or the error that stopped the core
 /// from starting.
@@ -311,9 +316,9 @@ struct AudioCore {
     enumerator: IMMDeviceEnumerator,
     /// Keeps the notification sink alive for as long as it is registered.
     notify: IMMNotificationClient,
-    /// One hook per active render endpoint. Profiles are per endpoint and
-    /// sessions live on non-default devices too, so every active render
-    /// endpoint gets its own session manager.
+    /// One hook per active endpoint, playback and recording alike. Profiles
+    /// are per endpoint and sessions live on non-default devices too, so
+    /// every active endpoint gets its own session manager.
     endpoints: HashMap<EndpointId, EndpointHook>,
     /// Outbound, platform-independent event channel.
     ev_tx: Sender<AudioEvent>,
@@ -378,12 +383,16 @@ impl AudioCore {
     }
 
     fn bootstrap_snapshot(&mut self) -> Result<CoreStartup, CoreError> {
-        let endpoints = self.active_render_endpoints()?;
-        let role_defaults = RoleDefaults {
-            console: self.default_render_endpoint(eConsole),
-            multimedia: self.default_render_endpoint(eMultimedia),
-            communications: self.default_render_endpoint(eCommunications),
-        };
+        let endpoints = self.active_endpoints(eRender)?;
+        // Recording devices are an addition to playback, not a condition
+        // for it: a machine whose capture endpoints cannot be listed still
+        // gets its outputs managed.
+        let capture_endpoints = self.active_endpoints(eCapture).unwrap_or_else(|err| {
+            warn!(error = ?err, "could not list the recording devices, continuing without them");
+            Vec::new()
+        });
+        let role_defaults = self.role_defaults(eRender);
+        let capture_defaults = self.role_defaults(eCapture);
         let default_render = role_defaults.console.clone();
         #[cfg(feature = "switching")]
         let switching_available = self.policy.is_some();
@@ -396,8 +405,10 @@ impl AudioCore {
 
         Ok(CoreStartup {
             endpoints,
+            capture_endpoints,
             default_render,
             role_defaults,
+            capture_defaults,
             switching_available,
             routing_available,
         })
@@ -416,15 +427,33 @@ impl AudioCore {
         let _ = self.ev_tx.send(event);
     }
 
-    fn active_render_endpoints(&mut self) -> Result<Vec<EndpointView>, CoreError> {
+    /// The default endpoint of `flow` for each of the three roles.
+    fn role_defaults(&self, flow: EDataFlow) -> RoleDefaults {
+        RoleDefaults {
+            console: self.default_endpoint(flow, eConsole),
+            multimedia: self.default_endpoint(flow, eMultimedia),
+            communications: self.default_endpoint(flow, eCommunications),
+        }
+    }
+
+    /// Lists the active endpoints of `flow` and hooks the sessions of each.
+    fn active_endpoints(&mut self, flow: EDataFlow) -> Result<Vec<EndpointView>, CoreError> {
+        let Some(expected) = data_flow(flow) else {
+            return Err(CoreError::DeviceEnumerationFailed(format!(
+                "no endpoints of flow {} are listed",
+                flow.0
+            )));
+        };
         // SAFETY: runs on the audio core thread that owns `self.enumerator`.
         // The returned collection is a COM object owned by this scope.
         let collection = unsafe {
             self.enumerator
-                .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+                .EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)
         }
         .map_err(|e| {
-            CoreError::DeviceEnumerationFailed(format!("EnumAudioEndpoints(eRender) failed: {e}"))
+            CoreError::DeviceEnumerationFailed(format!(
+                "EnumAudioEndpoints({expected:?}) failed: {e}"
+            ))
         })?;
 
         // SAFETY: `collection` is a live interface pointer owned by this scope
@@ -444,7 +473,7 @@ impl AudioCore {
                     continue;
                 }
             };
-            match endpoint_view(&device) {
+            match endpoint_view(&device, expected) {
                 Ok(view) => {
                     self.hook_endpoint(&device, &view.id);
                     endpoints.push(view);
@@ -458,8 +487,9 @@ impl AudioCore {
         Ok(endpoints)
     }
 
-    /// Attach an `IAudioSessionManager2` to one render endpoint, arm session
-    /// notifications on it and hook every session that already exists.
+    /// Attach an `IAudioSessionManager2` to one endpoint, playback or
+    /// recording, arm session notifications on it and hook every session that
+    /// already exists.
     ///
     /// Failures are logged and skipped: one endpoint that refuses to activate a
     /// session manager must not take the whole core down.
@@ -580,19 +610,20 @@ impl AudioCore {
             flow,
         });
         // Announced first, so the sessions the hook finds arrive after the
-        // endpoint they play on.
+        // endpoint they play on. A device whose flow is unknown is not
+        // hooked: its sessions could not be told apart from the others.
         if let Some(device) = device {
-            if flow == Some(DataFlow::Render) && device_is_active(&device) {
+            if flow.is_some() && device_is_active(&device) {
                 self.hook_endpoint(&device, &id);
             }
         }
     }
 
     /// Finish the work `OnDeviceStateChanged` could not do itself: tell a
-    /// playback device from a recording one. A playback device that becomes
-    /// active gets its sessions hooked (one plugged in after startup would
-    /// otherwise never report a session), and one that stops being active
-    /// gives its hook up, so it is hooked afresh when it returns.
+    /// playback device from a recording one. A device of known flow that
+    /// becomes active gets its sessions hooked (one plugged in after startup
+    /// would otherwise never report a session), and one that stops being
+    /// active gives its hook up, so it is hooked afresh when it returns.
     fn on_device_state_changed(&mut self, id: EndpointId, state: EndpointState) {
         let device = self.lookup_device(&id);
         let flow = device.as_ref().and_then(device_flow);
@@ -603,7 +634,7 @@ impl AudioCore {
         });
         if state != EndpointState::Active {
             self.release_hook(&id);
-        } else if let (Some(device), Some(DataFlow::Render)) = (device, flow) {
+        } else if let (Some(device), Some(_)) = (device, flow) {
             self.hook_endpoint(&device, &id);
         }
     }
@@ -698,27 +729,30 @@ impl AudioCore {
         }
     }
 
-    fn default_render_endpoint(&self, role: ERole) -> Option<EndpointId> {
+    fn default_endpoint(&self, flow: EDataFlow, role: ERole) -> Option<EndpointId> {
         // SAFETY: runs on the audio core thread that owns `self.enumerator`.
         // A missing default device is reported as an error HRESULT rather than
         // a null pointer, and is handled below.
-        let device = match unsafe { self.enumerator.GetDefaultAudioEndpoint(eRender, role) } {
+        let device = match unsafe { self.enumerator.GetDefaultAudioEndpoint(flow, role) } {
             Ok(device) => device,
             Err(e) => {
-                debug!(error = %e, role = role.0, "no default render endpoint for a role");
+                debug!(error = %e, flow = flow.0, role = role.0, "no default endpoint for a role");
                 return None;
             }
         };
         match device_id(&device) {
             Ok(id) => Some(id),
             Err(err) => {
-                warn!(error = ?err, "could not read the id of the default render endpoint");
+                warn!(error = ?err, flow = flow.0, "could not read the id of a default endpoint");
                 None
             }
         }
     }
 
-    /// Make `id` the default render endpoint for the selected roles.
+    /// Make `id` the default endpoint of its own flow for the selected roles.
+    /// `IPolicyConfig` takes a device id, and a device id names one flow, so
+    /// the same call makes a playback device the default output and a
+    /// recording device the default input.
     ///
     /// Switching is unsupported API, so every failure short of a panic is a log
     /// line: a machine where `IPolicyConfig` is missing still records and
@@ -918,7 +952,7 @@ impl Drop for AudioCore {
     }
 }
 
-/// Session state of one render endpoint: its session manager, the registered
+/// Session state of one endpoint: its session manager, the registered
 /// new-session notifier, and every session currently hooked on it.
 ///
 /// Lives only inside `AudioCore`, which lives only on the core thread, so its
@@ -1670,7 +1704,8 @@ fn device_is_active(device: &IMMDevice) -> bool {
     unsafe { device.GetState() }.is_ok_and(|state| state == DEVICE_STATE_ACTIVE)
 }
 
-fn endpoint_view(device: &IMMDevice) -> Result<EndpointView, CoreError> {
+/// Describes an endpoint listed as one of `listed_as`.
+fn endpoint_view(device: &IMMDevice, listed_as: DataFlow) -> Result<EndpointView, CoreError> {
     let id = device_id(device)?;
 
     // SAFETY: `device` is a live interface pointer owned by the caller on the
@@ -1688,9 +1723,8 @@ fn endpoint_view(device: &IMMDevice) -> Result<EndpointView, CoreError> {
 
     let friendly_name = friendly_name(device)?;
 
-    // Enumerated as a render endpoint, so that is what it is even if it will
-    // not say.
-    let flow = Some(device_flow(device).unwrap_or(DataFlow::Render));
+    // Enumerated as one flow, so that is what it is even if it will not say.
+    let flow = Some(device_flow(device).unwrap_or(listed_as));
 
     Ok(EndpointView {
         id,
