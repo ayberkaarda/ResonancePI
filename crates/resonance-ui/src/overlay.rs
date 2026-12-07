@@ -2919,14 +2919,35 @@ fn draw_saved_row(
     }
 
     let name_left = tile.right() + 8.0;
+    let room = readout_rect.left() - 8.0 - name_left;
+    // When the application was last seen, after its name, as long as the
+    // name keeps a readable width.
+    let seen = entry
+        .seen_at
+        .map(|seen| {
+            line(
+                ui,
+                &transfer::seen_caption(seen, transfer::unix_now()),
+                metrics::TYPE_CAPTION,
+                palette.ink_secondary,
+                room,
+            )
+        })
+        .filter(|caption| room - caption.size().x - SEEN_GAP >= NAME_MIN_WIDTH);
+    let name_room = seen
+        .as_ref()
+        .map_or(room, |caption| room - caption.size().x - SEEN_GAP);
     let text = line(
         ui,
         &name,
         metrics::TYPE_BODY,
         palette.ink_secondary,
-        readout_rect.left() - 8.0 - name_left,
+        name_room,
     );
-    draw_left(ui.painter(), text, name_left, y);
+    let name_rect = draw_left(ui.painter(), text, name_left, y);
+    if let Some(caption) = seen {
+        draw_left(ui.painter(), caption, name_rect.right() + SEEN_GAP, y + 0.5);
+    }
 
     if rules_open {
         let card = Rect::from_min_max(
@@ -2946,6 +2967,9 @@ fn draw_saved_row(
 
 /// Height of a saved level's row, without its rules.
 const SAVED_ROW: f32 = 30.0;
+
+/// Space between a saved row's name and when it was last seen.
+const SEEN_GAP: f32 = 8.0;
 
 fn draw_footer(ui: &Ui, palette: &Palette, rect: Rect, left: &str, right: &str, rule: bool) {
     let painter = ui.painter();
@@ -7312,6 +7336,27 @@ mod tests {
         assert!(!ui.tab_to(&mut s, "Clean up now"));
     }
 
+    #[test]
+    fn a_saved_row_says_when_its_app_was_last_seen() {
+        let (mut s, _rx) = state_with_channel();
+        let mut snap = snapshot(vec![endpoint("a", "Speakers")], Some("a"), vec![]);
+        snap.saved = Arc::from(vec![SavedEntryView {
+            endpoint: Arc::from("a"),
+            process: Arc::from("vlc.exe"),
+            volume: 0.3,
+            muted: false,
+            locked: false,
+            seen_at: Some(transfer::unix_now() - 3 * DAY),
+        }]);
+        s.set_snapshot(snap);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        assert!(drawn_texts(&mut ui, &mut s)
+            .iter()
+            .any(|t| t == "Seen 3 days ago"));
+    }
+
     /// Renders the settings view, the profiles view in its states and the
     /// import preview, for a person to look at. Off by default; run with
     /// `RESONANCE_PREVIEW_DIR=<dir> cargo test -p resonance-ui profiles_previews -- --ignored`.
@@ -7390,6 +7435,24 @@ mod tests {
             }
             shot(&mut s, "import-no-settings");
             s.transfer.pending = None;
+
+            // Saved rows with when each was last seen.
+            let mut quiet = rules_snapshot(true);
+            quiet.live_sessions = quiet.live_sessions[..1].to_vec().into();
+            let seen = [3 * DAY, 45 * DAY, 400 * DAY];
+            quiet.saved = quiet
+                .saved
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| SavedEntryView {
+                    seen_at: Some(now - seen[index % seen.len()]),
+                    ..entry.clone()
+                })
+                .collect::<Vec<_>>()
+                .into();
+            s.set_snapshot(quiet);
+            s.view = View::Apps;
+            shot(&mut s, "saved-seen");
         }
     }
 }
