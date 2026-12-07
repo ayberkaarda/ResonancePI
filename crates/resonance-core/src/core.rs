@@ -238,6 +238,9 @@ fn core_thread_main(
                 Ok(RawCoreEvent::DeviceStateChanged { id, state }) => {
                     core.on_device_state_changed(id, state);
                 }
+                Ok(RawCoreEvent::DeviceRemoved { id }) => {
+                    core.emit(AudioEvent::EndpointRemoved(id));
+                }
                 Err(_) => {
                     // Unreachable in practice: `core` owns a sender for this
                     // channel, so it cannot disconnect while the loop runs.
@@ -548,7 +551,7 @@ impl AudioCore {
                     .ok()
             })
             .unwrap_or_else(|| id.clone());
-        let flow = resolve_flow(device.as_ref(), &id);
+        let flow = device.as_ref().and_then(device_flow);
         debug!(%id, %friendly_name, ?flow, "endpoint added");
         self.emit(AudioEvent::EndpointAdded {
             id,
@@ -560,7 +563,7 @@ impl AudioCore {
     /// Finish the work `OnDeviceStateChanged` could not do itself: tell a
     /// playback device from a recording one.
     fn on_device_state_changed(&self, id: EndpointId, state: EndpointState) {
-        let flow = resolve_flow(self.lookup_device(&id).as_ref(), &id);
+        let flow = self.lookup_device(&id).as_ref().and_then(device_flow);
         self.emit(AudioEvent::EndpointStateChanged { id, state, flow });
     }
 
@@ -825,6 +828,10 @@ enum RawCoreEvent {
         id: EndpointId,
         state: EndpointState,
     },
+    /// A device went away. Nothing to look up, but it travels the same way
+    /// as the two above so it can never overtake a state change for the same
+    /// device that was reported before it.
+    DeviceRemoved { id: EndpointId },
 }
 
 /// An owned `IAudioSessionControl` reference in transit between two threads of
@@ -1340,7 +1347,7 @@ impl IMMNotificationClient_Impl for DeviceNotifySink_Impl {
             return Ok(());
         };
         trace!(device = %id, "OnDeviceRemoved");
-        self.emit(AudioEvent::EndpointRemoved(id));
+        let _ = self.raw_tx.send(RawCoreEvent::DeviceRemoved { id });
         Ok(())
     }
 
@@ -1419,9 +1426,9 @@ fn endpoint_view(device: &IMMDevice) -> Result<EndpointView, CoreError> {
 
     let friendly_name = friendly_name(device)?;
 
-    // Enumerated as a render endpoint, so that is what it is if it will not
-    // say.
-    let flow = device_flow(device).unwrap_or(DataFlow::Render);
+    // Enumerated as a render endpoint, so that is what it is even if it will
+    // not say.
+    let flow = Some(device_flow(device).unwrap_or(DataFlow::Render));
 
     Ok(EndpointView {
         id,
@@ -1443,24 +1450,6 @@ fn device_flow(device: &IMMDevice) -> Option<DataFlow> {
         .inspect_err(|e| warn!(error = %e, "IMMEndpoint::GetDataFlow failed"))
         .ok()?;
     data_flow(flow)
-}
-
-/// A device's flow, read from the device when it can be reached and
-/// otherwise from its id. Endpoint ids carry the flow as the third field of
-/// their leading `{0.0.F.…}` group (0 playback, 1 recording); that layout is
-/// not documented, so it is only the fallback.
-fn resolve_flow(device: Option<&IMMDevice>, id: &EndpointId) -> DataFlow {
-    device
-        .and_then(device_flow)
-        .unwrap_or_else(|| flow_from_id(id))
-}
-
-fn flow_from_id(id: &str) -> DataFlow {
-    if id.starts_with("{0.0.1.") {
-        DataFlow::Capture
-    } else {
-        DataFlow::Render
-    }
 }
 
 /// Read `IMMDevice::GetId` and copy it into an owned `EndpointId`.
@@ -1601,23 +1590,14 @@ mod tests {
     /// actually delivers these callbacks is verified by running the binary
     /// against real hardware.
     ///
-    /// `OnDeviceAdded` and `OnDeviceStateChanged` are checked on the internal
-    /// channel rather than the event channel on purpose. The callbacks may not
+    /// `OnDeviceAdded`, `OnDeviceStateChanged` and `OnDeviceRemoved` are
+    /// checked on the internal channel rather than the event channel on
+    /// purpose; the removal rides along only to keep its order. The callbacks may not
     /// call into COM, so all they can do is capture the id; their events are
     /// not formed until the core thread has looked the device's display name
     /// and flow up. That second half needs a
     /// live device and an initialised apartment, so it is exercised by running
     /// against real hardware rather than here.
-    #[test]
-    fn an_unreachable_device_is_told_apart_by_its_id() {
-        assert_eq!(flow_from_id(TEST_ID), DataFlow::Render);
-        assert_eq!(
-            flow_from_id("{0.0.1.00000000}.{11111111-2222-3333-4444-555555555555}"),
-            DataFlow::Capture
-        );
-        assert_eq!(flow_from_id("unexpected"), DataFlow::Render);
-    }
-
     #[test]
     fn notification_callbacks_enqueue_owned_events() {
         let (tx, rx) = unbounded();
@@ -1653,6 +1633,13 @@ mod tests {
             }
             _ => panic!("expected DeviceStateChanged"),
         }
+        // The removal comes after the state change on the same channel, so
+        // the core can never hand the reducer a state change for a device
+        // already reported gone.
+        match raw_rx.try_recv().expect("DeviceRemoved") {
+            RawCoreEvent::DeviceRemoved { id } => assert_eq!(&*id, TEST_ID),
+            _ => panic!("expected DeviceRemoved"),
+        }
         assert!(
             raw_rx.try_recv().is_err(),
             "only the device callbacks use the internal channel here"
@@ -1675,10 +1662,6 @@ mod tests {
                 assert!(id.is_none(), "a null device id must become None");
             }
             _ => panic!("expected DefaultEndpointChanged"),
-        }
-        match rx.try_recv().expect("EndpointRemoved") {
-            AudioEvent::EndpointRemoved(id) => assert_eq!(&*id, TEST_ID),
-            _ => panic!("expected EndpointRemoved"),
         }
         assert!(rx.try_recv().is_err(), "no extra events expected");
     }
