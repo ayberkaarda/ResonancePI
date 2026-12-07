@@ -114,6 +114,7 @@ flowchart LR
 | **Toast** | STA (its own Win32 message loop, started the first time a toast is shown) | one hidden layered window, `WS_EX_LAYERED \| WS_EX_NOACTIVATE \| WS_EX_TRANSPARENT \| WS_EX_TOOLWINDOW \| WS_EX_TOPMOST` | the toast to show (a thread message), its hold and fade timers | nothing |
 | **Corner widget** | STA (its own Win32 message loop) | one layered window, `WS_EX_LAYERED \| WS_EX_TOPMOST \| WS_EX_TOOLWINDOW`: a badge at rest, a device list on hover | clicks, `WM_SETTINGCHANGE` | `ToggleOverlay` on a click on the badge or "Open panel"; `UiCommand::SwitchEndpoint` / `SetWidgetPosition` directly; `HideWidget` from its right-click "Hide icon" |
 | **Icon worker** | STA (started the first time the overlay asks for an icon, then idle in its queue) | nothing but the shell objects of the extraction in progress | process ids | RGBA pixels of application icons, back to the overlay |
+| **Profile file worker** | STA (one short-lived thread per export or import, only while it runs) | the Save or Open dialog, owned by the overlay's window; the file being written or read | the backend's reply (`ExportProfiles`, `PreviewImport`) | `UiCommand::ExportProfiles` / `PreviewImport`; the outcome, back to the overlay |
 
 The audio core is its own dedicated thread, explicitly initialized as MTA,
 because `RegisterSessionNotification` silently drops session notifications
@@ -313,6 +314,68 @@ choice reads "Unavailable", since Windows may still hold an earlier
 override. The card's controls are reached by Tab with the usual focus ring;
 Escape closes the list of outputs, then the card, then the panel.
 
+## Profiles: export, import and cleanup
+
+Settings › Profiles exports the saved levels to a file, imports one, and
+cleans up levels of applications not seen for a while. The pure document
+work lives in `resonance-state::profile_transfer` (`export_document`,
+`parse_import`, `apply_import`, `prune_stale`, no I/O); the reducer is the
+only thing that applies it, so the store keeps one owner.
+
+- **Export.** A worker thread shows the system Save dialog
+  (`IFileSaveDialog`, owned by the overlay's window so it stays above the
+  always-on-top panel, suggesting `resonance-profiles-YYYY-MM-DD.json` for
+  the local date), sends `UiCommand::ExportProfiles { include_settings,
+  reply }`, waits up to five seconds for the document and writes it next to
+  the target before moving it into place. The document is
+  `{ "format": "resonance-profiles", "version": 1, "exported_at", "store" }`,
+  where `store` has the repository's own shape (endpoints with their locks,
+  the application rules, and the settings unless they are left out).
+- **Import.** A worker shows the Open dialog, reads the file (at most
+  8 MiB, a byte-order mark dropped) and sends `UiCommand::PreviewImport`;
+  the reducer parses it and counts it against the store (`ImportSummary`:
+  devices, entries, new, replaced, whether it holds settings) without
+  changing anything. The panel then shows the preview; the user picks Merge
+  or Replace and whether to take the file's settings, and confirms with
+  `UiCommand::ImportProfiles`. A bare copy of `profiles.json` is accepted
+  too. Every failure is named: not JSON, not a profile file, a newer format,
+  nothing in it, a file that cannot be read or is too large, a backend that
+  did not answer.
+- **Applying an import.** Merge keeps the other entries and the metadata of
+  known devices; replace keeps only the file's. Imported entries count as
+  seen now, so the next cleanup does not undo the import. Application rules
+  follow the mode, a release still pending is never dropped, and an
+  application that loses its preferred output is marked for release.
+  Imported shortcuts that would share a combination keep the first, as on
+  load. The reducer then applies each playing application's saved level,
+  routes applications whose rules changed, and asks for an immediate write
+  (the debounce is skipped; the repository still rotates the previous
+  document into `.bak`). The reply carries the settings now in effect, which
+  the panel applies to what it holds itself (theme, shortcuts, autostart,
+  corner icon) without sending them back; the reducer thread applies an
+  autostart change to the registry like the toggle.
+- **Cleanup.** `Settings.prune_after_days` (default 90) is read into
+  `7..=365`, with zero meaning never; `UiCommand::SetPruneAfterDays` stores
+  it the same way and prunes at once. `StateManager::prune` removes the
+  entries whose time is strictly older than the age (an unknown time, the
+  epoch, is kept) and forgets a device left with no entry once it has not
+  been seen for as long, unless it is present, the default or bound to a
+  shortcut. An entry's time is when its level was last set or, at most a day
+  stale, when its application was last seen playing on the device, so a
+  level in daily use is never removed for being old. The reducer thread
+  prunes once at startup, after folding in the sessions the core hooked
+  during its bootstrap, and writes the result at once. The panel counts what
+  a cleanup would remove from the snapshot's `stored_entries` (every named
+  entry's time); stepping to an age that would remove entries, like "Clean
+  up now", waits for a confirmation.
+- **Last seen.** A saved row of an application that is not playing shows
+  that time as a caption ("Seen 3 days ago") when it is known.
+
+The file dialogs sit behind the `FileDialogs` trait (`file_dialog.rs`), and
+the flow around them in `transfer.rs`; the tests replace the dialogs with a
+scripted stand-in and play the backend's part on the command channel, so no
+dialog is ever shown by a test.
+
 ## Visual language and themes
 
 Both renderers — the `egui` panel and the GDI widget — draw from one
@@ -426,7 +489,9 @@ Single source of truth: `crates/resonance-core/src/messages.rs`.
   reducer (switch endpoint, set a session's volume/mute, forget a saved
   entry, lock a saved level, choose an application's output, set the panel's, the cycle's or a device's shortcut, set
   autostart, set the theme mode, preset or accent, set the corner
-  widget's visibility or position, toggle the overlay, quit).
+  widget's visibility or position, set the cleanup age, export, preview or
+  import the profiles — those three answered on a reply channel — toggle
+  the overlay, quit).
 - `Snapshot` — an owned, cheaply-cloneable read model published by the
   reducer after each step; the only thing the UI thread ever sees of the
   rest of the system. Besides endpoints and live sessions (each with its
@@ -436,7 +501,11 @@ Single source of truth: `crates/resonance-core/src/messages.rs`.
   audio core at startup, false in a build without the `switching`
   feature, which is what puts the UI into profile-only mode. Likewise each
   application's preferred output and whether routing is available, false
-  without the `app-routing` feature.
+  without the `app-routing` feature. And the cleanup age, every saved
+  entry's time (for counting what a cleanup would remove), how many devices
+  hold one, and when each listed saved entry was last seen.
+- `ImportMode` / `ImportSummary` / `ImportProblem` / `ImportedSettings` /
+  `ImportOutcome` — what the profile transfer commands carry and answer.
 - `ShortcutSet` / `DeviceHotkey` / `ShortcutAction` — every global shortcut
   and what it does, with the conflict rule described above.
 - `HotkeyConfig` / `RoleSet` / `ThemeMode` / `ThemeId` / `AccentId` — small
@@ -502,6 +571,11 @@ loading of every profile file written before it), not a theoretical one.
 The per-application rules follow the same rule: `SessionEntry.locked` and
 every field of `ProfileStore.apps` read any JSON value, and a rule that
 cannot be read — or one under a `pid:` key — is dropped on its own.
+
+Saved levels not seen for `Settings.prune_after_days` are removed once at
+startup and whenever the age changes, and that write, like an import's, is
+handed to the persistence thread at once instead of after the debounce (see
+"Profiles: export, import and cleanup").
 
 ## Hardening
 
