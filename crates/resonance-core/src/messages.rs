@@ -547,6 +547,10 @@ pub struct Snapshot {
     pub default_endpoint: Option<EndpointId>,
     /// The default playback endpoint per role, as far as it is known.
     pub role_defaults: RoleDefaults,
+    /// Counts every change to `role_defaults`. Unlike `revision`, which any
+    /// change moves, this one moving means Windows reported a new default
+    /// for some role.
+    pub role_sequence: u64,
     /// The roles a switch changes (`Settings.switch_roles`).
     pub switch_roles: RoleSet,
     pub live_sessions: Arc<[SessionView]>,
@@ -829,6 +833,7 @@ mod tests {
             known_endpoints: Arc::from(Vec::new()),
             default_endpoint: default.map(Arc::from),
             role_defaults: RoleDefaults::default(),
+            role_sequence: 0,
             switch_roles: RoleSet::all(),
             live_sessions: Arc::from(Vec::new()),
             saved: Arc::from(Vec::new()),
