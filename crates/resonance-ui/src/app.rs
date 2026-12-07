@@ -266,6 +266,9 @@ impl Drop for ResonanceApp {
     fn drop(&mut self) {
         // The context is about to become invalid; stop handing it out.
         *lock(&self.waker) = None;
+        // A recorder left listening would keep every shortcut released while
+        // the panel is closed.
+        self.state().cancel_recording();
     }
 }
 

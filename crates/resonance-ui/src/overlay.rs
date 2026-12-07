@@ -7,12 +7,13 @@
 //!
 //! # Shape of the thing
 //!
-//! One fixed-size pane with three views. The apps view carries a title bar, a
+//! One fixed-size pane with four views. The apps view carries a title bar, a
 //! row of device tabs, a line naming the selected device and whether it is
 //! the Windows default, one row per application playing on it, and a footer.
 //! The settings view replaces it behind a back arrow rather than stacking
 //! under the list, and the appearance view (theme presets, accent, light or
-//! dark) replaces the settings view the same way. Every colour comes from
+//! dark) and the shortcuts view (the panel's shortcut, "next device", and one
+//! per device) replace the settings view the same way. Every colour comes from
 //! the active [`Palette`] and every size from [`metrics`]; layout is done
 //! with explicit rectangles so the pane keeps the designed geometry whichever
 //! font ends up drawing it.
@@ -29,11 +30,11 @@ use egui::{
 };
 use resonance_core::messages::{
     EndpointId, EndpointState, EndpointView, HotkeyConfig, ProcessKey, SavedEntryView,
-    SessionInstanceId, SessionState, SessionView, Snapshot, ThemeMode, UiCommand,
+    SessionInstanceId, SessionState, SessionView, ShortcutAction, Snapshot, ThemeMode, UiCommand,
 };
 
 use crate::app_icon::IconLoader;
-use crate::hotkey::{self, HotkeyControl};
+use crate::hotkey::{self, AssignError, HotkeyControl, Status};
 use crate::theme::{self, metrics, AccentId, Palette, ThemeId, Variant};
 use crate::SharedSettings;
 
@@ -60,7 +61,7 @@ const MODIFIER_REQUIRED: &str = "Hold Ctrl, Alt or Shift as well.";
 
 /// Shown when the system refused a combination, and when the shortcut could
 /// not be registered at startup.
-const SHORTCUT_UNAVAILABLE: &str = "Could not register that shortcut; it may be in use.";
+const SHORTCUT_UNAVAILABLE: &str = "In use by another app. Try another combination.";
 
 /// The window's inner size. In transparent mode it carries a margin around
 /// the panel for the shadow; in opaque mode the panel fills it.
@@ -80,13 +81,22 @@ enum View {
     Settings,
     /// The theme picker, reached from the settings view.
     Appearance,
+    /// Every global shortcut, reached from the settings view.
+    Shortcuts,
+}
+
+/// One line of feedback about the shortcut being recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Notice {
+    action: ShortcutAction,
+    text: String,
 }
 
 /// Presentation state that survives the overlay window being destroyed and
 /// recreated, but not a process restart.
 pub(crate) struct OverlayState {
     tx: Sender<UiCommand>,
-    /// The shortcut in effect, shared with the loop that waits while the
+    /// Every shortcut in effect, shared with the loop that waits while the
     /// overlay is closed. Recording a new combination registers it here, so the
     /// change takes hold immediately rather than on the next start.
     hotkey: Arc<HotkeyControl>,
@@ -97,10 +107,10 @@ pub(crate) struct OverlayState {
     opacity: f32,
     opaque_mode: bool,
     view: View,
-    /// Set while the settings view is listening for the combination to store.
-    recording_hotkey: bool,
-    /// One line of feedback about the shortcut, shown under its row.
-    hotkey_notice: Option<&'static str>,
+    /// The shortcut the shortcuts view is listening for a combination for.
+    recording: Option<ShortcutAction>,
+    /// Feedback about the recording, shown under its row.
+    notice: Option<Notice>,
     /// Last known top-left corner of the overlay window.
     position: Option<Pos2>,
     close_requested: bool,
@@ -110,6 +120,8 @@ pub(crate) struct OverlayState {
     /// Set when Escape leaves the appearance view, so the keyboard lands back
     /// on the settings row that opened it rather than at the top.
     focus_theme_row: bool,
+    /// The same, for the shortcuts view and its row.
+    focus_shortcuts_row: bool,
 }
 
 impl OverlayState {
@@ -127,12 +139,13 @@ impl OverlayState {
             opacity: DEFAULT_OPACITY,
             opaque_mode: false,
             view: View::Apps,
-            recording_hotkey: false,
-            hotkey_notice: None,
+            recording: None,
+            notice: None,
             position: None,
             close_requested: false,
             restart_requested: false,
             focus_theme_row: false,
+            focus_shortcuts_row: false,
         }
     }
 
@@ -221,43 +234,105 @@ impl OverlayState {
         snapshot.endpoints.first().map(|e| e.id.clone())
     }
 
-    fn start_recording_hotkey(&mut self) {
-        self.recording_hotkey = true;
-        self.hotkey_notice = None;
+    /// Starts listening for a combination for `action`.
+    ///
+    /// Every shortcut is released while the recorder listens, so a
+    /// combination this application already uses reaches it — and is
+    /// reported as taken — instead of firing.
+    fn start_recording(&mut self, action: ShortcutAction) {
+        self.recording = Some(action);
+        self.notice = None;
+        self.hotkey.pause();
     }
 
-    fn cancel_recording_hotkey(&mut self) {
-        self.recording_hotkey = false;
-        self.hotkey_notice = None;
+    /// Stops listening, if the recorder was, and takes the shortcuts back.
+    pub(crate) fn cancel_recording(&mut self) {
+        self.notice = None;
+        if self.recording.take().is_some() {
+            self.hotkey.resume();
+        }
+    }
+
+    fn is_recording(&self, action: &ShortcutAction) -> bool {
+        self.recording.as_ref() == Some(action)
     }
 
     /// Puts a recorded combination into effect and asks the backend to keep it.
     ///
     /// The command is only sent once the system has accepted the combination,
-    /// so a shortcut that does not work is never saved. A refusal leaves the
-    /// recorder listening.
-    fn store_recorded_hotkey(&mut self, config: HotkeyConfig) {
+    /// so a shortcut that does not work is never saved. A refusal — a bare
+    /// key, a combination another shortcut has, or one another application
+    /// owns — leaves the recorder listening and says why.
+    fn store_recorded(&mut self, config: HotkeyConfig) {
+        let Some(action) = self.recording.clone() else {
+            return;
+        };
+        let refuse = |state: &mut Self, text: String| {
+            state.notice = Some(Notice {
+                action: action.clone(),
+                text,
+            });
+        };
+
         if !hotkey::has_modifier(config) {
-            self.hotkey_notice = Some(MODIFIER_REQUIRED);
+            refuse(self, MODIFIER_REQUIRED.to_owned());
             return;
         }
 
-        if !self.hotkey.apply(config) {
-            self.hotkey_notice = Some(SHORTCUT_UNAVAILABLE);
-            return;
+        match self.hotkey.assign(&action, Some(config)) {
+            Ok(changed) => {
+                self.recording = None;
+                self.notice = None;
+                if changed {
+                    self.send(shortcut_command(&action, Some(config)));
+                }
+            }
+            Err(AssignError::Conflict(other)) => {
+                let text = format!("Already used for {}.", self.shortcut_name(&other));
+                refuse(self, text);
+            }
+            Err(AssignError::Unavailable) => refuse(self, SHORTCUT_UNAVAILABLE.to_owned()),
         }
-
-        self.recording_hotkey = false;
-        self.hotkey_notice = None;
-        self.send(UiCommand::SetHotkey(config));
     }
 
-    /// The line shown under the shortcut row, if there is one. A shortcut the
-    /// system never accepted is reported even when the recorder is closed.
-    fn hotkey_notice(&self) -> Option<&'static str> {
-        self.hotkey_notice.or_else(|| {
-            (!self.recording_hotkey && !self.hotkey.is_registered()).then_some(SHORTCUT_UNAVAILABLE)
-        })
+    /// Removes the shortcut for `action` and asks the backend to forget it.
+    /// A recording in progress on any row ends first, so the shortcuts are
+    /// never taken back while a recorder still listens.
+    fn clear_shortcut(&mut self, action: &ShortcutAction) {
+        self.cancel_recording();
+        if let Ok(true) = self.hotkey.assign(action, None) {
+            self.send(shortcut_command(action, None));
+        }
+    }
+
+    /// The line shown under a shortcut's row, if there is one, and whether
+    /// it reports an error. While the recorder listens for that row, its own
+    /// feedback; otherwise, a combination the system refused.
+    fn notice_for(&self, action: &ShortcutAction) -> Option<&str> {
+        if self.is_recording(action) {
+            return self
+                .notice
+                .as_ref()
+                .filter(|notice| &notice.action == action)
+                .map(|notice| notice.text.as_str());
+        }
+        (self.hotkey.status(action) == Status::Refused).then_some(SHORTCUT_UNAVAILABLE)
+    }
+
+    /// What a shortcut is called in a message about it.
+    fn shortcut_name(&self, action: &ShortcutAction) -> String {
+        match action {
+            ShortcutAction::OpenPanel => "the panel".to_owned(),
+            ShortcutAction::CycleDevice => "Next device".to_owned(),
+            ShortcutAction::SwitchTo(id) => self
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.endpoint_name(id))
+                .map_or_else(
+                    || "another device".to_owned(),
+                    |name| base_name(&name).to_owned(),
+                ),
+        }
     }
 
     /// Records the "start with Windows" choice, made here or from the tray.
@@ -302,6 +377,18 @@ impl OverlayState {
         if self.tx.send(command).is_err() {
             tracing::warn!("the backend is no longer accepting commands");
         }
+    }
+}
+
+/// The command that stores `action`'s new combination.
+fn shortcut_command(action: &ShortcutAction, combo: Option<HotkeyConfig>) -> UiCommand {
+    match (action, combo) {
+        (ShortcutAction::OpenPanel, combo) => UiCommand::SetHotkey(combo.unwrap_or_default()),
+        (ShortcutAction::CycleDevice, combo) => UiCommand::SetCycleHotkey(combo),
+        (ShortcutAction::SwitchTo(id), hotkey) => UiCommand::SetDeviceHotkey {
+            endpoint: id.clone(),
+            hotkey,
+        },
     }
 }
 
@@ -496,13 +583,14 @@ pub(crate) fn draw(ui: &mut Ui, state: &mut OverlayState, icons: &mut IconLoader
         View::Apps => draw_apps_view(ui, state, icons, &palette, panel),
         View::Settings => draw_settings_view(ui, state, &palette, panel),
         View::Appearance => draw_appearance_view(ui, state, &palette, panel),
+        View::Shortcuts => draw_shortcuts_view(ui, state, &palette, panel),
     }
 }
 
-/// Escape steps back: out of appearance, out of settings, then closed. While the recorder is
-/// listening, Escape belongs to it.
+/// Escape steps back: out of appearance or shortcuts, out of settings, then
+/// closed. While the recorder is listening, Escape belongs to it.
 fn handle_escape(ui: &Ui, state: &mut OverlayState) {
-    if state.recording_hotkey || !ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+    if state.recording.is_some() || !ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
         return;
     }
 
@@ -510,6 +598,10 @@ fn handle_escape(ui: &Ui, state: &mut OverlayState) {
         View::Appearance => {
             state.view = View::Settings;
             state.focus_theme_row = true;
+        }
+        View::Shortcuts => {
+            state.view = View::Settings;
+            state.focus_shortcuts_row = true;
         }
         View::Settings => state.view = View::Apps,
         View::Apps => state.close_requested = true,
@@ -832,19 +924,21 @@ fn icon_button(
 }
 
 /// A text button on a quiet face, 26 tall, laid out leftwards from `right`.
+/// `name` is what a screen reader announces, when the visible label alone
+/// would not say which row the button belongs to.
 fn text_button(
     ui: &mut Ui,
     palette: &Palette,
-    right: f32,
-    center_y: f32,
+    (right, center_y): (f32, f32),
     id: impl std::hash::Hash + std::fmt::Debug,
     label: &str,
+    name: &str,
 ) -> Response {
     let galley = line(ui, label, metrics::TYPE_LABEL, palette.ink_primary, 200.0);
     let size = vec2(galley.size().x + 20.0, 26.0);
     let rect = Rect::from_min_size(pos2(right - size.x, center_y - size.y / 2.0), size);
     let response = ui.interact(rect, ui.id().with(id), Sense::click());
-    describe(&response, WidgetType::Button, label);
+    describe(&response, WidgetType::Button, name);
 
     let fill = if response.is_pointer_button_down_on() || response.hovered() {
         palette.fill_pressed
@@ -1070,10 +1164,13 @@ fn draw_back_title(
     );
     let label = match back_to {
         View::Apps => "Back to apps",
-        View::Settings | View::Appearance => "Back to settings",
+        View::Settings | View::Appearance | View::Shortcuts => "Back to settings",
     };
     if icon_button(ui, palette, back, "back", label, paint_back).clicked() {
-        state.cancel_recording_hotkey();
+        state.cancel_recording();
+        if state.view == View::Shortcuts {
+            state.focus_shortcuts_row = true;
+        }
         state.view = back_to;
     }
     let title = line(ui, title, metrics::TYPE_BODY, palette.ink_primary, 200.0);
@@ -2066,20 +2163,16 @@ fn draw_settings_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, 
     let bar = Rect::from_min_size(panel.min, vec2(panel.width(), metrics::TITLE_BAR));
     draw_back_title(ui, state, palette, bar, "Settings", View::Apps);
 
-    if state.recording_hotkey {
-        read_recorded_hotkey(ui, state);
-    }
-
     let left = panel.left() + 10.0;
     let right = panel.right() - 10.0;
 
-    // Shortcut.
-    let y = section_label(ui, palette, left, bar.bottom(), "Shortcut");
-    let notice = state.hotkey_notice();
-    let card_height = 42.0 + if notice.is_some() { 22.0 } else { 0.0 };
-    let card = Rect::from_min_max(pos2(left, y), pos2(right, y + card_height));
-    paint_card(ui, palette, state, card, 0);
-    draw_shortcut_row(ui, state, palette, card, notice);
+    // Keyboard.
+    let y = section_label(ui, palette, left, bar.bottom(), "Keyboard");
+    let card = Rect::from_min_max(pos2(left, y), pos2(right, y + 40.0));
+    paint_card(ui, palette, state, card, 1);
+    if shortcuts_nav_row(ui, state, palette, card) {
+        state.view = View::Shortcuts;
+    }
 
     // Startup.
     let y = section_label(ui, palette, left, card.bottom() + 12.0, "Startup");
@@ -2115,7 +2208,6 @@ fn draw_settings_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, 
     paint_card(ui, palette, state, card, 3);
     let rows = card_rows(card, 3);
     if theme_nav_row(ui, state, palette, rows[0]) {
-        state.cancel_recording_hotkey();
         state.view = View::Appearance;
     }
     draw_opacity_row(ui, state, palette, rows[1]);
@@ -2222,103 +2314,409 @@ fn setting_switch(
     switch(ui, palette, rect, id, label, on).clicked()
 }
 
-fn draw_shortcut_row(
+/// The settings view's way into the shortcuts view: the panel's
+/// combination, or how many shortcuts are set, beside a forward arrow — or a
+/// warning when one of them could not be registered. Returns whether it was
+/// activated.
+fn shortcuts_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, row: Rect) -> bool {
+    let shortcuts = state.hotkey.shortcuts();
+    let count = shortcuts.bindings().len();
+    let refused = state.hotkey.any_refused();
+    let summary = if refused {
+        "Needs attention".to_owned()
+    } else if count == 1 {
+        hotkey::describe(shortcuts.open_panel)
+    } else {
+        format!("{count} set")
+    };
+
+    let hit = row.shrink2(vec2(4.0, 3.0));
+    let response = ui.interact(hit, ui.id().with("shortcuts-nav"), Sense::click());
+    if std::mem::take(&mut state.focus_shortcuts_row) {
+        response.request_focus();
+    }
+    describe(
+        &response,
+        WidgetType::Button,
+        &format!("Shortcuts, {summary}"),
+    );
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(hit, control_radius(), palette.fill_hover);
+    }
+
+    let y = row.center().y;
+    let text = line(
+        ui,
+        "Shortcuts",
+        metrics::TYPE_BODY,
+        palette.ink_primary,
+        160.0,
+    );
+    draw_left(ui.painter(), text, row.left() + metrics::SPACE_CARD_PAD, y);
+
+    let chevron = square(pos2(row.right() - metrics::SPACE_CARD_PAD - 6.0, y), 12.0);
+    paint_forward(ui.painter(), chevron, palette.ink_secondary);
+    let ink = if refused {
+        palette.danger
+    } else {
+        palette.ink_secondary
+    };
+    let text = line(ui, &summary, metrics::TYPE_LABEL, ink, 120.0);
+    let text = draw_right(ui.painter(), text, chevron.left() - 6.0, y);
+    if refused {
+        paint_ringed_mark(
+            ui.painter(),
+            square(pos2(text.left() - 10.0, y), 14.0),
+            palette.danger,
+            true,
+        );
+    }
+
+    focus_ring(ui, palette, &response, control_radius());
+    response.clicked()
+}
+
+// -------------------------------------------------------- shortcuts view
+
+/// Height of one shortcut row, and of the line a notice adds under it.
+const SHORTCUT_ROW: f32 = 40.0;
+const SHORTCUT_NOTICE: f32 = 22.0;
+
+/// What one row of the shortcuts view is for.
+struct ShortcutRowSpec<'a> {
+    action: ShortcutAction,
+    /// What the row is called.
+    label: &'a str,
+    /// A second, quieter line: the device's model, or that it is not
+    /// connected.
+    detail: Option<&'a str>,
+    /// Whether the device is connected; a device that is not is named in a
+    /// quieter ink, but its shortcut can still be set.
+    present: bool,
+    /// Whether the shortcut can be removed. The panel's cannot; its row
+    /// still keeps the clear button's place, so every row's buttons line up.
+    clearable: bool,
+}
+
+impl ShortcutRowSpec<'_> {
+    fn height(&self, state: &OverlayState) -> f32 {
+        SHORTCUT_ROW
+            + if state.notice_for(&self.action).is_some() {
+                SHORTCUT_NOTICE
+            } else {
+                0.0
+            }
+    }
+}
+
+/// The panel's shortcut, then "next device" and one row per device the
+/// profile store knows, each with its combination, a button to record a new
+/// one, and — where a shortcut can be removed — a button to clear it.
+fn draw_shortcuts_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, panel: Rect) {
+    let bar = Rect::from_min_size(panel.min, vec2(panel.width(), metrics::TITLE_BAR));
+    draw_back_title(ui, state, palette, bar, "Shortcuts", View::Settings);
+
+    if state.recording.is_some() {
+        read_recorded_hotkey(ui, state);
+    }
+
+    let devices: Vec<EndpointView> = state
+        .snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.known_endpoints.to_vec())
+        .unwrap_or_default();
+    let profile_only = state
+        .snapshot
+        .as_ref()
+        .is_some_and(|snapshot| !snapshot.switching_available);
+
+    let footer = Rect::from_min_max(
+        pos2(panel.left(), panel.bottom() - metrics::FOOTER),
+        panel.max,
+    );
+    let list = Rect::from_min_max(
+        pos2(panel.left(), bar.bottom()),
+        pos2(panel.right(), footer.top()),
+    );
+
+    let device_rows: Vec<(String, Option<String>, EndpointView)> = devices
+        .into_iter()
+        .map(|endpoint| {
+            let name = base_name(&endpoint.friendly_name).to_owned();
+            let detail = if endpoint.state == EndpointState::Active {
+                qualifier(&endpoint.friendly_name).map(str::to_owned)
+            } else {
+                Some("Not connected".to_owned())
+            };
+            (name, detail, endpoint)
+        })
+        .collect();
+
+    ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .max_height(list.height())
+            .show(ui, |ui| {
+                let panel_rows = [ShortcutRowSpec {
+                    action: ShortcutAction::OpenPanel,
+                    label: "Show or hide",
+                    detail: None,
+                    present: true,
+                    clearable: false,
+                }];
+                shortcut_card(ui, state, palette, "Panel", &panel_rows);
+
+                let mut rows = vec![ShortcutRowSpec {
+                    action: ShortcutAction::CycleDevice,
+                    label: "Next device",
+                    detail: None,
+                    present: true,
+                    clearable: true,
+                }];
+                rows.extend(
+                    device_rows
+                        .iter()
+                        .map(|(name, detail, endpoint)| ShortcutRowSpec {
+                            action: ShortcutAction::SwitchTo(endpoint.id.clone()),
+                            label: name,
+                            detail: detail.as_deref(),
+                            present: endpoint.state == EndpointState::Active,
+                            clearable: true,
+                        }),
+                );
+                shortcut_card(ui, state, palette, "Output devices", &rows);
+                ui.add_space(8.0);
+            });
+    });
+
+    let note = if profile_only {
+        "Profile-only: device shortcuts can only explain."
+    } else {
+        "Shortcuts work everywhere in Windows."
+    };
+    draw_footer(ui, palette, footer, note, "", true);
+}
+
+/// A titled card of shortcut rows, laid out in the scroll area's flow.
+fn shortcut_card(
     ui: &mut Ui,
     state: &mut OverlayState,
     palette: &Palette,
-    card: Rect,
-    notice: Option<&'static str>,
+    title: &str,
+    rows: &[ShortcutRowSpec<'_>],
 ) {
-    let row = Rect::from_min_size(card.min, vec2(card.width(), 42.0));
-    let y = row.center().y;
-    let label = line(
-        ui,
-        "Show or hide",
-        metrics::TYPE_BODY,
-        palette.ink_primary,
-        120.0,
-    );
-    draw_left(ui.painter(), label, row.left() + metrics::SPACE_CARD_PAD, y);
-
-    let recording = state.recording_hotkey;
-    let button = text_button(
+    let width = ui.available_width();
+    let (heading, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+    section_label(
         ui,
         palette,
-        row.right() - 8.0,
-        y,
-        "shortcut-button",
-        if recording { "Cancel" } else { "Change" },
+        heading.left() + 10.0,
+        heading.top() + 8.0,
+        title,
     );
-    let button_left = button.rect.left();
-    let hint = if recording {
-        "Keep the current shortcut"
+
+    let height: f32 = rows.iter().map(|row| row.height(state)).sum();
+    let (card, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let card = Rect::from_min_max(
+        pos2(card.left() + 10.0, card.top()),
+        pos2(card.right() - 10.0, card.bottom()),
+    );
+    let [r, g, b, _] = palette.surface_raised.to_srgba_unmultiplied();
+    ui.painter().rect(
+        card,
+        CornerRadius::same(metrics::RADIUS_CARD),
+        Color32::from_rgba_unmultiplied(r, g, b, state.backdrop_alpha()),
+        Stroke::new(1.0, palette.hairline),
+        StrokeKind::Inside,
+    );
+
+    let mut top = card.top();
+    for (index, spec) in rows.iter().enumerate() {
+        let row = Rect::from_min_size(
+            pos2(card.left(), top),
+            vec2(card.width(), spec.height(state)),
+        );
+        if index > 0 {
+            hline(
+                ui.painter(),
+                palette,
+                card.left() + 12.0,
+                card.right() - 12.0,
+                row.top() - 0.5,
+            );
+        }
+        shortcut_row(ui, state, palette, row, spec);
+        top = row.bottom();
+    }
+}
+
+/// One shortcut: its name on the left; on the right its combination drawn as
+/// key caps (or the recorder's prompt while it listens), a button to record
+/// a new one and, where allowed, a button to clear it. A notice under the
+/// row says why a combination was refused.
+fn shortcut_row(
+    ui: &mut Ui,
+    state: &mut OverlayState,
+    palette: &Palette,
+    row: Rect,
+    spec: &ShortcutRowSpec<'_>,
+) {
+    let line_rect = Rect::from_min_size(row.min, vec2(row.width(), SHORTCUT_ROW));
+    let y = line_rect.center().y;
+    let action = &spec.action;
+    let recording = state.is_recording(action);
+    let bound = state.hotkey.shortcuts().get(action);
+    let notice = state.notice_for(action).map(str::to_owned);
+    let error = notice.is_some();
+    let id = ui.id().with(("shortcut", action));
+
+    // Buttons, right to left.
+    let slot = Rect::from_min_size(
+        pos2(
+            line_rect.right() - 8.0 - metrics::ROW_BUTTON,
+            y - metrics::ROW_BUTTON / 2.0,
+        ),
+        Vec2::splat(metrics::ROW_BUTTON),
+    );
+    if spec.clearable && bound.is_some() && !recording {
+        let name = format!("Clear shortcut for {}", spec.label);
+        if icon_button(ui, palette, slot, id.with("clear"), &name, paint_close).clicked() {
+            state.clear_shortcut(action);
+        }
+    }
+    let right = slot.left() - 4.0;
+
+    let (label, name) = if recording {
+        ("Cancel", format!("Cancel recording for {}", spec.label))
+    } else if bound.is_some() {
+        ("Change", format!("Change shortcut for {}", spec.label))
     } else {
-        "Record a new combination for showing and hiding the panel"
+        ("Set", format!("Set shortcut for {}", spec.label))
     };
-    if button.on_hover_text(hint).clicked() {
+    let button = text_button(ui, palette, (right, y), id.with("record"), label, &name);
+    if button.gained_focus() {
+        button.scroll_to_me(None);
+    }
+    let button_left = button.rect.left();
+    if button.clicked() {
         if recording {
-            state.cancel_recording_hotkey();
+            state.cancel_recording();
         } else {
-            state.start_recording_hotkey();
+            state.cancel_recording();
+            state.start_recording(action.clone());
             surrender_keyboard_focus(ui);
         }
     }
+    let recording = state.is_recording(action);
 
-    if state.recording_hotkey {
+    // The combination, or the recorder's prompt.
+    let combo_right = button_left - 8.0;
+    let combo_left = if recording {
         let text = line(
             ui,
             RECORDING_PROMPT,
             metrics::TYPE_LABEL,
             palette.accent,
-            160.0,
+            140.0,
         );
         let size = vec2(text.size().x + 20.0, 26.0);
-        let field = Rect::from_min_size(pos2(button_left - 8.0 - size.x, y - 13.0), size);
+        let field = Rect::from_min_size(pos2(combo_right - size.x, y - 13.0), size);
+        let stroke = if error {
+            palette.danger
+        } else {
+            palette.accent
+        };
         ui.painter().rect(
             field,
             control_radius(),
             palette.accent_tint,
-            Stroke::new(1.5, palette.accent),
+            Stroke::new(1.5, stroke),
             StrokeKind::Inside,
         );
         draw_centered(ui.painter(), text, field.center());
-    } else {
-        let combination = hotkey::describe(state.hotkey.config());
-        let mut right = button_left - 8.0;
-        for key in combination.split('+').rev() {
-            let text = line(ui, key, metrics::TYPE_LABEL, palette.ink_primary, 80.0);
+        field.left()
+    } else if let Some(combo) = bound {
+        let outline = if error {
+            palette.danger
+        } else {
+            theme::with_alpha(palette.ink_secondary, 0.35)
+        };
+        let ink = if error {
+            palette.danger
+        } else {
+            palette.ink_primary
+        };
+        let mut x = combo_right;
+        for key in hotkey::describe(combo).split('+').rev() {
+            let text = line(ui, key, metrics::TYPE_LABEL, ink, 80.0);
             let size = vec2(text.size().x + 12.0, text.size().y + 2.0);
-            let cap = Rect::from_min_size(pos2(right - size.x, y - size.y / 2.0), size);
+            let cap = Rect::from_min_size(pos2(x - size.x, y - size.y / 2.0), size);
             ui.painter().rect(
                 cap,
                 CornerRadius::same(4),
                 Color32::TRANSPARENT,
-                Stroke::new(1.0, theme::with_alpha(palette.ink_secondary, 0.35)),
+                Stroke::new(1.0, outline),
                 StrokeKind::Inside,
             );
             draw_centered(ui.painter(), text, cap.center());
-            right = cap.left() - 4.0;
+            x = cap.left() - 4.0;
+        }
+        x
+    } else {
+        let text = line(
+            ui,
+            "Not set",
+            metrics::TYPE_LABEL,
+            palette.ink_disabled,
+            80.0,
+        );
+        draw_right(ui.painter(), text, combo_right, y).left()
+    };
+
+    // The name, and its quieter second line.
+    let left = line_rect.left() + metrics::SPACE_CARD_PAD;
+    let width = (combo_left - 8.0 - left).max(24.0);
+    let ink = if spec.present {
+        palette.ink_primary
+    } else {
+        palette.ink_secondary
+    };
+    match spec.detail {
+        Some(detail) => {
+            let title = line(ui, spec.label, metrics::TYPE_BODY, ink, width);
+            let detail = line(
+                ui,
+                detail,
+                metrics::TYPE_CAPTION,
+                palette.ink_secondary,
+                width,
+            );
+            draw_left(ui.painter(), title, left, y - 7.0);
+            draw_left(ui.painter(), detail, left, y + 9.0);
+        }
+        None => {
+            let title = line(ui, spec.label, metrics::TYPE_BODY, ink, width);
+            draw_left(ui.painter(), title, left, y);
         }
     }
 
     if let Some(notice) = notice {
-        let color = if state.recording_hotkey {
-            palette.danger
-        } else {
-            palette.ink_secondary
-        };
-        let notice_y = row.bottom() + 5.0;
+        let notice_y = line_rect.bottom() + 2.0;
         paint_ringed_mark(
             ui.painter(),
-            Rect::from_min_size(
-                pos2(row.left() + metrics::SPACE_CARD_PAD, notice_y),
-                Vec2::splat(12.0),
-            ),
-            color,
+            Rect::from_min_size(pos2(left, notice_y), Vec2::splat(12.0)),
+            palette.danger,
             true,
         );
-        let text = line(ui, notice, metrics::TYPE_CAPTION, color, row.width() - 42.0);
-        draw_left(ui.painter(), text, row.left() + 30.0, notice_y + 6.0);
+        let text = line(
+            ui,
+            &notice,
+            metrics::TYPE_CAPTION,
+            palette.danger,
+            row.width() - 42.0,
+        );
+        draw_left(ui.painter(), text, left + 18.0, notice_y + 6.0);
     }
 }
 
@@ -2902,16 +3300,21 @@ fn read_recorded_hotkey(ui: &Ui, state: &mut OverlayState) {
         };
 
         if key == egui::Key::Escape {
-            state.cancel_recording_hotkey();
+            state.cancel_recording();
             return;
         }
 
         let Some(vk) = hotkey::egui_key_to_vk(key) else {
-            state.hotkey_notice = Some(KEY_NOT_SUPPORTED);
+            if let Some(action) = state.recording.clone() {
+                state.notice = Some(Notice {
+                    action,
+                    text: KEY_NOT_SUPPORTED.to_owned(),
+                });
+            }
             continue;
         };
 
-        state.store_recorded_hotkey(HotkeyConfig {
+        state.store_recorded(HotkeyConfig {
             ctrl: modifiers.ctrl,
             alt: modifiers.alt,
             shift: modifiers.shift,
@@ -2933,17 +3336,26 @@ fn surrender_keyboard_focus(ui: &Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hotkey::FakeRegistrar;
     use crossbeam_channel::unbounded;
+    use resonance_core::messages::ShortcutSet;
 
-    /// A state whose shortcut control holds no registration, so the tests
-    /// never touch the machine's real hotkey table.
+    /// A state whose shortcut control registers through a stand-in, so the
+    /// tests never touch the machine's real hotkey table.
     fn state() -> OverlayState {
         state_with_channel().0
     }
 
     fn state_with_channel() -> (OverlayState, crossbeam_channel::Receiver<UiCommand>) {
+        state_with_registrar(FakeRegistrar::default())
+    }
+
+    fn state_with_registrar(
+        fake: FakeRegistrar,
+    ) -> (OverlayState, crossbeam_channel::Receiver<UiCommand>) {
         let (tx, rx) = unbounded();
-        let hotkey = HotkeyControl::new(HotkeyConfig::default(), || {});
+        let hotkey = HotkeyControl::with_registrar(ShortcutSet::default(), Box::new(fake));
+        hotkey.start();
         let shared = Arc::new(SharedSettings::new(
             false,
             true,
@@ -3233,24 +3645,44 @@ mod tests {
         );
     }
 
+    fn combo(key: u32) -> HotkeyConfig {
+        HotkeyConfig {
+            ctrl: true,
+            alt: false,
+            shift: true,
+            win: false,
+            key,
+        }
+    }
+
+    fn to(id: &str) -> ShortcutAction {
+        ShortcutAction::SwitchTo(Arc::from(id))
+    }
+
     #[test]
     fn recording_can_be_left_the_way_it_was_entered() {
-        let mut s = state();
-        assert!(!s.recording_hotkey);
+        let fake = FakeRegistrar::default();
+        let (mut s, _rx) = state_with_registrar(fake.clone());
+        assert!(s.recording.is_none());
 
-        s.start_recording_hotkey();
-        assert!(s.recording_hotkey);
+        s.start_recording(ShortcutAction::CycleDevice);
+        assert!(s.is_recording(&ShortcutAction::CycleDevice));
+        assert!(
+            fake.registered().is_empty(),
+            "shortcuts are released while recording"
+        );
 
-        s.cancel_recording_hotkey();
-        assert!(!s.recording_hotkey);
+        s.cancel_recording();
+        assert!(s.recording.is_none());
+        assert_eq!(fake.registered(), vec![HotkeyConfig::default()]);
     }
 
     #[test]
     fn a_combination_without_a_modifier_is_not_stored() {
         let (mut s, rx) = state_with_channel();
-        s.start_recording_hotkey();
+        s.start_recording(ShortcutAction::OpenPanel);
 
-        s.store_recorded_hotkey(HotkeyConfig {
+        s.store_recorded(HotkeyConfig {
             ctrl: false,
             alt: false,
             shift: false,
@@ -3258,28 +3690,141 @@ mod tests {
             key: 0x56,
         });
 
-        assert!(s.recording_hotkey);
-        assert_eq!(s.hotkey_notice, Some(MODIFIER_REQUIRED));
+        assert!(s.is_recording(&ShortcutAction::OpenPanel));
+        assert_eq!(
+            s.notice_for(&ShortcutAction::OpenPanel),
+            Some(MODIFIER_REQUIRED)
+        );
         assert!(rx.try_recv().is_err(), "nothing may be saved");
     }
 
     #[test]
-    fn an_unregistered_shortcut_is_reported_without_recording() {
-        let s = state();
+    fn a_shortcut_the_system_refused_is_reported_without_recording() {
+        let fake = FakeRegistrar::default();
+        fake.refuse(HotkeyConfig::default());
+        let (s, _rx) = state_with_registrar(fake);
 
-        assert!(!s.hotkey.is_registered());
-        assert_eq!(s.hotkey_notice(), Some(SHORTCUT_UNAVAILABLE));
+        assert_eq!(
+            s.notice_for(&ShortcutAction::OpenPanel),
+            Some(SHORTCUT_UNAVAILABLE)
+        );
     }
 
     #[test]
     fn the_recorder_shows_its_own_feedback_while_it_is_open() {
-        let mut s = state();
-        s.start_recording_hotkey();
+        let fake = FakeRegistrar::default();
+        fake.refuse(HotkeyConfig::default());
+        let (mut s, _rx) = state_with_registrar(fake);
+        s.start_recording(ShortcutAction::OpenPanel);
 
-        assert_eq!(s.hotkey_notice(), None);
+        assert_eq!(s.notice_for(&ShortcutAction::OpenPanel), None);
 
-        s.hotkey_notice = Some(KEY_NOT_SUPPORTED);
-        assert_eq!(s.hotkey_notice(), Some(KEY_NOT_SUPPORTED));
+        s.notice = Some(Notice {
+            action: ShortcutAction::OpenPanel,
+            text: KEY_NOT_SUPPORTED.to_owned(),
+        });
+        assert_eq!(
+            s.notice_for(&ShortcutAction::OpenPanel),
+            Some(KEY_NOT_SUPPORTED)
+        );
+        assert_eq!(s.notice_for(&ShortcutAction::CycleDevice), None);
+    }
+
+    #[test]
+    fn a_recorded_device_shortcut_is_registered_and_sent() {
+        let fake = FakeRegistrar::default();
+        let (mut s, rx) = state_with_registrar(fake.clone());
+
+        s.start_recording(to("a"));
+        s.store_recorded(combo(0x31));
+
+        assert!(s.recording.is_none());
+        assert_eq!(
+            fake.registered(),
+            vec![HotkeyConfig::default(), combo(0x31)]
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiCommand::SetDeviceHotkey { endpoint, hotkey: Some(c) })
+                if &*endpoint == "a" && c == combo(0x31)
+        ));
+    }
+
+    #[test]
+    fn a_combination_another_shortcut_has_is_refused_by_name() {
+        let (mut s, rx) = state_with_channel();
+        s.set_snapshot(snapshot(
+            vec![endpoint("a", "Speakers (Realtek)")],
+            Some("a"),
+            vec![],
+        ));
+        s.start_recording(to("a"));
+        s.store_recorded(combo(0x31));
+        let _ = rx.try_iter().count();
+
+        s.start_recording(ShortcutAction::CycleDevice);
+        s.store_recorded(combo(0x31));
+        assert_eq!(
+            s.notice_for(&ShortcutAction::CycleDevice),
+            Some("Already used for Speakers.")
+        );
+        s.store_recorded(HotkeyConfig::default());
+        assert_eq!(
+            s.notice_for(&ShortcutAction::CycleDevice),
+            Some("Already used for the panel.")
+        );
+        assert!(
+            s.is_recording(&ShortcutAction::CycleDevice),
+            "still listening"
+        );
+        assert_eq!(rx.try_iter().count(), 0, "nothing was saved");
+    }
+
+    #[test]
+    fn a_combination_another_app_owns_is_refused_and_the_recorder_stays_open() {
+        let fake = FakeRegistrar::default();
+        fake.refuse(combo(0x39));
+        let (mut s, rx) = state_with_registrar(fake.clone());
+
+        s.start_recording(ShortcutAction::OpenPanel);
+        s.store_recorded(combo(0x39));
+
+        assert!(s.is_recording(&ShortcutAction::OpenPanel));
+        assert_eq!(
+            s.notice_for(&ShortcutAction::OpenPanel),
+            Some(SHORTCUT_UNAVAILABLE)
+        );
+        assert_eq!(s.hotkey.config(), HotkeyConfig::default());
+        assert!(rx.try_recv().is_err());
+
+        s.cancel_recording();
+        assert_eq!(
+            fake.registered(),
+            vec![HotkeyConfig::default()],
+            "the old one is back"
+        );
+    }
+
+    #[test]
+    fn clearing_a_shortcut_releases_it_and_tells_the_backend() {
+        let fake = FakeRegistrar::default();
+        let (mut s, rx) = state_with_registrar(fake.clone());
+        s.start_recording(ShortcutAction::CycleDevice);
+        s.store_recorded(combo(0x4E));
+        let _ = rx.try_iter().count();
+
+        s.clear_shortcut(&ShortcutAction::CycleDevice);
+
+        assert_eq!(fake.registered(), vec![HotkeyConfig::default()]);
+        assert!(matches!(rx.try_recv(), Ok(UiCommand::SetCycleHotkey(None))));
+        s.clear_shortcut(&ShortcutAction::CycleDevice);
+        assert!(rx.try_recv().is_err(), "clearing nothing sends nothing");
+
+        // Clearing one row while another records ends that recording too.
+        s.start_recording(to("a"));
+        s.clear_shortcut(&ShortcutAction::CycleDevice);
+        assert!(s.recording.is_none());
+        assert_eq!(fake.registered(), vec![HotkeyConfig::default()]);
     }
 
     #[test]
@@ -3757,6 +4302,490 @@ mod tests {
 
         assert!(!ui.tab_to(&mut s, "Light"));
         assert!(!ui.tab_to(&mut s, "Dark"));
+    }
+
+    fn shortcuts_state() -> (
+        OverlayState,
+        crossbeam_channel::Receiver<UiCommand>,
+        FakeRegistrar,
+    ) {
+        let fake = FakeRegistrar::default();
+        let (mut s, rx) = state_with_registrar(fake.clone());
+        let mut snap = snapshot(
+            vec![
+                endpoint("a", "Speakers (Realtek(R) Audio)"),
+                endpoint("b", "Headphones"),
+            ],
+            Some("a"),
+            vec![],
+        );
+        let mut known = snap.endpoints.to_vec();
+        known.push(EndpointView {
+            id: Arc::from("z"),
+            friendly_name: Arc::from("USB Dock"),
+            state: EndpointState::NotPresent,
+        });
+        snap.known_endpoints = known.into();
+        s.set_snapshot(snap);
+        s.view = View::Shortcuts;
+        (s, rx, fake)
+    }
+
+    impl Headless {
+        /// One key pressed and released with `modifiers` held.
+        fn chord(&mut self, state: &mut OverlayState, key: egui::Key, modifiers: egui::Modifiers) {
+            let event = |pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            self.frame(state, vec![event(true), event(false)]);
+            self.frame(state, Vec::new());
+        }
+    }
+
+    const CTRL_SHIFT: egui::Modifiers = egui::Modifiers {
+        alt: false,
+        ctrl: true,
+        shift: true,
+        mac_cmd: false,
+        command: true,
+    };
+
+    #[test]
+    fn the_settings_row_opens_the_shortcuts_and_escape_returns_to_it() {
+        let (mut s, _rx) = state_with_channel();
+        s.view = View::Settings;
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        assert!(ui.tab_to(&mut s, "Shortcuts, Ctrl+Alt+V"));
+        ui.press(&mut s, egui::Key::Enter);
+        assert_eq!(s.view, View::Shortcuts);
+
+        let gained = ui.press(&mut s, egui::Key::Escape);
+        assert_eq!(s.view, View::Settings);
+        assert!(
+            gained.iter().any(|label| label == "Shortcuts, Ctrl+Alt+V"),
+            "focus lands on the Shortcuts row, got {gained:?}"
+        );
+    }
+
+    #[test]
+    fn every_known_device_gets_a_row_present_or_not() {
+        let (mut s, _rx, _fake) = shortcuts_state();
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        let texts = drawn_texts(&mut ui, &mut s);
+
+        for expected in [
+            "Show or hide",
+            "Next device",
+            "Speakers",
+            "Realtek(R) Audio",
+            "Headphones",
+            "USB Dock",
+            "Not connected",
+        ] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "{expected} is drawn: {texts:?}"
+            );
+        }
+        // Every row except the panel's can be set from the keyboard.
+        for name in [
+            "Change shortcut for Show or hide",
+            "Set shortcut for Next device",
+            "Set shortcut for USB Dock",
+        ] {
+            assert!(ui.tab_to(&mut s, name), "{name} is reachable");
+        }
+    }
+
+    #[test]
+    fn a_device_shortcut_is_recorded_from_the_keyboard() {
+        let (mut s, rx, fake) = shortcuts_state();
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        assert!(ui.tab_to(&mut s, "Set shortcut for Headphones"));
+        ui.press(&mut s, egui::Key::Enter);
+        assert!(s.is_recording(&to("b")));
+        assert!(drawn_texts(&mut ui, &mut s)
+            .iter()
+            .any(|t| t == RECORDING_PROMPT));
+
+        ui.chord(&mut s, egui::Key::Num2, CTRL_SHIFT);
+
+        assert!(s.recording.is_none());
+        assert_eq!(s.hotkey.shortcuts().get(&to("b")), Some(combo(0x32)));
+        assert!(fake.registered().contains(&combo(0x32)));
+        assert!(rx.try_iter().any(|command| matches!(
+            command,
+            UiCommand::SetDeviceHotkey { ref endpoint, hotkey: Some(c) }
+                if &**endpoint == "b" && c == combo(0x32)
+        )));
+        let texts = drawn_texts(&mut ui, &mut s);
+        for key in ["Ctrl", "Shift", "2"] {
+            assert!(texts.iter().any(|t| t == key), "{key} cap is drawn");
+        }
+    }
+
+    #[test]
+    fn a_device_shortcut_is_cleared_from_the_keyboard() {
+        let (mut s, rx, fake) = shortcuts_state();
+        s.start_recording(to("z"));
+        s.store_recorded(combo(0x33));
+        let _ = rx.try_iter().count();
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        assert!(ui.tab_to(&mut s, "Clear shortcut for USB Dock"));
+        ui.press(&mut s, egui::Key::Enter);
+
+        assert_eq!(s.hotkey.shortcuts().get(&to("z")), None);
+        assert!(!fake.registered().contains(&combo(0x33)));
+        assert!(rx.try_iter().any(|command| matches!(
+            command,
+            UiCommand::SetDeviceHotkey { ref endpoint, hotkey: None } if &**endpoint == "z"
+        )));
+        assert!(
+            !ui.tab_to(&mut s, "Clear shortcut for USB Dock"),
+            "nothing left to clear"
+        );
+    }
+
+    #[test]
+    fn a_conflict_is_shown_under_the_row_and_escape_keeps_the_old_shortcut() {
+        let (mut s, rx, fake) = shortcuts_state();
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        assert!(ui.tab_to(&mut s, "Set shortcut for Next device"));
+        ui.press(&mut s, egui::Key::Enter);
+        // Ctrl+Alt+V belongs to the panel.
+        ui.chord(
+            &mut s,
+            egui::Key::V,
+            egui::Modifiers {
+                alt: true,
+                ctrl: true,
+                shift: false,
+                mac_cmd: false,
+                command: true,
+            },
+        );
+
+        assert!(s.is_recording(&ShortcutAction::CycleDevice));
+        assert!(drawn_texts(&mut ui, &mut s)
+            .iter()
+            .any(|t| t == "Already used for the panel."));
+
+        ui.press(&mut s, egui::Key::Escape);
+        assert!(s.recording.is_none());
+        assert_eq!(
+            s.view,
+            View::Shortcuts,
+            "Escape left the recorder, not the view"
+        );
+        assert_eq!(fake.registered(), vec![HotkeyConfig::default()]);
+        assert_eq!(rx.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn a_shortcut_another_app_owns_shows_its_error_state() {
+        let fake = FakeRegistrar::default();
+        fake.refuse(HotkeyConfig::default());
+        let (mut s, _rx) = state_with_registrar(fake);
+        s.view = View::Settings;
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        assert!(drawn_texts(&mut ui, &mut s)
+            .iter()
+            .any(|t| t == "Needs attention"));
+
+        s.view = View::Shortcuts;
+        ui.frame(&mut s, Vec::new());
+        assert!(drawn_texts(&mut ui, &mut s)
+            .iter()
+            .any(|t| t == SHORTCUT_UNAVAILABLE));
+    }
+
+    #[test]
+    fn closing_the_panel_while_recording_takes_the_shortcuts_back() {
+        let (mut s, _rx, fake) = shortcuts_state();
+        s.start_recording(ShortcutAction::CycleDevice);
+        assert!(fake.registered().is_empty());
+
+        // What the window does on its way out.
+        s.cancel_recording();
+        assert_eq!(fake.registered(), vec![HotkeyConfig::default()]);
+    }
+
+    /// Draws the overlay on the CPU — egui's own tessellation, rasterised
+    /// triangle by triangle — for a person to look at, without a window.
+    struct Preview {
+        ctx: egui::Context,
+        textures: std::collections::HashMap<egui::TextureId, (usize, usize, Vec<Color32>)>,
+    }
+
+    impl Preview {
+        fn new(state: &OverlayState) -> Self {
+            let ctx = egui::Context::default();
+            crate::app::install_fonts(&ctx);
+            let appearance = &state.shared.appearance;
+            theme::apply_style(&ctx, &appearance.palette(), appearance.variant());
+            Self {
+                ctx,
+                textures: std::collections::HashMap::new(),
+            }
+        }
+
+        fn frame(
+            &mut self,
+            state: &mut OverlayState,
+            events: Vec<egui::Event>,
+        ) -> egui::FullOutput {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window_size(false))),
+                events,
+                ..Default::default()
+            };
+            let mut icons = IconLoader::new(Arc::new(std::sync::Mutex::new(None)));
+            let mut output = self.ctx.run_ui(raw, |ui| draw(ui, state, &mut icons));
+            for (id, deltas) in &output.textures_delta.set {
+                for delta in deltas {
+                    let egui::ImageData::Color(image) = &delta.image;
+                    let [w, h] = image.size;
+                    match delta.pos {
+                        None => {
+                            self.textures.insert(*id, (w, h, image.pixels.clone()));
+                        }
+                        Some([x0, y0]) => {
+                            if let Some((tw, _, pixels)) = self.textures.get_mut(id) {
+                                for y in 0..h {
+                                    for x in 0..w {
+                                        pixels[(y0 + y) * *tw + x0 + x] = image.pixels[y * w + x];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            output.textures_delta.clear();
+            output
+        }
+
+        /// Settles the layout for a few frames, then rasterises the last
+        /// one over `backdrop` and writes it to `path`.
+        fn write(&mut self, state: &mut OverlayState, backdrop: Color32, path: &std::path::Path) {
+            self.frame(state, Vec::new());
+            self.frame(state, Vec::new());
+            let output = self.frame(state, Vec::new());
+            let size = window_size(false);
+            let (w, h) = (size.x as usize, size.y as usize);
+            let mut canvas = vec![
+                [
+                    f32::from(backdrop.r()),
+                    f32::from(backdrop.g()),
+                    f32::from(backdrop.b())
+                ];
+                w * h
+            ];
+            let primitives = self.ctx.tessellate(output.shapes, 1.0);
+            for primitive in primitives {
+                let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive else {
+                    continue;
+                };
+                let Some((tw, th, texture)) = self.textures.get(&mesh.texture_id) else {
+                    continue;
+                };
+                let clip = primitive.clip_rect;
+                for tri in mesh.indices.as_chunks::<3>().0 {
+                    let v = [
+                        &mesh.vertices[tri[0] as usize],
+                        &mesh.vertices[tri[1] as usize],
+                        &mesh.vertices[tri[2] as usize],
+                    ];
+                    let min_x = v
+                        .iter()
+                        .map(|v| v.pos.x)
+                        .fold(f32::MAX, f32::min)
+                        .max(clip.min.x)
+                        .max(0.0);
+                    let max_x = v
+                        .iter()
+                        .map(|v| v.pos.x)
+                        .fold(f32::MIN, f32::max)
+                        .min(clip.max.x)
+                        .min(w as f32);
+                    let min_y = v
+                        .iter()
+                        .map(|v| v.pos.y)
+                        .fold(f32::MAX, f32::min)
+                        .max(clip.min.y)
+                        .max(0.0);
+                    let max_y = v
+                        .iter()
+                        .map(|v| v.pos.y)
+                        .fold(f32::MIN, f32::max)
+                        .min(clip.max.y)
+                        .min(h as f32);
+                    let area = (v[1].pos.x - v[0].pos.x) * (v[2].pos.y - v[0].pos.y)
+                        - (v[2].pos.x - v[0].pos.x) * (v[1].pos.y - v[0].pos.y);
+                    if area.abs() < 1e-6 {
+                        continue;
+                    }
+                    for py in (min_y.floor() as usize)..(max_y.ceil() as usize).min(h) {
+                        for px in (min_x.floor() as usize)..(max_x.ceil() as usize).min(w) {
+                            let p = pos2(px as f32 + 0.5, py as f32 + 0.5);
+                            let edge = |a: Pos2, b: Pos2| {
+                                (b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y)
+                            };
+                            let w0 = edge(v[1].pos, v[2].pos) / area;
+                            let w1 = edge(v[2].pos, v[0].pos) / area;
+                            let w2 = edge(v[0].pos, v[1].pos) / area;
+                            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                                continue;
+                            }
+                            let lerp = |f: &dyn Fn(&egui::epaint::Vertex) -> f32| {
+                                w0 * f(v[0]) + w1 * f(v[1]) + w2 * f(v[2])
+                            };
+                            let u = (lerp(&|v| v.uv.x) * *tw as f32).clamp(0.0, *tw as f32 - 1.0)
+                                as usize;
+                            let t = (lerp(&|v| v.uv.y) * *th as f32).clamp(0.0, *th as f32 - 1.0)
+                                as usize;
+                            let tex = texture[t * tw + u];
+                            let channel = |i: usize, tex_c: u8| {
+                                let c = lerp(&|v| f32::from(v.color[i]));
+                                c * f32::from(tex_c) / 255.0
+                            };
+                            let a = channel(3, tex.a()) / 255.0;
+                            let dst = &mut canvas[py * w + px];
+                            dst[0] = channel(0, tex.r()) + dst[0] * (1.0 - a);
+                            dst[1] = channel(1, tex.g()) + dst[1] * (1.0 - a);
+                            dst[2] = channel(2, tex.b()) + dst[2] * (1.0 - a);
+                        }
+                    }
+                }
+            }
+            crate::layered::write_bmp(path, w as u32, h as u32, |x, y| {
+                let c = canvas[y as usize * w + x as usize];
+                [
+                    c[0].clamp(0.0, 255.0) as u8,
+                    c[1].clamp(0.0, 255.0) as u8,
+                    c[2].clamp(0.0, 255.0) as u8,
+                ]
+            });
+        }
+    }
+
+    /// Renders the shortcuts view in its states, and the settings view, for
+    /// a person to look at. Off by default; run with
+    /// `RESONANCE_PREVIEW_DIR=<dir> cargo test -p resonance-ui shortcuts_previews -- --ignored`.
+    #[test]
+    #[ignore = "writes preview images; run by hand"]
+    fn shortcuts_previews() {
+        let Some(dir) = std::env::var_os("RESONANCE_PREVIEW_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("preview directory");
+        let backdrop = Color32::from_rgb(0x5A, 0x6B, 0x7C);
+
+        for (theme_name, mode, theme_id, accent) in [
+            ("violet-dark", ThemeMode::Dark, ThemeId::Violet, None),
+            (
+                "forest-gold-light",
+                ThemeMode::Light,
+                ThemeId::Forest,
+                Some(AccentId::Gold),
+            ),
+        ] {
+            let fake = FakeRegistrar::default();
+            fake.refuse(combo(0x44));
+            let (mut s, _rx) = state_with_registrar(fake);
+            s.shared.appearance.set_mode(mode);
+            s.shared.appearance.set_theme(theme_id);
+            s.shared.appearance.set_accent(accent);
+            let mut snap = snapshot(
+                vec![
+                    endpoint("a", "Speakers (Realtek(R) Audio)"),
+                    endpoint("b", "Headphones (WH-1000XM4)"),
+                    endpoint("c", "LG HDR 4K (NVIDIA High Definition Audio)"),
+                ],
+                Some("a"),
+                vec![],
+            );
+            let mut known = snap.endpoints.to_vec();
+            known.push(EndpointView {
+                id: Arc::from("z"),
+                friendly_name: Arc::from("USB Dock (USB Audio Device)"),
+                state: EndpointState::NotPresent,
+            });
+            snap.known_endpoints = known.into();
+            s.set_snapshot(snap);
+            s.start_recording(ShortcutAction::CycleDevice);
+            s.store_recorded(HotkeyConfig {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                win: false,
+                key: 0x4E,
+            });
+            s.start_recording(to("a"));
+            s.store_recorded(combo(0x31));
+            s.start_recording(to("b"));
+            s.store_recorded(HotkeyConfig {
+                ctrl: true,
+                alt: false,
+                shift: true,
+                win: false,
+                key: 0x7B,
+            });
+
+            let mut preview = Preview::new(&s);
+            s.view = View::Settings;
+            preview.write(
+                &mut s,
+                backdrop,
+                &dir.join(format!("settings-{theme_name}.bmp")),
+            );
+
+            s.view = View::Shortcuts;
+            preview.write(
+                &mut s,
+                backdrop,
+                &dir.join(format!("shortcuts-{theme_name}.bmp")),
+            );
+
+            s.start_recording(to("c"));
+            preview.write(
+                &mut s,
+                backdrop,
+                &dir.join(format!("shortcuts-recording-{theme_name}.bmp")),
+            );
+            s.store_recorded(combo(0x31));
+            preview.write(
+                &mut s,
+                backdrop,
+                &dir.join(format!("shortcuts-conflict-{theme_name}.bmp")),
+            );
+            s.cancel_recording();
+
+            // A combination another application owns, shown in error.
+            s.start_recording(to("z"));
+            s.store_recorded(combo(0x44));
+            preview.write(
+                &mut s,
+                backdrop,
+                &dir.join(format!("shortcuts-taken-{theme_name}.bmp")),
+            );
+            s.cancel_recording();
+        }
     }
 
     #[test]
