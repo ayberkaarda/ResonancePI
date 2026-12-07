@@ -788,6 +788,16 @@ fn footer_summary(live: usize, live_saved: usize, saved_total: usize, device: &s
     }
 }
 
+/// The footer's left-hand line for the inputs, which save nothing.
+fn recording_summary(live: usize, device: &str) -> String {
+    match live {
+        // The empty state already says it.
+        0 => String::new(),
+        1 => format!("1 app on {device}"),
+        n => format!("{n} apps on {device}"),
+    }
+}
+
 /// Describes the overlay window. Whether a window has a per-pixel alpha
 /// surface is fixed when it is created, which is why switching to opaque mode
 /// rebuilds the window.
@@ -1642,11 +1652,23 @@ fn draw_apps_view(
     );
     draw_device_line(ui, state, palette, &snapshot, &endpoint, device_line);
 
+    let sessions = sessions_for(&snapshot, &selected);
+    let mut list_top = device_line.bottom();
+    // Said where there are levels to move; an idle microphone has none.
+    if flow == DataFlow::Capture && !sessions.is_empty() {
+        list_top = draw_note_strip(
+            ui,
+            palette,
+            panel,
+            list_top,
+            MICROPHONE_NOTE_HEADING,
+            MICROPHONE_NOTE,
+        ) - 4.0;
+    }
     let list = Rect::from_min_max(
-        pos2(panel.left() + 8.0, device_line.bottom()),
+        pos2(panel.left() + 8.0, list_top),
         pos2(panel.right() - 8.0, footer.top()),
     );
-    let sessions = sessions_for(&snapshot, &selected);
     let saved_here: Vec<&SavedEntryView> = snapshot
         .saved
         .iter()
@@ -1670,7 +1692,10 @@ fn draw_apps_view(
         .iter()
         .filter(|s| is_saved(&snapshot, &selected, &s.process))
         .count();
-    let summary = footer_summary(sessions.len(), live_saved, saved_here.len(), &label);
+    let summary = match flow {
+        DataFlow::Render => footer_summary(sessions.len(), live_saved, saved_here.len(), &label),
+        DataFlow::Capture => recording_summary(sessions.len(), &label),
+    };
     draw_footer(ui, palette, footer, &summary, &hotkey_text, true);
 }
 
@@ -1702,20 +1727,47 @@ fn draw_message(ui: &Ui, palette: &Palette, panel: Rect, top: f32, title: &str, 
 
 /// The neutral note shown in profile-only mode. Returns the y below it.
 fn draw_profile_only_strip(ui: &Ui, palette: &Palette, panel: Rect, top: f32) -> f32 {
+    draw_note_strip(
+        ui,
+        palette,
+        panel,
+        top,
+        "Profile-only mode",
+        "Windows did not allow switching devices from here. \
+         Levels still follow when you switch in Windows.",
+    )
+}
+
+/// What the inputs say above their rows: Windows applies a capture
+/// session's level to the microphone itself, so the levels here are shared
+/// and never saved.
+const MICROPHONE_NOTE_HEADING: &str = "One level for the whole microphone";
+const MICROPHONE_NOTE: &str =
+    "Windows sets the microphone itself, so these levels move together and are not saved.";
+
+/// A quiet card with a mark, a heading and a caption, across the panel.
+/// Returns the y below it.
+fn draw_note_strip(
+    ui: &Ui,
+    palette: &Palette,
+    panel: Rect,
+    top: f32,
+    heading: &str,
+    caption: &str,
+) -> f32 {
     let left = panel.left() + 10.0;
     let right = panel.right() - 10.0;
     let text_left = left + 10.0 + 16.0 + 10.0;
     let caption = paragraph(
         ui,
-        "Windows did not allow switching devices from here. \
-         Levels still follow when you switch in Windows.",
+        caption,
         metrics::TYPE_CAPTION,
         palette.ink_secondary,
         right - 10.0 - text_left,
     );
     let heading = line(
         ui,
-        "Profile-only mode",
+        heading,
         metrics::TYPE_LABEL,
         palette.ink_primary,
         right - text_left,
@@ -1925,7 +1977,15 @@ fn draw_device_line(
     rect: Rect,
 ) {
     let flow = state.flow;
-    let is_default = snapshot.default_for(flow) == Some(&endpoint.id);
+    // With switching, a device is "the default" only once it holds every
+    // role a switch changes: one that is the multimedia default while calls
+    // go elsewhere still offers the switch that moves them. Without it,
+    // Windows' own default is all there is to say.
+    let is_default = if snapshot.switching_available {
+        snapshot.holds_roles(flow, &endpoint.id)
+    } else {
+        snapshot.default_for(flow) == Some(&endpoint.id)
+    };
     let y = rect.center().y;
 
     let mut right = rect.right() - 14.0;
@@ -2168,8 +2228,11 @@ fn draw_session_row(
 ) {
     let endpoint = row.endpoint;
     let mark = saved_mark(&session.process, saved);
+    // A recording row saves nothing (its level is the microphone's own), so
+    // it carries no saved mark and no rules.
+    let recording = row.flow == DataFlow::Capture;
     // Only a named program gets rules: a pid is not an identity.
-    let has_rules = mark != SavedMark::NoStableName;
+    let has_rules = mark != SavedMark::NoStableName && !recording;
     let row_key = RulesRow::Session(session.instance.clone());
     let rules_open = has_rules && state.rules_are_open(&row_key);
     let card_height = if rules_open {
@@ -2313,8 +2376,11 @@ fn draw_session_row(
     let text = line(ui, &name, metrics::TYPE_BODY, name_ink, name_max);
     let name_rect = draw_left(ui.painter(), text, name_left, line_y);
     let mark_center = pos2(name_rect.right() + 8.0 + 3.5, line_y);
-    paint_saved_mark(ui.painter(), palette, mark_center, mark);
-    let mut after = mark_center.x + 3.5;
+    let mut after = name_rect.right();
+    if !recording {
+        paint_saved_mark(ui.painter(), palette, mark_center, mark);
+        after = mark_center.x + 3.5;
+    }
     if locked {
         let glyph = square(pos2(after + 6.0 + LOCK_GLYPH / 2.0, line_y), LOCK_GLYPH);
         paint_lock(ui.painter(), glyph, palette.ink_secondary);
@@ -2332,18 +2398,19 @@ fn draw_session_row(
         }
     }
 
-    let mark_text = match (mark, row.flow) {
-        (SavedMark::Saved, _) => "Saved for this device",
-        (SavedMark::Unsaved, DataFlow::Render) => "Playing, not saved yet",
-        (SavedMark::Unsaved, DataFlow::Capture) => "Recording, not saved yet",
-        (SavedMark::NoStableName, _) => "No stable name, this run only",
-    };
-    ui.interact(
-        square(mark_center, 12.0),
-        ui.id().with((id, "mark")),
-        Sense::hover(),
-    )
-    .on_hover_text(mark_text);
+    if !recording {
+        let mark_text = match mark {
+            SavedMark::Saved => "Saved for this device",
+            SavedMark::Unsaved => "Playing, not saved yet",
+            SavedMark::NoStableName => "No stable name, this run only",
+        };
+        ui.interact(
+            square(mark_center, 12.0),
+            ui.id().with((id, "mark")),
+            Sense::hover(),
+        )
+        .on_hover_text(mark_text);
+    }
     if session.state != SessionState::Active {
         let idle = match row.flow {
             DataFlow::Render => "This session is not currently playing",
@@ -2364,7 +2431,11 @@ fn draw_session_row(
     } else {
         palette.accent
     };
-    let label = format!("{name} volume");
+    let label = if recording {
+        format!("{name} microphone level")
+    } else {
+        format!("{name} volume")
+    };
     let spec = SliderSpec {
         label: &label,
         value: session.volume,
@@ -4998,6 +5069,7 @@ mod tests {
             role_defaults: all_roles(default),
             capture_endpoints: Arc::from(Vec::new()),
             capture_default: None,
+            capture_role_defaults: Default::default(),
             role_sequence: 0,
             switch_roles: resonance_core::messages::RoleSet::all(),
             live_sessions: sessions.into(),
@@ -6467,8 +6539,7 @@ mod tests {
     }
 
     /// `rules_snapshot` with two microphones beside the outputs: Discord
-    /// and OBS recording from the first, the default input, OBS saved and
-    /// locked there, and Zoom saved but not recording.
+    /// and OBS recording from the first, the default input for every role.
     fn input_snapshot() -> Snapshot {
         let mut snap = rules_snapshot(true);
         let microphone = |id: &str, name: &str| EndpointView {
@@ -6494,20 +6565,7 @@ mod tests {
             },
         ]);
         snap.live_sessions = sessions.into();
-        let mut saved = snap.saved.to_vec();
-        let entry = |process: &str, volume: f32, locked: bool| SavedEntryView {
-            endpoint: Arc::from("m1"),
-            process: Arc::from(process),
-            volume,
-            muted: false,
-            locked,
-            seen_at: None,
-        };
-        saved.extend([
-            entry("obs64.exe", 0.55, true),
-            entry("zoom.exe", 0.9, false),
-        ]);
-        snap.saved = saved.into();
+        snap.capture_role_defaults = all_roles(Some("m1"));
         snap
     }
 
@@ -6592,33 +6650,78 @@ mod tests {
         );
     }
 
-    /// A level changed on an input row is sent for the microphone, and the
-    /// row's rules hold the lock alone: an output is chosen on the playback
-    /// rows.
+    /// An input row's level is the microphone's own: the view says so, the
+    /// row offers no rules, saved mark or forget, and a level set on it is
+    /// sent for the microphone without anything being saved. A rules card
+    /// open on the outputs closes when the view turns to the inputs.
     #[test]
-    fn an_input_rows_rules_hold_the_lock_alone() {
+    fn an_input_row_is_set_by_hand_and_says_its_level_is_shared() {
         let (mut s, rx) = state_with_channel();
         s.set_snapshot(input_snapshot());
+        s.toggle_rules(RulesRow::Session(Arc::from("s1")));
         s.set_flow(DataFlow::Capture);
-        s.toggle_rules(RulesRow::Session(Arc::from("i1")));
+        assert!(s.rules_open.is_none());
         let mut ui = Headless::new();
         ui.frame(&mut s, Vec::new());
         let texts = drawn_texts(&mut ui, &mut s);
-        assert!(texts.contains(&"Lock volume".to_owned()));
-        assert!(!texts.contains(&"Play on".to_owned()), "{texts:?}");
+        assert!(
+            texts.contains(&MICROPHONE_NOTE_HEADING.to_owned()),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&"2 apps on Microphone".to_owned()),
+            "{texts:?}"
+        );
+        for absent in ["Lock volume", "Play on", "Saved, not recording"] {
+            assert!(!texts.contains(&absent.to_owned()), "{absent}");
+        }
+        assert!(!ui.tab_to(&mut s, "Rules for Discord"));
+        assert!(!ui.tab_to(&mut s, "Forget"));
 
-        assert!(ui.tab_to(&mut s, "Lock volume"));
-        ui.press(&mut s, egui::Key::Enter);
+        assert!(ui.tab_to(&mut s, "Discord microphone level"));
+        ui.press(&mut s, egui::Key::ArrowRight);
         let sent: Vec<UiCommand> = rx.try_iter().collect();
         assert!(sent.iter().any(|command| matches!(
             command,
-            UiCommand::SetVolumeLock { endpoint, process, locked: true }
+            UiCommand::SetSessionVolume { endpoint, process, .. }
                 if &**endpoint == "m1" && &**process == "discord.exe"
         )));
+    }
 
-        // Switching sides closes a card whose row is no longer shown.
+    /// A device that is the multimedia default while calls go to another
+    /// still offers Make default, for the inputs and the outputs alike.
+    #[test]
+    fn a_default_that_misses_a_role_still_offers_the_switch() {
+        let (mut s, rx) = state_with_channel();
+        let mut snap = input_snapshot();
+        snap.capture_role_defaults = all_roles(Some("m1"));
+        snap.capture_role_defaults.communications = Some(Arc::from("m2"));
+        s.set_snapshot(snap);
+        s.set_flow(DataFlow::Capture);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        let texts = drawn_texts(&mut ui, &mut s);
+        assert!(!texts.contains(&"Default input".to_owned()), "{texts:?}");
+        assert!(ui.tab_to(&mut s, "Make default"));
+        ui.press(&mut s, egui::Key::Enter);
+        assert!(rx
+            .try_iter()
+            .any(|command| matches!(command, UiCommand::SwitchEndpoint(id) if &*id == "m1")));
+
+        // Every configured role on it: the default, nothing to offer.
+        let mut snap = input_snapshot();
+        snap.capture_role_defaults = all_roles(Some("m1"));
+        s.set_snapshot(snap);
+        ui.frame(&mut s, Vec::new());
+        assert!(drawn_texts(&mut ui, &mut s).contains(&"Default input".to_owned()));
+
+        // The outputs follow the same rule.
+        let mut snap = input_snapshot();
+        snap.role_defaults.communications = Some(Arc::from("b"));
+        s.set_snapshot(snap);
         s.set_flow(DataFlow::Render);
-        assert!(s.rules_open.is_none());
+        ui.frame(&mut s, Vec::new());
+        assert!(!drawn_texts(&mut ui, &mut s).contains(&"Default output".to_owned()));
     }
 
     /// No microphone at all says so rather than showing an empty list.
@@ -6969,13 +7072,11 @@ mod tests {
             shot(&mut s, &mut preview, "rules-unavailable");
 
             // The inputs: the default microphone with two apps recording,
-            // OBS's rules open, the other microphone with nothing on it,
+            // the other microphone with nothing on it,
             // and a machine with no microphone at all.
             s.set_snapshot(input_snapshot());
             s.set_flow(DataFlow::Capture);
             shot(&mut s, &mut preview, "input");
-            s.toggle_rules(RulesRow::Session(Arc::from("i2")));
-            shot(&mut s, &mut preview, "input-rules");
             s.select(Arc::from("m2"));
             shot(&mut s, &mut preview, "input-idle");
             s.set_snapshot(rules_snapshot(true));
