@@ -250,6 +250,42 @@ restored or locked (ADR-0007).
 | The same at 150% DPI | Manual, release build, display scale changed in Windows Settings | *pending* |
 | Idle working set with microphones hooked stays within the ADR-0004 budget | `Get-Process` on `--overlay`, panel closed and open | *pending* |
 
+## Device priority
+
+Rows marked *passing* are covered by the automated suites (the reducer is
+driven with event streams and explicit times; the views by headless egui
+and offscreen renders). Everything that needs Windows to actually move the
+default is *pending* until run on a desktop. Policy: ADR-0008.
+
+| Test | Method | Result |
+|---|---|---|
+| The first connected device of the list becomes the default with the configured roles, under the current switch generation; an unplugged device keeps its place and is skipped | `manager::tests::device_priority` | Passing |
+| Nothing is sent when that device already holds every switch role, while a request for it is on its way, or when Windows repeats the rule's own switch | `manager::tests::device_priority`, `priority::tests` | Passing |
+| A device holding only some switch roles is switched for the rest | `manager::tests::device_priority` | Passing |
+| A listed device arriving (added or becoming active) is switched to once and announced once; the default leaving hands over to the next listed device without a second request when Windows' own pick is reported meanwhile | `manager::tests::device_priority` | Passing |
+| Windows making a new device the default within the settling window is undone | `manager::tests::device_priority` | Passing |
+| A default chosen outside the settling window, or in Resonance at any time, holds until a listed device arrives or leaves or the chosen one leaves; an unlisted device coming and going does not lift it | `manager::tests::device_priority`, `priority::tests` | Passing |
+| A rule caught between a dropping device and something moving the default back switches at most 3 times in 10 s, then stands aside for 60 s, logs and announces it once; a device change does not lift the pause, a list change does | `manager::tests::device_priority`, `priority::tests` | Passing |
+| Seeding at startup never switches; starting applies each rule that is on once | `manager::tests::device_priority` | Passing |
+| The input rule switches the default input on its own and is not moved by playback devices | `manager::tests::device_priority` | Passing |
+| Off, switching unavailable, or no switch role configured: nothing is sent, the list is kept | `manager::tests::device_priority` | Passing |
+| A list keeps only known devices of its own flow, each once, up to the limit; one already listed stays even when unknown here; a listed device is renamed when it comes back renamed and is never pruned | `manager::tests::device_priority` | Passing |
+| Settings without `device_priority` (schemas 1–3) load with both rules off; unreadable entries, repeats, non-objects and anything past the limit are dropped on their own; the lists round-trip | `store::tests` | Passing |
+| The lists travel in an export with settings and back; an export from before the lists still imports; imported lists apply at once | `profile_transfer::tests`, `manager::tests::device_priority` | Passing |
+| Settings offer Device priority only while switching is available; Escape returns to its row; the settings scroll and every row stays reachable by Tab | `overlay::tests` (headless) | Passing |
+| The switch, up/down/remove buttons, Ctrl+Up/Down and add send the right list; consecutive moves build on each other; focus follows a moved row; absent devices and the default are marked; every status reads as a sentence | `overlay::tests` (headless) | Passing |
+| A rule's switch and pause are toasted once each, nothing from before the interface started | `switching::tests` | Passing |
+| Settings and Device priority views (outputs, off, held by a choice, inputs empty) and the priority toasts, dark and light presets | Offscreen renders (`priority_previews`, `toast_previews`, run by hand) | Matches the design |
+| Plugging in a listed USB headset makes it the default output (all three roles, checked in Sound settings), with the toast; unplugging it hands over to the next listed device | Manual, release build | *pending* |
+| A Bluetooth headset that connects a few seconds after power-on is switched to; Windows' own switch to another device in the settling window is undone once, with no loop | Manual, release build, `RUST_LOG=debug` | *pending* |
+| A device picked in Windows' sound settings stays the default until a listed device is plugged in or removed | Manual, release build | *pending* |
+| A device picked from the panel, the corner icon or a shortcut stays the default the same way | Manual, release build | *pending* |
+| Another tool that keeps moving the default back: the rule stands aside after three switches, logs it, toasts "Device priority paused", and resumes after a minute | Manual, release build, a second switcher (e.g. SoundSwitch) | *pending* |
+| Startup with a listed device connected that is not the default: it becomes the default once, at sign-in with autostart too | Manual, release build | *pending* |
+| The input list switches the default recording device (and communications) when a listed microphone is plugged in | Manual, release build | *pending* |
+| A build without the `switching` feature hides the Device priority row | Manual, default-feature build | *pending* |
+| The Device priority view renders and responds at 100%, 125% and 150% DPI | Manual, release build | *pending* |
+
 ## Known limitations carried into the release
 
 See `README.md`'s "Known limitations" section: `IPolicyConfig` dependency
