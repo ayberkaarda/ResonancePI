@@ -24,6 +24,7 @@ mod app;
 mod app_icon;
 mod hotkey;
 mod icon;
+mod layered;
 mod overlay;
 mod theme;
 mod theme_presets;
