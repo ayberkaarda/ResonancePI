@@ -444,16 +444,21 @@ pub(crate) fn spawn(widget: WidgetContext) -> Result<Widget, String> {
 
             set_visible(hwnd, visible);
 
+            // A preset, accent or mode picked in the panel is redrawn here
+            // straight away rather than when the widget is next shown.
+            // Registered before reporting ready, so no change made after
+            // that can be missed.
+            let window = hwnd.0 as isize;
+            watched.appearance.watch(window);
+
             if ready_tx.send(Ok(thread_id)).is_err() {
+                watched.appearance.unwatch(window);
                 destroy_window(instance, hwnd);
                 return;
             }
 
-            // A preset, accent or mode picked in the panel is redrawn here
-            // straight away rather than when the widget is next shown.
-            watched.appearance.watch(thread_id);
             pump_messages(hwnd);
-            watched.appearance.unwatch(thread_id);
+            watched.appearance.unwatch(window);
             destroy_window(instance, hwnd);
         })
         .map_err(|e| e.to_string())?;
@@ -1529,7 +1534,6 @@ fn pump_messages(hwnd: HWND) {
                 set_visible(hwnd, true);
             }
             WM_WIDGET_HIDE => set_visible(hwnd, false),
-            WM_THEME_CHANGED => repaint(hwnd),
             // SAFETY: `msg` was just filled in by a successful GetMessageW
             // call and stays valid and owned by this thread across both calls.
             _ => unsafe {
@@ -1927,6 +1931,12 @@ unsafe extern "system" fn window_proc(
         }
         WM_RBUTTONUP => {
             show_context_menu(hwnd);
+            LRESULT(0)
+        }
+        // Posted to the window rather than the thread, so it is delivered
+        // even while the right-click menu's modal loop runs.
+        WM_THEME_CHANGED => {
+            repaint(hwnd);
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {

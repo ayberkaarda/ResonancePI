@@ -331,8 +331,9 @@ pub(crate) fn taskbar_prefers_light() -> Option<bool> {
     None
 }
 
-/// Thread message asking a thread that draws with the theme (the corner
-/// widget's, the tray icon's) to draw again. See [`Appearance::watch`].
+/// Window message asking a window that draws with the theme (the corner
+/// widget, the tray thread's listener) to draw again. See
+/// [`Appearance::watch`].
 #[cfg(windows)]
 pub(crate) const WM_THEME_CHANGED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x20;
 
@@ -352,9 +353,9 @@ pub(crate) struct Appearance {
     /// 0 for the theme's own accent, else one past the index into
     /// [`AccentId::ALL`].
     accent: AtomicU8,
-    /// Threads to tell when the user changes the theme; see
+    /// Windows to tell when the user changes the theme, as raw handles; see
     /// [`Appearance::watch`].
-    watchers: Mutex<Vec<u32>>,
+    watchers: Mutex<Vec<isize>>,
 }
 
 impl Appearance {
@@ -397,39 +398,45 @@ impl Appearance {
         self.notify();
     }
 
-    /// Asks for [`WM_THEME_CHANGED`] to be posted to `thread_id` whenever the
-    /// mode, the preset or the accent changes, so a window that is not the
+    /// Asks for [`WM_THEME_CHANGED`] to be posted to `window` whenever the
+    /// mode, the preset or the accent changes, so a surface that is not the
     /// overlay redraws at once.
     ///
-    /// The thread must call [`Appearance::unwatch`] before it ends. Posting
-    /// happens under the same lock, so an id is never posted to after it has
-    /// been withdrawn, and so never to a thread that has reused it.
-    pub(crate) fn watch(&self, thread_id: u32) {
-        self.watchers().push(thread_id);
+    /// A window message rather than a thread message: a modal loop — a
+    /// context menu being open, say — dispatches messages addressed to a
+    /// window but drops those addressed to the thread, and the change would
+    /// be lost.
+    ///
+    /// The owner must call [`Appearance::unwatch`] before destroying the
+    /// window. Posting happens under the same lock, so a handle is never
+    /// posted to after it has been withdrawn, and so never to a window that
+    /// has since reused it.
+    pub(crate) fn watch(&self, window: isize) {
+        self.watchers().push(window);
     }
 
-    pub(crate) fn unwatch(&self, thread_id: u32) {
-        self.watchers().retain(|id| *id != thread_id);
+    pub(crate) fn unwatch(&self, window: isize) {
+        self.watchers().retain(|watched| *watched != window);
     }
 
-    fn watchers(&self) -> std::sync::MutexGuard<'_, Vec<u32>> {
+    fn watchers(&self) -> std::sync::MutexGuard<'_, Vec<isize>> {
         self.watchers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn notify(&self) {
         #[cfg(windows)]
-        for &thread_id in self.watchers().iter() {
-            use windows::Win32::Foundation::{LPARAM, WPARAM};
-            use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+        for &window in self.watchers().iter() {
+            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-            // SAFETY: Posting a parameterless message to a thread's queue.
-            // The id is still registered, and a watcher withdraws it under
-            // this same lock before its thread ends, so it names a live
-            // thread. No pointer crosses the call.
-            if unsafe { PostThreadMessageW(thread_id, WM_THEME_CHANGED, WPARAM(0), LPARAM(0)) }
-                .is_err()
+            // SAFETY: Posting a parameterless message to a window. The handle
+            // is still registered, and its owner withdraws it under this same
+            // lock before destroying the window, so it names a live window of
+            // ours. No pointer crosses the call.
+            let hwnd = HWND(window as *mut core::ffi::c_void);
+            if unsafe { PostMessageW(Some(hwnd), WM_THEME_CHANGED, WPARAM(0), LPARAM(0)) }.is_err()
             {
-                tracing::debug!(thread_id, "could not tell a thread about a theme change");
+                tracing::debug!("could not tell a window about a theme change");
             }
         }
     }
