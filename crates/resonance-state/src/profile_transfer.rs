@@ -1,7 +1,7 @@
 //! Profile export, import, and pruning without I/O.
 
-use crate::store::{EndpointProfile, ProfileStore, Settings};
-use resonance_core::messages::EndpointId;
+use crate::store::{AppRules, EndpointProfile, ProfileStore, Settings};
+use resonance_core::messages::{EndpointId, ProcessKey};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -30,6 +30,7 @@ struct ExportStore<'a> {
     endpoints: &'a HashMap<EndpointId, EndpointProfile>,
     #[serde(skip_serializing_if = "Option::is_none")]
     settings: Option<&'a Settings>,
+    apps: &'a HashMap<ProcessKey, AppRules>,
 }
 
 pub fn export_document(
@@ -45,6 +46,7 @@ pub fn export_document(
             schema_version: persisted_schema_version(store.schema_version),
             endpoints: &store.endpoints,
             settings: include_settings.then_some(&store.settings),
+            apps: &store.apps,
         },
     };
     serde_json::to_string_pretty(&document).expect("a profile store serializes to JSON")
@@ -118,7 +120,11 @@ pub fn parse_import(text: &str) -> Result<ProfileStore, ImportError> {
         .map(|(id, endpoint)| (id.clone(), normalize_endpoint(endpoint)))
         .collect();
     let settings = document.get("settings");
-    if endpoints.is_empty() && settings.is_none() {
+    let apps = document.get("apps");
+    let has_apps = apps
+        .and_then(Value::as_object)
+        .is_some_and(|apps| !apps.is_empty());
+    if endpoints.is_empty() && settings.is_none() && !has_apps {
         return Err(ImportError::Empty);
     }
     let schema_version = if settings.is_some() {
@@ -131,6 +137,7 @@ pub fn parse_import(text: &str) -> Result<ProfileStore, ImportError> {
         "schema_version": schema_version,
         "endpoints": endpoints,
         "settings": settings,
+        "apps": apps,
     }))
     .map_err(|_| ImportError::WrongFormat)
 }
@@ -161,6 +168,7 @@ fn normalize_endpoint(endpoint: &Value) -> Value {
                     .unwrap_or(1.0),
                 "muted": entry["muted"].as_bool().unwrap_or_default(),
                 "updated_at": normalize_timestamp(&entry["updated_at"]),
+                "locked": entry["locked"].as_bool().unwrap_or_default(),
             });
             (process.clone(), entry)
         })
@@ -196,6 +204,12 @@ pub enum MergeMode {
 
 /// Applies imported sessions and optionally settings. Merge keeps metadata
 /// for existing endpoints. Both modes count overlaps with the current store.
+///
+/// Application rules follow the mode too: merge keeps the current ones and
+/// lets the import's preferred outputs win, replace keeps only the import's.
+/// A release still pending here is never dropped, and an application that
+/// loses its preferred output is marked for release, since Windows keeps the
+/// override until it is cleared.
 pub fn apply_import(
     current: &ProfileStore,
     imported: &ProfileStore,
@@ -214,6 +228,7 @@ pub fn apply_import(
         } else {
             current.settings.clone()
         },
+        apps: import_apps(&current.apps, &imported.apps, mode),
     };
     let mut preview = ImportPreview {
         endpoints: imported.endpoints.len(),
@@ -248,6 +263,39 @@ pub fn apply_import(
         }
     }
     (result, preview)
+}
+
+// A release pending on another machine means nothing here, so only the
+// imported preferences are taken.
+fn import_apps(
+    current: &HashMap<ProcessKey, AppRules>,
+    imported: &HashMap<ProcessKey, AppRules>,
+    mode: MergeMode,
+) -> HashMap<ProcessKey, AppRules> {
+    let mut apps = match mode {
+        MergeMode::Merge => current.clone(),
+        MergeMode::Replace => HashMap::new(),
+    };
+    for (process, rules) in imported {
+        if let Some(endpoint) = &rules.preferred_endpoint {
+            let target = apps.entry(process.clone()).or_default();
+            target.preferred_endpoint = Some(endpoint.clone());
+            target.clear_pending = false;
+        }
+    }
+    for (process, rules) in current {
+        let routed = rules.preferred_endpoint.is_some() || rules.clear_pending;
+        let kept = apps
+            .get(process)
+            .is_some_and(|rules| rules.preferred_endpoint.is_some());
+        if routed && !kept {
+            let target = apps.entry(process.clone()).or_default();
+            target.preferred_endpoint = None;
+            target.clear_pending = true;
+        }
+    }
+    apps.retain(|_, rules| !rules.is_empty());
+    apps
 }
 
 /// Removes sessions whose updates are strictly older than the given age.
@@ -285,6 +333,7 @@ mod tests {
             volume,
             muted: false,
             updated_at: UNIX_EPOCH + Duration::from_secs(updated_at),
+            locked: false,
         }
     }
 
@@ -413,6 +462,7 @@ mod tests {
                 volume: 1.0,
                 muted: true,
                 updated_at: UNIX_EPOCH + Duration::new(12, 90),
+                locked: false,
             }
         );
         assert_eq!(endpoint.sessions["broken.exe"], session(1.0, 0));
@@ -554,6 +604,79 @@ mod tests {
             .sessions
             .remove("old.exe");
         assert_eq!(pruned, expected);
+    }
+
+    fn rules(endpoint: Option<&str>, clear_pending: bool) -> AppRules {
+        AppRules {
+            preferred_endpoint: endpoint.map(EndpointId::from),
+            clear_pending,
+        }
+    }
+
+    #[test]
+    fn locks_and_preferred_outputs_round_trip() {
+        let mut store = sample_store();
+        store
+            .endpoints
+            .get_mut("speakers")
+            .unwrap()
+            .sessions
+            .get_mut("music.exe")
+            .unwrap()
+            .locked = true;
+        store.apps.insert(
+            ProcessKey::from("music.exe"),
+            rules(Some("speakers"), false),
+        );
+        let export = export_document(&store, true, 1);
+        assert_eq!(parse_import(&export).unwrap(), store);
+
+        let apps_only = parse_import(r#"{"apps":{"music.exe":{"preferred_endpoint":"x"}}}"#);
+        assert_eq!(
+            apps_only.unwrap().apps[&ProcessKey::from("music.exe")],
+            rules(Some("x"), false)
+        );
+    }
+
+    #[test]
+    fn imported_preferences_follow_the_mode_and_keep_releases() {
+        let mut current = sample_store();
+        current.apps = HashMap::from([
+            (ProcessKey::from("kept.exe"), rules(Some("speakers"), false)),
+            (ProcessKey::from("pending.exe"), rules(None, true)),
+            (
+                ProcessKey::from("moved.exe"),
+                rules(Some("speakers"), false),
+            ),
+        ]);
+        let mut imported = sample_store();
+        imported.apps = HashMap::from([
+            (ProcessKey::from("moved.exe"), rules(Some("headset"), true)),
+            (ProcessKey::from("new.exe"), rules(Some("headset"), false)),
+            (ProcessKey::from("released.exe"), rules(None, true)),
+        ]);
+
+        let (merged, _) = apply_import(&current, &imported, MergeMode::Merge, false);
+        assert_eq!(
+            merged.apps,
+            HashMap::from([
+                (ProcessKey::from("kept.exe"), rules(Some("speakers"), false)),
+                (ProcessKey::from("pending.exe"), rules(None, true)),
+                (ProcessKey::from("moved.exe"), rules(Some("headset"), false)),
+                (ProcessKey::from("new.exe"), rules(Some("headset"), false)),
+            ])
+        );
+
+        let (replaced, _) = apply_import(&current, &imported, MergeMode::Replace, false);
+        assert_eq!(
+            replaced.apps,
+            HashMap::from([
+                (ProcessKey::from("kept.exe"), rules(None, true)),
+                (ProcessKey::from("pending.exe"), rules(None, true)),
+                (ProcessKey::from("moved.exe"), rules(Some("headset"), false)),
+                (ProcessKey::from("new.exe"), rules(Some("headset"), false)),
+            ])
+        );
     }
 
     #[test]
