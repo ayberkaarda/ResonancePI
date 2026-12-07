@@ -107,6 +107,9 @@ pub(crate) struct OverlayState {
     /// Set when a setting changed that only takes effect on a freshly created
     /// window, asking for the overlay to be rebuilt immediately.
     restart_requested: bool,
+    /// Set when Escape leaves the appearance view, so the keyboard lands back
+    /// on the settings row that opened it rather than at the top.
+    focus_theme_row: bool,
 }
 
 impl OverlayState {
@@ -129,6 +132,7 @@ impl OverlayState {
             position: None,
             close_requested: false,
             restart_requested: false,
+            focus_theme_row: false,
         }
     }
 
@@ -503,7 +507,10 @@ fn handle_escape(ui: &Ui, state: &mut OverlayState) {
     }
 
     match state.view {
-        View::Appearance => state.view = View::Settings,
+        View::Appearance => {
+            state.view = View::Settings;
+            state.focus_theme_row = true;
+        }
         View::Settings => state.view = View::Apps,
         View::Apps => state.close_requested = true,
     }
@@ -2318,10 +2325,13 @@ fn draw_shortcut_row(
 /// The settings view's way into the appearance view: the active preset's
 /// name and its accent beside a forward arrow. Returns whether it was
 /// activated.
-fn theme_nav_row(ui: &mut Ui, state: &OverlayState, palette: &Palette, row: Rect) -> bool {
+fn theme_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, row: Rect) -> bool {
     let theme = state.shared.appearance.theme();
     let hit = row.shrink2(vec2(4.0, 3.0));
     let response = ui.interact(hit, ui.id().with("theme-nav"), Sense::click());
+    if std::mem::take(&mut state.focus_theme_row) {
+        response.request_focus();
+    }
     let label = format!("Theme, {}", theme.name());
     describe(&response, WidgetType::Button, &label);
     if response.hovered() {
@@ -3567,6 +3577,22 @@ mod tests {
         );
         assert_eq!(s.shared.appearance.theme(), ThemeId::Sakura);
         assert_eq!(s.view, View::Appearance, "the picker stays open");
+    }
+
+    #[test]
+    fn escape_from_the_picker_returns_focus_to_the_theme_row() {
+        let (mut s, _rx) = appearance_state();
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        assert!(ui.tab_to(&mut s, "Ember theme"));
+        ui.press(&mut s, egui::Key::Enter);
+        let gained = ui.press(&mut s, egui::Key::Escape);
+        assert_eq!(s.view, View::Settings);
+        assert!(
+            gained.iter().any(|label| label == "Theme, Ember"),
+            "focus lands on the Theme row, got {gained:?}"
+        );
     }
 
     /// Choosing what is already in effect sends nothing, so it neither
