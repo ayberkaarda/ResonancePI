@@ -4498,8 +4498,16 @@ fn draw_priority_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, 
         &flows,
         true,
     ) {
-        Some(0) => state.priority_flow = DataFlow::Render,
-        Some(_) => state.priority_flow = DataFlow::Capture,
+        // A focus request for a row of the other list has nothing to land
+        // on any more.
+        Some(0) => {
+            state.priority_flow = DataFlow::Render;
+            state.priority_focus = None;
+        }
+        Some(_) => {
+            state.priority_flow = DataFlow::Capture;
+            state.priority_focus = None;
+        }
         None => {}
     }
 
