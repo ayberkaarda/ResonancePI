@@ -13,9 +13,14 @@ pub fn has_stable_identity(process: &str) -> bool {
     !process.is_empty() && !process.starts_with("pid:")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Whether an endpoint plays sound (an output) or records it (an input).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DataFlow {
+    /// Playback: speakers, headphones, a display's audio. Everything saved
+    /// before recording devices were supported is for playback.
+    #[default]
     Render,
+    /// Recording: microphones, a headset's microphone, line in.
     Capture,
 }
 
@@ -546,6 +551,9 @@ pub enum CoreCommand {
 }
 
 pub enum UiCommand {
+    /// Make a present device the default for its own flow: a playback
+    /// device the default output, a recording device the default input.
+    /// Refused for a device that is not present or whose flow is unknown.
     SwitchEndpoint(EndpointId),
     SetSessionVolume {
         endpoint: EndpointId,
@@ -731,13 +739,22 @@ pub struct AppRoute {
 
 #[derive(Clone)]
 pub struct Snapshot {
+    /// The playback devices present, sorted by name.
     pub endpoints: Arc<[EndpointView]>,
+    /// The recording devices present, sorted by name. Kept apart from
+    /// `endpoints` so that everything that only ever deals with playback
+    /// (the corner widget, the tray, the device shortcuts) cannot pick a
+    /// microphone by accident.
+    pub capture_endpoints: Arc<[EndpointView]>,
     /// Every device the profile store remembers, present or not, plus every
     /// present one, sorted by name. One that is not present carries
     /// [`EndpointState::NotPresent`]. This is what lets a shortcut be bound to
     /// a device that is unplugged right now, and named when it is pressed.
     pub known_endpoints: Arc<[EndpointView]>,
+    /// The default playback device (multimedia role).
     pub default_endpoint: Option<EndpointId>,
+    /// The default recording device (multimedia role), as far as it is known.
+    pub capture_default: Option<EndpointId>,
     /// The default playback endpoint per role, as far as it is known.
     pub role_defaults: RoleDefaults,
     /// Counts every change to `role_defaults`. Unlike `revision`, which any
@@ -746,6 +763,8 @@ pub struct Snapshot {
     pub role_sequence: u64,
     /// The roles a switch changes (`Settings.switch_roles`).
     pub switch_roles: RoleSet,
+    /// Every live session, on playback and recording devices alike; each
+    /// names the endpoint it belongs to.
     pub live_sessions: Arc<[SessionView]>,
     /// Every saved profile entry for the endpoints currently present, so a UI
     /// can tell a saved application from one that is only playing, and list
@@ -785,11 +804,46 @@ impl EndpointView {
     /// Whether this is a playback endpoint that is connected and enabled:
     /// the only kind a switch may target.
     pub fn can_play(&self) -> bool {
-        self.flow == Some(DataFlow::Render) && self.state == EndpointState::Active
+        self.is_active_for(DataFlow::Render)
+    }
+
+    /// Whether this is a recording endpoint that is connected and enabled.
+    pub fn can_record(&self) -> bool {
+        self.is_active_for(DataFlow::Capture)
+    }
+
+    /// Whether this endpoint is known to be of `flow`, connected and
+    /// enabled. A device whose flow is unknown is neither.
+    pub fn is_active_for(&self, flow: DataFlow) -> bool {
+        self.flow == Some(flow) && self.state == EndpointState::Active
     }
 }
 
 impl Snapshot {
+    /// The devices present for `flow`: the playback devices or the
+    /// recording ones.
+    pub fn devices(&self, flow: DataFlow) -> &[EndpointView] {
+        match flow {
+            DataFlow::Render => &self.endpoints,
+            DataFlow::Capture => &self.capture_endpoints,
+        }
+    }
+
+    /// The default device for `flow`.
+    pub fn default_for(&self, flow: DataFlow) -> Option<&EndpointId> {
+        match flow {
+            DataFlow::Render => self.default_endpoint.as_ref(),
+            DataFlow::Capture => self.capture_default.as_ref(),
+        }
+    }
+
+    /// Whether `id` is one of the recording devices present.
+    pub fn is_capture(&self, id: &EndpointId) -> bool {
+        self.capture_endpoints
+            .iter()
+            .any(|endpoint| &endpoint.id == id)
+    }
+
     /// Whether `id` is a connected playback device, usable right now.
     pub fn is_present(&self, id: &EndpointId) -> bool {
         self.endpoints
@@ -1090,8 +1144,10 @@ mod tests {
     fn snapshot(endpoints: Vec<EndpointView>, default: Option<&str>) -> Snapshot {
         Snapshot {
             endpoints: endpoints.into(),
+            capture_endpoints: Arc::from(Vec::new()),
             known_endpoints: Arc::from(Vec::new()),
             default_endpoint: default.map(Arc::from),
+            capture_default: None,
             role_defaults: RoleDefaults::default(),
             role_sequence: 0,
             switch_roles: RoleSet::all(),
@@ -1170,6 +1226,50 @@ mod tests {
         );
         assert_eq!(target(&snap), Some("a"));
         assert!(!snap.is_present(&Arc::from("u")));
+    }
+
+    /// Recording devices are a list of their own, with their own default,
+    /// and are never taken for playback ones.
+    #[test]
+    fn each_flow_has_its_own_devices_and_default() {
+        let mut snap = snapshot(vec![endpoint("a", EndpointState::Active)], Some("a"));
+        snap.capture_endpoints = Arc::from(vec![microphone("m")]);
+        snap.capture_default = Some(Arc::from("m"));
+
+        let ids = |flow| -> Vec<&str> {
+            snap.devices(flow)
+                .iter()
+                .map(|endpoint| &*endpoint.id)
+                .collect()
+        };
+        assert_eq!(ids(DataFlow::Render), ["a"]);
+        assert_eq!(ids(DataFlow::Capture), ["m"]);
+        assert_eq!(
+            snap.default_for(DataFlow::Render).map(|id| &**id),
+            Some("a")
+        );
+        assert_eq!(
+            snap.default_for(DataFlow::Capture).map(|id| &**id),
+            Some("m")
+        );
+        assert!(snap.is_capture(&Arc::from("m")));
+        assert!(!snap.is_capture(&Arc::from("a")));
+
+        let mic = microphone("m");
+        assert!(mic.can_record() && !mic.can_play());
+        let speakers = endpoint("a", EndpointState::Active);
+        assert!(speakers.can_play() && !speakers.can_record());
+        let unplugged = EndpointView {
+            state: EndpointState::Unplugged,
+            ..microphone("u")
+        };
+        assert!(!unplugged.can_record());
+        let unknown = EndpointView {
+            flow: None,
+            ..microphone("x")
+        };
+        assert!(!unknown.can_record() && !unknown.can_play());
+        assert_eq!(DataFlow::default(), DataFlow::Render);
     }
 
     /// With only communications configured, the cycle moves on from where

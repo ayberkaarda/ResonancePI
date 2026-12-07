@@ -4866,6 +4866,8 @@ mod tests {
             endpoints: endpoints.into(),
             default_endpoint: default.map(Arc::from),
             role_defaults: all_roles(default),
+            capture_endpoints: Arc::from(Vec::new()),
+            capture_default: None,
             role_sequence: 0,
             switch_roles: resonance_core::messages::RoleSet::all(),
             live_sessions: sessions.into(),

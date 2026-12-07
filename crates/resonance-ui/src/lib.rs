@@ -745,6 +745,8 @@ pub(crate) mod test_support {
             known_endpoints: Arc::from(Vec::new()),
             default_endpoint: None,
             role_defaults: RoleDefaults::default(),
+            capture_endpoints: Arc::from(Vec::new()),
+            capture_default: None,
             role_sequence: 0,
             switch_roles: resonance_core::messages::RoleSet::all(),
             live_sessions: Arc::from(Vec::new()),
