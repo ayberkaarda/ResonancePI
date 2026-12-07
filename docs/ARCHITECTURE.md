@@ -2,8 +2,8 @@
 
 Kept current as the implementation progresses. See ADR-0001 (language),
 ADR-0002 (the undocumented `IPolicyConfig` API), ADR-0003 (UI framework),
-and ADR-0004 (the overlay memory budget) for the reasoning behind the
-choices below.
+ADR-0004 (the overlay memory budget) and ADR-0005 (the corner widget) for
+the reasoning behind the choices below.
 
 ## Problem
 
@@ -63,7 +63,7 @@ flowchart LR
     end
 
     subgraph WidgetTh["Corner widget thread (independent Win32 message loop)"]
-        Widget["Layered window, static icon"]
+        Widget["Layered window, badge + device list"]
     end
 
     AudioSrv -- COM callbacks on arbitrary MTA threads --> DevNotif
@@ -83,7 +83,7 @@ flowchart LR
     Debounce -- persist request --> Repo
     Repo --> Json
     Overlay --> Bridge
-    Tray -- ToggleOverlay / Quit --> Bridge
+    Tray -- ToggleOverlay / Quit / settings --> Bridge
     Hotkey -- ToggleOverlay --> Bridge
     Widget -- ToggleOverlay --> Bridge
 ```
@@ -97,9 +97,10 @@ flowchart LR
 | **Reducer** | none | `StateManager` (the live `ProfileStore`, restore logic, `switch_generation` counter) | `AudioEvent`, `UiCommand` | `CoreCommand`, `Snapshot`, persist requests |
 | **Persistence** | none | file handle, last-written hash, `.bak` rotation | persist requests | persist results (logged only) |
 | **UI (main)** | STA (winit, only while `eframe::run_native` is actually running) | egui context, the overlay window itself | `Snapshot` | `UiCommand` |
-| **Tray** | STA (its own Win32 message loop) | tray icon, its menu | menu clicks | `UiCommand::ToggleOverlay` / `Quit` (via a signal channel into the UI thread) |
+| **Tray** | STA (its own Win32 message loop) | tray icon, its menu | menu clicks | `ToggleOverlay`, `Quit`, `ShowWidget`/`HideWidget`, `SetAutostart` (via a signal channel into the UI thread) |
 | **Hotkey** | STA (its own Win32 message loop, `RegisterHotKey`/`WM_HOTKEY`) | the registered global shortcut | `WM_HOTKEY` | `UiCommand::ToggleOverlay` (same signal channel) |
-| **Corner widget** | STA (its own Win32 message loop) | one layered window, `WS_EX_LAYERED \| WS_EX_TOPMOST \| WS_EX_TOOLWINDOW`, showing a static icon | left/right click | `UiCommand::ToggleOverlay` on left-click; `ShowWidget`/`HideWidget` (same signal channel) on the tray's "Show icon" item / the widget's own right-click "Hide" |
+| **Corner widget** | STA (its own Win32 message loop) | one layered window, `WS_EX_LAYERED \| WS_EX_TOPMOST \| WS_EX_TOOLWINDOW`: a badge at rest, a device list on hover | clicks, `WM_SETTINGCHANGE` | `ToggleOverlay` on a click on the badge or "Open panel"; `UiCommand::SwitchEndpoint` / `SetWidgetPosition` directly; `HideWidget` from its right-click "Hide icon" |
+| **Icon worker** | STA (only while the overlay is open) | nothing but the shell objects of the extraction in progress | process ids | RGBA pixels of application icons, back to the overlay |
 
 The audio core is its own dedicated thread, explicitly initialized as MTA,
 because `RegisterSessionNotification` silently drops session notifications
@@ -138,12 +139,17 @@ revision accounts for.
 
 ## Corner widget
 
-A small, fixed-position, fixed-size icon docked in a corner of the screen,
+A small, draggable badge docked in a corner of the screen (48 px at rest),
 visible by default, that stays on screen for as long as the application
 runs (unless hidden). Left-clicking it opens the full overlay panel, the
-same action the tray icon and the global shortcut already trigger.
-Right-clicking it shows a one-item menu, "Hide"; the tray icon's own menu
-gains a matching "Show icon" item to bring it back. See ADR-0005 for why
+same action the tray icon and the global shortcut already trigger; resting
+the pointer on it grows it into a list of the connected output devices
+(32 px rows, the default marked in the accent), each clickable to switch
+the default directly, with an "Open panel" footer. In profile-only mode the
+list is read-only and says where to change the device instead.
+Right-clicking it shows a one-item menu, "Hide icon"; the tray menu's
+"Show corner icon" check item and the panel's settings bring it back. See
+ADR-0005 for why
 this is deliberately **not** rendered through `eframe`/`egui` like the
 full panel: a persistent second `eframe` viewport would keep an OpenGL
 context resident for most of the application's running time, undoing the
@@ -153,6 +159,39 @@ own dedicated thread with its own message pump — structurally identical
 to how the tray icon and the global hotkey are already built, and costing
 nothing while idle for the same reason they do.
 
+## Visual language and themes
+
+Both renderers — the `egui` panel and the GDI widget — draw from one
+token-based theme module (`resonance-ui/src/theme.rs`):
+
+- A `Palette` of thirteen colour tokens (surface, surface.raised,
+  fill.hover, fill.pressed, track, hairline, ink.primary/secondary/disabled,
+  accent, accent.tint, on-accent, danger). A theme is a pair of static
+  light and dark tables reached through `ThemeId`; only the default Violet
+  theme exists, and further presets are additional tables, not code.
+- `metrics`: radii, the spacing and type scales, and component sizes (panel
+  340 x 420, title bar 40, device tab 28, app row 58, icon buttons 28,
+  switches 32 x 18, widget 48 at rest with 32 px rows).
+- `Settings.theme_mode` (System, Light or Dark; `UiCommand::SetThemeMode`)
+  is resolved against Windows' `AppsUseLightTheme` value when following
+  the system. The resolved state is shared between the panel, the widget
+  and the tray; the widget, being the one window that always exists,
+  listens for `WM_SETTINGCHANGE` and refreshes it for the panel too. The
+  tray icon's ink follows the taskbar's own `SystemUsesLightTheme`.
+- One font cut: Segoe UI Variable read from the Windows font folder when
+  present, the embedded Latin face otherwise (the widget asks GDI for the
+  same face by name).
+
+The overlay shows each application's real icon. While the panel is open an
+icon worker thread resolves a session's process id to its executable path
+(and, for a packaged application, its AppUserModelID), extracts the icon at
+the slot's pixel size — the package logo through the shell first, then the
+executable's embedded icon, then the shell's image for the file — and hands
+straight RGBA back; the panel uploads it once as a texture cached by
+executable path. The worker and the textures belong to the panel's window
+and are dropped with it, so none of this outlives an open panel; a process
+whose icon cannot be read keeps an initial tile.
+
 ## Crate layout
 
 ```
@@ -161,14 +200,15 @@ resonance/
 ├── crates/
 │   ├── resonance-core/         audio core (COM), message types; no UI deps
 │   ├── resonance-state/        ProfileStore, reducer, repository; no COM deps
-│   ├── resonance-ui/           egui overlay + tray + hotkey
+│   ├── resonance-ui/           egui overlay, GDI corner widget, tray, hotkey, theme
 │   └── resonance-app/          binary: wires threads, single-instance, autostart, logging
 └── docs/
     ├── ARCHITECTURE.md         this file
     ├── ADR-0001-language.md
     ├── ADR-0002-ipolicyconfig.md
     ├── ADR-0003-ui-framework.md
-    └── ADR-0004-overlay-memory-budget.md
+    ├── ADR-0004-overlay-memory-budget.md
+    └── ADR-0005-corner-widget.md
 ```
 
 `resonance-state` must compile and test on any OS, with no dependency on
@@ -184,9 +224,11 @@ touches the `windows` crate at all — verified with
 needs the real backend) does show them. `resonance-state` also has no
 dependency on `resonance-ui`.
 
-`resonance-ui` depends on `windows` directly, but only for the global
-hotkey (`RegisterHotKey`/`WM_HOTKEY`) and the tray's message loop — no
-audio or COM interface from `resonance-core` is ever touched there.
+`resonance-ui` depends on `windows` directly — for the global hotkey
+(`RegisterHotKey`/`WM_HOTKEY`), the tray's message loop, the corner
+widget's layered window, the light/dark registry values, and the shell and
+GDI calls that extract application icons — but no audio or COM interface
+from `resonance-core` is ever touched there.
 
 ## Message types
 
@@ -203,15 +245,20 @@ Single source of truth: `crates/resonance-core/src/messages.rs`.
   a session's volume, switch the default endpoint, resync, or shut down).
 - `UiCommand` — issued by the UI/tray/hotkey/widget, consumed by the
   reducer (switch endpoint, set a session's volume/mute, forget a saved
-  entry, set the hotkey, set autostart, set the corner widget's
-  visibility, toggle the overlay, quit).
+  entry, set the hotkey, set autostart, set the theme mode, set the corner
+  widget's visibility or position, toggle the overlay, quit).
 - `Snapshot` — an owned, cheaply-cloneable read model published by the
   reducer after each step; the only thing the UI thread ever sees of the
-  rest of the system.
-- `HotkeyConfig` / `RoleSet` — small platform-neutral value types
-  persisted as part of `Settings` (in `resonance-state`) via hand-written
-  serde shims, since neither derives `Serialize`/`Deserialize` in
-  `resonance-core` itself.
+  rest of the system. Besides endpoints and live sessions (each with its
+  process id, for the icon lookup) it carries the saved entries for the
+  endpoints present and whether switching is available — reported by the
+  audio core at startup, false in a build without the `switching`
+  feature, which is what puts the UI into profile-only mode.
+- `HotkeyConfig` / `RoleSet` / `ThemeMode` — small platform-neutral value
+  types persisted as part of `Settings` (in `resonance-state`) via
+  hand-written serde shims, since none derives `Serialize`/`Deserialize` in
+  `resonance-core` itself. `ThemeMode` is stored as a lower-case string,
+  and an unknown value degrades to following the system.
 
 COM callback implementations hold nothing but a cloned event sender (and,
 for session events, the session's instance id); they never call a COM
