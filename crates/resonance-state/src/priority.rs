@@ -146,17 +146,16 @@ impl PriorityRule {
         }
     }
 
-    /// What to do with `target`, the first connected device of the list, at
-    /// `now`; `held` when it already holds every role a switch changes.
+    /// What to do with `target` at `now` — the device the rule keeps the
+    /// default on: the one chosen by hand while that choice holds, else the
+    /// first connected device of the list — and `held` when it already holds
+    /// every role a switch changes.
     pub(crate) fn decide(
         &mut self,
         target: Option<&EndpointId>,
         held: bool,
         now: Instant,
     ) -> Decision {
-        if self.choice.is_some() {
-            return Decision::Nothing;
-        }
         let Some(target) = target else {
             return Decision::Nothing;
         };
@@ -224,20 +223,14 @@ mod tests {
     }
 
     #[test]
-    fn a_choice_holds_the_rule_until_a_device_change_lifts_it() {
+    fn a_choice_holds_until_a_device_change_lifts_it() {
         let now = Instant::now();
         let mut rule = PriorityRule::default();
         rule.choose(id("b"));
-        assert_eq!(rule.decide(Some(&id("a")), false, now), Decision::Nothing);
-
         rule.devices_changed(now, false);
-        assert_eq!(rule.decide(Some(&id("a")), false, now), Decision::Nothing);
-
+        assert_eq!(rule.choice, Some(id("b")));
         rule.devices_changed(now, true);
-        assert_eq!(
-            rule.decide(Some(&id("a")), false, now),
-            Decision::Switch(id("a"))
-        );
+        assert_eq!(rule.choice, None);
     }
 
     #[test]
