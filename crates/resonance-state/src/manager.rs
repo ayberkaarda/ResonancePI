@@ -31,8 +31,9 @@
 use crate::repository::{ProfileRepository, RepoError};
 use crate::store::{EndpointProfile, ProfileStore, SessionEntry, Settings};
 use resonance_core::messages::{
-    AudioEvent, CoreCommand, DataFlow, EndpointId, EndpointState, EndpointView, ProcessKey, Role,
-    SavedEntryView, SessionInstanceId, SessionState, SessionView, Snapshot, UiCommand,
+    AudioEvent, CoreCommand, DataFlow, EndpointId, EndpointState, EndpointView, HotkeyConfig,
+    ProcessKey, Role, SavedEntryView, SessionInstanceId, SessionState, SessionView, ShortcutAction,
+    Snapshot, UiCommand,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -138,7 +139,16 @@ impl StateManager {
 
     /// Builds a manager directly around `store`, without touching a
     /// repository. Useful for tests and for a caller that has already loaded.
-    pub fn from_store(store: ProfileStore) -> Self {
+    ///
+    /// Shortcuts that break the one-combination-per-shortcut rule — only a
+    /// hand-edited document can hold them — are dropped here, keeping the
+    /// first of each, so nothing downstream ever sees two shortcuts competing
+    /// for one combination.
+    pub fn from_store(mut store: ProfileStore) -> Self {
+        let mut shortcuts = store.settings.shortcuts();
+        if shortcuts.drop_conflicts() {
+            store.settings.set_shortcuts(shortcuts);
+        }
         Self {
             store,
             default_endpoint: None,
@@ -249,8 +259,25 @@ impl StateManager {
                 .then_with(|| a.process.cmp(&b.process))
         });
 
+        // Present devices as they are, then every remembered one that is not
+        // present, marked as such.
+        let mut known_endpoints = endpoints.clone();
+        known_endpoints.extend(
+            self.store
+                .endpoints
+                .iter()
+                .filter(|(id, _)| !self.live_endpoints.contains_key(*id))
+                .map(|(id, profile)| EndpointView {
+                    id: id.clone(),
+                    friendly_name: Arc::from(profile.friendly_name.as_str()),
+                    state: EndpointState::NotPresent,
+                }),
+        );
+        known_endpoints.sort_by(|a, b| a.friendly_name.cmp(&b.friendly_name).then(a.id.cmp(&b.id)));
+
         Snapshot {
             endpoints: endpoints.into(),
+            known_endpoints: known_endpoints.into(),
             default_endpoint: self.default_endpoint.clone(),
             live_sessions: live_sessions.into(),
             saved: saved.into(),
@@ -531,11 +558,20 @@ impl StateManager {
                 }
                 Vec::new()
             }
-            // A hotkey change is a persisted preference, not something the
-            // audio core needs to know about.
+            // Shortcuts are persisted preferences, not something the audio
+            // core needs to know about. The interface registers them itself
+            // and checks for conflicts before sending; the same check runs
+            // again here so a combination two shortcuts share is never stored.
             UiCommand::SetHotkey(config) => {
-                self.store.settings.hotkey = config;
-                self.mark_dirty();
+                self.set_shortcut(&ShortcutAction::OpenPanel, Some(config));
+                Vec::new()
+            }
+            UiCommand::SetCycleHotkey(config) => {
+                self.set_shortcut(&ShortcutAction::CycleDevice, config);
+                Vec::new()
+            }
+            UiCommand::SetDeviceHotkey { endpoint, hotkey } => {
+                self.set_shortcut(&ShortcutAction::SwitchTo(endpoint), hotkey);
                 Vec::new()
             }
             // Likewise an autostart toggle is a persisted preference; the
@@ -581,6 +617,17 @@ impl StateManager {
             }
             // Overlay lifetime and process exit belong to the UI/app layer.
             UiCommand::ToggleOverlay | UiCommand::Quit => Vec::new(),
+        }
+    }
+
+    /// Binds or unbinds one shortcut. A combination another shortcut already
+    /// uses is refused and the store is left alone; so is a change that
+    /// changes nothing.
+    fn set_shortcut(&mut self, action: &ShortcutAction, combo: Option<HotkeyConfig>) {
+        let mut shortcuts = self.store.settings.shortcuts();
+        if let Ok(true) = shortcuts.set(action, combo) {
+            self.store.settings.set_shortcuts(shortcuts);
+            self.mark_dirty();
         }
     }
 
@@ -1361,6 +1408,142 @@ mod tests {
         assert!(out.is_empty());
         assert_eq!(m.settings().hotkey, new_hotkey);
         assert!(m.is_dirty());
+    }
+
+    fn combo(key: u32) -> HotkeyConfig {
+        HotkeyConfig {
+            ctrl: true,
+            alt: false,
+            shift: true,
+            win: false,
+            key,
+        }
+    }
+
+    /// A manager whose store has just been written, so `is_dirty` reports
+    /// only what the next command does.
+    fn clean(mut m: StateManager) -> StateManager {
+        m.flush_persist_request();
+        m
+    }
+
+    #[test]
+    fn ui_device_and_cycle_shortcuts_are_stored_and_cleared() {
+        let mut m = clean(manager());
+
+        let out = m.handle_ui_command(UiCommand::SetDeviceHotkey {
+            endpoint: id(SPEAKERS),
+            hotkey: Some(combo(0x31)),
+        });
+        assert!(out.is_empty());
+        assert!(m.is_dirty());
+        assert_eq!(m.settings().device_hotkeys.len(), 1);
+        assert_eq!(m.settings().device_hotkeys[0].endpoint_id, id(SPEAKERS));
+
+        let mut m = clean(m);
+        m.handle_ui_command(UiCommand::SetCycleHotkey(Some(combo(0x4E))));
+        assert_eq!(m.settings().cycle_hotkey, Some(combo(0x4E)));
+        assert!(m.is_dirty());
+
+        let mut m = clean(m);
+        m.handle_ui_command(UiCommand::SetDeviceHotkey {
+            endpoint: id(SPEAKERS),
+            hotkey: None,
+        });
+        m.handle_ui_command(UiCommand::SetCycleHotkey(None));
+        assert!(m.settings().device_hotkeys.is_empty());
+        assert_eq!(m.settings().cycle_hotkey, None);
+        assert!(m.is_dirty());
+    }
+
+    /// The reducer refuses a combination another shortcut already uses, even
+    /// though the interface is expected never to send one.
+    #[test]
+    fn ui_conflicting_shortcuts_are_refused() {
+        let mut m = manager();
+        m.handle_ui_command(UiCommand::SetDeviceHotkey {
+            endpoint: id(SPEAKERS),
+            hotkey: Some(combo(0x31)),
+        });
+        let mut m = clean(m);
+        let before = m.settings().clone();
+
+        m.handle_ui_command(UiCommand::SetDeviceHotkey {
+            endpoint: id(HEADPHONES),
+            hotkey: Some(combo(0x31)),
+        });
+        m.handle_ui_command(UiCommand::SetCycleHotkey(Some(combo(0x31))));
+        m.handle_ui_command(UiCommand::SetHotkey(combo(0x31)));
+        m.handle_ui_command(UiCommand::SetDeviceHotkey {
+            endpoint: id(HEADPHONES),
+            hotkey: Some(HotkeyConfig::default()),
+        });
+
+        assert_eq!(m.settings(), &before);
+        assert!(!m.is_dirty(), "a refused change writes nothing");
+    }
+
+    #[test]
+    fn ui_setting_a_shortcut_to_what_it_already_is_writes_nothing() {
+        let mut m = clean(manager());
+        m.handle_ui_command(UiCommand::SetHotkey(HotkeyConfig::default()));
+        m.handle_ui_command(UiCommand::SetCycleHotkey(None));
+        assert!(!m.is_dirty());
+    }
+
+    #[test]
+    fn conflicting_shortcuts_in_a_loaded_store_keep_the_first() {
+        let mut store = ProfileStore::default();
+        store.settings.cycle_hotkey = Some(combo(0x31));
+        store.settings.device_hotkeys = vec![
+            resonance_core::messages::DeviceHotkey {
+                endpoint_id: id(SPEAKERS),
+                hotkey: combo(0x31),
+            },
+            resonance_core::messages::DeviceHotkey {
+                endpoint_id: id(HEADPHONES),
+                hotkey: combo(0x32),
+            },
+        ];
+
+        let m = StateManager::from_store(store);
+
+        assert_eq!(m.settings().cycle_hotkey, Some(combo(0x31)));
+        assert_eq!(m.settings().device_hotkeys.len(), 1);
+        assert_eq!(m.settings().device_hotkeys[0].endpoint_id, id(HEADPHONES));
+    }
+
+    #[test]
+    fn snapshot_lists_remembered_devices_that_are_not_present() {
+        let mut m = manager();
+        m.handle_audio_event(endpoint_added(HEADPHONES, "Headphones"));
+        m.handle_ui_command(UiCommand::SetSessionVolume {
+            endpoint: id(SPEAKERS),
+            process: ProcessKey::from("spotify.exe"),
+            volume: 0.2,
+        });
+        if let Some(profile) = m.store.endpoints.get_mut(&id(SPEAKERS)) {
+            profile.friendly_name = "Speakers".to_owned();
+        }
+
+        let snapshot = m.snapshot();
+        let known: Vec<(&str, EndpointState)> = snapshot
+            .known_endpoints
+            .iter()
+            .map(|endpoint| (&*endpoint.friendly_name, endpoint.state))
+            .collect();
+        assert_eq!(
+            known,
+            [
+                ("Headphones", EndpointState::Active),
+                ("Speakers", EndpointState::NotPresent),
+            ]
+        );
+        assert_eq!(snapshot.endpoints.len(), 1, "only present devices are tabs");
+        assert_eq!(
+            snapshot.endpoint_name(&id(SPEAKERS)).as_deref(),
+            Some("Speakers")
+        );
     }
 
     #[test]
