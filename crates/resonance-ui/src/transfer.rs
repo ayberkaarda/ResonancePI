@@ -157,7 +157,10 @@ impl Transfer {
                 .ok()
                 .and_then(|()| answer.recv_timeout(REPLY_TIMEOUT).ok())
                 .ok_or_else(|| NO_ANSWER.to_owned())?
-                .map_err(|_| "Too many saved levels to fit in one file.".to_owned())?;
+                .map_err(|problem| match problem {
+                    ImportProblem::Empty => "Nothing is saved yet to export.".to_owned(),
+                    _ => "Too many saved levels to fit in one file.".to_owned(),
+                })?;
             let name = file_name(&path);
             if is_protected(&path, &protected) {
                 return Err(format!(
