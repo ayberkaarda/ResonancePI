@@ -10,7 +10,8 @@
    The workflow requires the tag to match the workspace version with a `v` prefix.
 
 The workflow builds with the lockfile on `windows-latest` and attaches two files
-to the GitHub Release for the tag.
+to the GitHub Release for the tag. Release archives are built with the `switching`
+feature so the app can enable default-device switching when supported.
 
 - `resonance-<version>-x86_64-windows.zip` contains `resonance-app.exe`,
   `LICENSE-MIT`, `LICENSE-APACHE`, and `README.md` at the archive root.
