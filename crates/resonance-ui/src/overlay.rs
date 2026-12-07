@@ -3443,7 +3443,7 @@ mod tests {
             id: Arc::from(id),
             friendly_name: Arc::from(name),
             state: EndpointState::Active,
-            flow: resonance_core::messages::DataFlow::Render,
+            flow: Some(resonance_core::messages::DataFlow::Render),
         }
     }
 
@@ -4401,7 +4401,7 @@ mod tests {
             id: Arc::from("z"),
             friendly_name: Arc::from("USB Dock"),
             state: EndpointState::NotPresent,
-            flow: resonance_core::messages::DataFlow::Render,
+            flow: Some(resonance_core::messages::DataFlow::Render),
         });
         snap.known_endpoints = known.into();
         s.set_snapshot(snap);
@@ -4803,7 +4803,7 @@ mod tests {
                 id: Arc::from("z"),
                 friendly_name: Arc::from("USB Dock (USB Audio Device)"),
                 state: EndpointState::NotPresent,
-                flow: resonance_core::messages::DataFlow::Render,
+                flow: Some(resonance_core::messages::DataFlow::Render),
             });
             snap.known_endpoints = known.into();
             s.set_snapshot(snap);
