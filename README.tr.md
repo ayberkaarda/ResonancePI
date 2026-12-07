@@ -45,9 +45,11 @@ geri gelir:
 yeniden başlatmalar arasında hatırlanır. Sağ tıklayıp "Hide icon" seçerek
 gizleyebilir, tepsi menüsündeki "Show corner icon" öğesinden ya da panelin
 ayarlarından geri getirebilirsiniz. "Start with Windows" (tepsi menüsünde
-ya da ayarlarda) oturum açılışında otomatik başlatır; ayarlardaki Theme
-denetimi System, Light veya Dark seçer — System, Windows'un kendi açık/koyu
-uygulama modunu izler.
+ya da ayarlarda) oturum açılışında otomatik başlatır. Ayarlardaki Theme
+satırı Appearance görünümünü açar: altı renk teması (Violet, Midnight,
+Graphite, Sakura, Ember, Forest), isteğe bağlı bir vurgu rengi ve "Follow
+Windows light/dark" ya da sabit Light veya Dark. Değişiklikler panele, köşe
+ikonuna ve tepsi ikonuna anında uygulanır.
 
 Yukarıdaki ekran görüntüleri güncel görsel tasarımdan öncesine aittir ve
 yenilenecektir.
