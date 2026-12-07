@@ -42,10 +42,15 @@ geri gelir:
 <img src="docs/screenshots/panel.png" alt="Cihaz sekmelerini ve uygulama başına ses kaydırıcısını gösteren tam overlay paneli" width="320">
 
 İkonu basılı tutup ekranda istediğiniz yere sürükleyebilirsiniz; bu konum
-yeniden başlatmalar arasında hatırlanır. Sağ tıklayarak gizleyebilir, tepsi
-ikonunun "Show icon" menü öğesinden geri getirebilirsiniz. Ayarlar
-panelindeki "Start with Windows" seçeneğini açmak, oturum açılışında
-otomatik başlatır.
+yeniden başlatmalar arasında hatırlanır. Sağ tıklayıp "Hide icon" seçerek
+gizleyebilir, tepsi menüsündeki "Show corner icon" öğesinden ya da panelin
+ayarlarından geri getirebilirsiniz. "Start with Windows" (tepsi menüsünde
+ya da ayarlarda) oturum açılışında otomatik başlatır; ayarlardaki Theme
+denetimi System, Light veya Dark seçer — System, Windows'un kendi açık/koyu
+uygulama modunu izler.
+
+Yukarıdaki ekran görüntüleri güncel görsel tasarımdan öncesine aittir ve
+yenilenecektir.
 
 Arayüz olmadan arka ucu incelemek için iki ek komut satırı modu daha
 vardır — `resonance-app --run` ve `resonance-app --dump-events` — ayrıntılar
@@ -84,10 +89,9 @@ normal kullanıcı akışının parçası değildir.
 - **Köşe widget'ı varsayılan olarak sağ-alt köşede başlar**, siz onu zaten
   başka bir yere sürüklemediyseniz — sürüklediyseniz o konumu yeniden
   başlatmalar arasında hatırlar.
-- **Tam overlay paneli açıkken tepsi menüsündeki "Show icon" öğesinin
-  hiçbir etkisi yoktur.** Panel açık kaldığı sürece widget kendiliğinden
-  gizlenir ve panel kapanınca geri gelir, dolayısıyla bu sırada gösterilecek
-  ya da gizlenecek bir şey yoktur.
+- **Tam overlay paneli açıkken köşe widget'ı kenara çekilir.** Bu sırada
+  "Show corner icon" değiştirilirse (tepsiden ya da ayarlardan) hemen
+  kaydedilir ve panel kapanınca uygulanır.
 - **Widget'ın cihaz sıraları hepsi aynı ikonu kullanır** — bir kulaklığı bir
   hoparlörden ya da genel bir Windows ses cihazından güvenilir şekilde
   ayırt etmenin bir yolu yok, bu yüzden her sıra bir ikon tahmin etmek

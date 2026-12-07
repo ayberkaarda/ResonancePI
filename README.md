@@ -40,9 +40,14 @@ overlay is open and comes back once it's closed:
 <img src="docs/screenshots/panel.png" alt="The full overlay panel, showing device tabs and a per-application volume slider" width="320">
 
 Press and hold the icon to drag it anywhere on screen; it stays there
-across restarts. Right-click it to hide it; bring it back from the tray
-icon's "Show icon" menu item. Toggling "Start with Windows" in the
-settings panel launches it automatically at sign-in.
+across restarts. Right-click it and choose "Hide icon" to hide it; bring it
+back from the tray menu's "Show corner icon" item or the panel's settings.
+"Start with Windows" (in the tray menu or the settings) launches it
+automatically at sign-in, and the settings' Theme control picks System,
+Light or Dark — System follows Windows' own light/dark app mode.
+
+The screenshots above predate the current visual design and will be
+refreshed.
 
 Two additional command-line modes exist for diagnosing the backend without
 any UI — `resonance-app --run` and `resonance-app --dump-events` — see
@@ -81,10 +86,9 @@ of the normal user workflow.
 - **The corner widget starts in the bottom-right corner** unless you've
   already dragged it somewhere else, in which case it remembers that
   position across restarts.
-- **While the overlay panel is open, "Show icon" (tray menu) has no
-  effect.** The widget hides automatically for as long as the panel is
-  open and comes back once it's closed, so there's nothing to show or
-  hide in the meantime.
+- **The corner widget steps aside while the overlay panel is open.**
+  Changing "Show corner icon" in the meantime (from the tray or the
+  settings) is recorded at once and takes effect when the panel closes.
 - **The widget's device rows all use the same icon** — there's no
   reliable way to tell a headphone from a speaker from a generic Windows
   audio endpoint, so each row shows the device's real name instead of
