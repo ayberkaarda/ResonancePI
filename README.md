@@ -54,6 +54,25 @@ icon.
 The screenshots above predate the current visual design and will be
 refreshed.
 
+## Back up and restore
+
+Settings › Profiles keeps the saved levels safe and tidy:
+
+- **Export…** saves every saved level, lock and preferred output to a JSON
+  file (`resonance-profiles-YYYY-MM-DD.json` by default), with your
+  settings too unless "Include settings" is off.
+- **Import…** opens such a file (or a copy of `profiles.json`) and shows
+  what it holds before anything changes: devices, entries, how many are new
+  and how many replace a saved one. Choose **Merge** to add them to what is
+  saved, or **Replace** to keep only the file's, and whether to take its
+  settings too. The result is saved at once.
+- **Remove entries not seen for** a number of days (7 days to a year, or
+  never; 90 by default) forgets the levels of applications that have not
+  played on a device for that long. It runs each time Resonance starts;
+  **Clean up now** runs it on the spot, after showing how many entries it
+  removes. A saved level not playing right now shows when its application
+  was last seen.
+
 Two additional command-line modes exist for diagnosing the backend without
 any UI — `resonance-app --run` and `resonance-app --dump-events` — see
 `resonance-app --help` for details; they are development tools, not part
