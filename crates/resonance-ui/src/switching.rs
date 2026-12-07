@@ -13,15 +13,19 @@
 //!   wins — and the cycle moves on from the pending device when there is
 //!   one, and otherwise from the device holding the configured roles.
 //!
-//! A switch is confirmed only by a snapshot with every configured role on the
-//! device. One not confirmed in time has failed — or partly succeeded, when
-//! some of the roles moved — and the toast says which, without naming a
-//! device the switch never reached.
+//! A switch is confirmed only by a snapshot that reports a role change made
+//! after the request (its `role_sequence` moved) and has every configured
+//! role on the device; a snapshot that merely still shows an old default
+//! confirms nothing. One not confirmed in time has failed — or partly
+//! succeeded, when at least one role moved to the device during the request
+//! — and the toast says which, without naming a device the switch never
+//! reached. A deadline that has passed is settled before the next press is
+//! handled, so a press never moves on from a switch that has already failed.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use resonance_core::messages::{EndpointId, Role, ShortcutAction, Snapshot};
+use resonance_core::messages::{EndpointId, Role, RoleDefaults, ShortcutAction, Snapshot};
 
 use crate::app::lock;
 use crate::toast::{ToastContent, Tone};
@@ -44,6 +48,12 @@ struct Pending {
     target: EndpointId,
     name: String,
     requested: Instant,
+    /// The snapshot's `role_sequence` when the request was made; only a
+    /// later one can confirm it.
+    sequence: u64,
+    /// Where each role was when the request was made, to tell a role that
+    /// moved from one that was already there.
+    before: RoleDefaults,
 }
 
 /// The newest published snapshot and the switch being followed, as the
@@ -79,7 +89,7 @@ impl Switcher {
         let Some(pending) = &self.pending else {
             return Vec::new();
         };
-        if snapshot.roles_on(&pending.target) {
+        if snapshot.role_sequence > pending.sequence && snapshot.roles_on(&pending.target) {
             let name = pending.name.clone();
             self.pending = None;
             return vec![Effect::Toast(switched(&name))];
@@ -95,7 +105,19 @@ impl Switcher {
 
     /// A device or cycle shortcut was pressed. The panel's shortcut does
     /// nothing here.
+    ///
+    /// A pending switch already past its time is settled first, so the press
+    /// never moves on from a device that was never reached.
     pub(crate) fn press(&mut self, action: &ShortcutAction, now: Instant) -> Vec<Effect> {
+        if matches!(action, ShortcutAction::OpenPanel) {
+            return Vec::new();
+        }
+        let mut effects = self.tick(now);
+        effects.extend(self.press_now(action, now));
+        effects
+    }
+
+    fn press_now(&mut self, action: &ShortcutAction, now: Instant) -> Vec<Effect> {
         let target = match action {
             ShortcutAction::OpenPanel => return Vec::new(),
             ShortcutAction::CycleDevice => None,
@@ -147,6 +169,8 @@ impl Switcher {
             target: id.clone(),
             name,
             requested: now,
+            sequence: snapshot.role_sequence,
+            before: snapshot.role_defaults.clone(),
         });
         vec![Effect::Switch(id)]
     }
@@ -166,25 +190,27 @@ impl Switcher {
         };
         let content = match snapshot {
             Some(snapshot) if snapshot.roles_on(&pending.target) => switched(&pending.name),
-            Some(snapshot) if some_role_on(snapshot, &pending.target) => {
-                partly_switched(&pending.name)
-            }
+            Some(snapshot) if some_role_moved(snapshot, &pending) => partly_switched(&pending.name),
             _ => failed(),
         };
         vec![Effect::Toast(content)]
     }
 }
 
-/// Whether at least one configured role is on `id`.
-fn some_role_on(snapshot: &Snapshot, id: &EndpointId) -> bool {
+/// Whether at least one configured role moved to the target during the
+/// request: it is there now and was not when the request was made.
+fn some_role_moved(snapshot: &Snapshot, pending: &Pending) -> bool {
     let roles = snapshot.switch_roles;
+    let target = Some(&pending.target);
     [
         (roles.console, Role::Console),
         (roles.multimedia, Role::Multimedia),
         (roles.communications, Role::Communications),
     ]
     .into_iter()
-    .any(|(selected, role)| selected && snapshot.role_defaults.get(role) == Some(id))
+    .any(|(selected, role)| {
+        selected && snapshot.role_defaults.get(role) == target && pending.before.get(role) != target
+    })
 }
 
 // ---------------------------------------------------------------- toasts
@@ -243,8 +269,9 @@ mod tests {
     }
 
     /// A, B and C connected, every role on `default`, and a remembered,
-    /// unplugged Z.
-    fn snapshot(default: &str, revision: u64) -> Snapshot {
+    /// unplugged Z. `sequence` counts the role changes Windows has reported
+    /// so far.
+    fn snapshot(default: &str, sequence: u64) -> Snapshot {
         let endpoints: Vec<EndpointView> = ["a", "b", "c"]
             .into_iter()
             .map(|id| endpoint(id, EndpointState::Active))
@@ -256,13 +283,21 @@ mod tests {
             endpoints: endpoints.into(),
             default_endpoint: Some(Arc::from(default)),
             role_defaults: all_roles(Some(default)),
-            role_sequence: 0,
+            role_sequence: sequence,
             switch_roles: RoleSet::all(),
             live_sessions: Arc::from(Vec::new()),
             saved: Arc::from(Vec::new()),
             switching_available: true,
-            revision,
+            revision: sequence * 10,
         }
+    }
+
+    /// The same state after a change that is not about roles — a volume
+    /// moving, say.
+    fn unrelated(previous: &Snapshot) -> Snapshot {
+        let mut next = previous.clone();
+        next.revision += 1;
+        next
     }
 
     fn switcher(snapshot: Snapshot) -> Switcher {
@@ -369,6 +404,56 @@ mod tests {
         assert_eq!(s.press(&ShortcutAction::CycleDevice, start), switch("b"));
         s.snapshot(with_calls_on("b", 2), start);
         assert_eq!(s.press(&ShortcutAction::CycleDevice, start), switch("c"));
+    }
+
+    /// A → B → A: the second press asks for A while the snapshot still
+    /// shows A from before. A volume change showing that old A must not
+    /// announce success; only a role change reported after the request can.
+    #[test]
+    fn an_old_default_still_showing_confirms_nothing() {
+        let start = Instant::now();
+        let first = snapshot("a", 1);
+        let mut s = switcher(first.clone());
+        assert_eq!(s.press(&ShortcutAction::CycleDevice, start), switch("b"));
+        assert_eq!(s.press(&ShortcutAction::CycleDevice, start), switch("c"));
+        assert_eq!(s.press(&to("a"), start), switch("a"));
+
+        assert!(s.snapshot(unrelated(&first), start).is_empty());
+        assert!(s.deadline().is_some(), "still pending");
+
+        let confirmed = s.snapshot(snapshot("a", 2), start);
+        assert_eq!(toast_title(&confirmed), Some("A"));
+    }
+
+    /// B already had calls before the request; Windows refused to move
+    /// anything else. Nothing moved, so the switch failed.
+    #[test]
+    fn a_role_that_was_already_there_is_not_a_partial_success() {
+        let start = Instant::now();
+        let mut before = snapshot("a", 1);
+        before
+            .role_defaults
+            .set(Role::Communications, Some(Arc::from("b")));
+        let mut s = switcher(before.clone());
+        assert_eq!(s.press(&to("b"), start), switch("b"));
+
+        let effects = s.tick(start + CONFIRM_TIMEOUT);
+        assert_eq!(effects, vec![Effect::Toast(failed())]);
+    }
+
+    /// The switch to B was refused and its deadline passed; a cycle press
+    /// handled at that moment settles B first and moves on from A, not B.
+    #[test]
+    fn an_expired_switch_is_settled_before_the_next_press() {
+        let start = Instant::now();
+        let mut s = switcher(snapshot("a", 1));
+        assert_eq!(s.press(&ShortcutAction::CycleDevice, start), switch("b"));
+
+        let effects = s.press(&ShortcutAction::CycleDevice, start + CONFIRM_TIMEOUT);
+        assert_eq!(
+            effects,
+            vec![Effect::Toast(failed()), Effect::Switch(Arc::from("b"))]
+        );
     }
 
     #[test]
