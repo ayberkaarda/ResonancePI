@@ -299,6 +299,9 @@ pub enum UiCommand {
     SetHotkey(HotkeyConfig),
     SetAutostart(bool),
     SetThemeMode(ThemeMode),
+    SetTheme(ThemeId),
+    /// `None` returns to the theme's own accent.
+    SetAccent(Option<AccentId>),
     SetWidgetVisible(bool),
     SetWidgetPosition(f32, f32),
     ToggleOverlay,
