@@ -38,12 +38,21 @@ tray-icon = "0.25.0"
 # its window class is registered against; `Win32_UI_Controls` is where
 # WM_MOUSELEAVE is declared, which is how the widget learns the pointer has
 # left it and that it should collapse again.
+#
+# `Win32_System_Registry` reads Windows' light/dark app mode for the theme.
+# `Win32_System_Com`, `Win32_UI_Shell` and `Win32_Storage_Packaging_Appx` are
+# what the overlay's application icons need: the shell's image factory, and
+# the package identity that leads to a packaged application's own logo.
 windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Com",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Controls",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

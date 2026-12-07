@@ -90,7 +90,7 @@ impl ResonanceApp {
     /// shortcut and the snapshot bridge can ask it to repaint.
     pub(crate) fn attach(self, cc: &eframe::CreationContext<'_>) -> Self {
         install_fonts(&cc.egui_ctx);
-        theme::apply_style(&cc.egui_ctx);
+        theme::apply_legacy_style(&cc.egui_ctx);
         *lock(&self.waker) = Some(cc.egui_ctx.clone());
         self
     }
