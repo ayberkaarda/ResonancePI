@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Receiver, Sender};
 use resonance_core::messages::{HotkeyConfig, ShortcutAction, ShortcutConflict, ShortcutSet};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -385,11 +385,33 @@ impl Listener {
             return Err(SyncFailed);
         }
 
-        answer.recv_timeout(SYNC_TIMEOUT).map_err(|_| {
-            tracing::warn!("the hotkey thread did not answer");
-            SyncFailed
-        })
+        await_answer(&self.slot, &answer, SYNC_TIMEOUT)
     }
+}
+
+/// Waits for the listener's answer to the request placed in `slot`.
+///
+/// A request still waiting in the slot after `timeout` is withdrawn, so it
+/// can never be applied later — a pause applied after it was given up on
+/// would leave every shortcut released with nothing to take them back. One
+/// the thread has already taken is being applied right now, and its answer
+/// is waited for: only then is it known what is registered.
+fn await_answer(
+    slot: &Slot,
+    answer: &Receiver<Vec<HotkeyConfig>>,
+    timeout: Duration,
+) -> Result<Vec<HotkeyConfig>, SyncFailed> {
+    if let Ok(refused) = answer.recv_timeout(timeout) {
+        return Ok(refused);
+    }
+    if lock(slot).take().is_some() {
+        tracing::warn!("the hotkey thread did not take a change in time; withdrawn");
+        return Err(SyncFailed);
+    }
+    answer.recv().map_err(|_| {
+        tracing::warn!("the hotkey thread stopped while applying a change");
+        SyncFailed
+    })
 }
 
 /// The next id not held by a live registration, starting at `*next` and
@@ -985,6 +1007,52 @@ mod tests {
         suspended.store(true, Ordering::Release);
         on_press(ShortcutAction::OpenPanel);
         assert_eq!(*lock(&pressed), vec![ShortcutAction::CycleDevice]);
+    }
+
+    fn request(slot: &Slot) -> Receiver<Vec<HotkeyConfig>> {
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        *lock(slot) = Some(SyncRequest {
+            wanted: Vec::new(),
+            reply,
+        });
+        answer
+    }
+
+    /// A request the thread never took is withdrawn at the deadline, so it
+    /// cannot be applied once it has been given up on.
+    #[test]
+    fn a_request_never_taken_is_withdrawn() {
+        let slot: Slot = Arc::new(Mutex::new(None));
+        let answer = request(&slot);
+
+        let outcome = await_answer(&slot, &answer, Duration::from_millis(10));
+
+        assert_eq!(outcome, Err(SyncFailed));
+        assert!(
+            lock(&slot).is_none(),
+            "nothing is left for the thread to apply"
+        );
+    }
+
+    /// A request the thread took before the deadline but answers after it is
+    /// being applied: its answer is waited for rather than given up on.
+    #[test]
+    fn a_request_taken_but_answered_late_is_waited_for() {
+        let slot: Slot = Arc::new(Mutex::new(None));
+        let answer = request(&slot);
+        let taken = lock(&slot).take().expect("the request");
+        let (taken_tx, taken_rx) = crossbeam_channel::bounded::<()>(1);
+        let listener = std::thread::spawn(move || {
+            let _ = taken_tx.send(());
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = taken.reply.send(vec![config(0x31)]);
+        });
+        taken_rx.recv().expect("taken");
+
+        let outcome = await_answer(&slot, &answer, Duration::from_millis(10));
+
+        assert_eq!(outcome, Ok(vec![config(0x31)]));
+        listener.join().expect("listener");
     }
 
     #[test]
