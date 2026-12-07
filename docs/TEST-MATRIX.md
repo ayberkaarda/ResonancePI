@@ -103,6 +103,26 @@ Both were pre-existing defects in the backend, invisible before because nothing 
 | Startup endpoints never seeded into the reducer | Overlay panel showed "No active playback devices" and the widget showed "No devices" on every fresh launch, indefinitely, despite real active endpoints existing — not a timing issue, the data was simply never sent | `spawn_backend` now seeds `StateManager` directly from `CoreStartup` before the reducer thread starts | Real hardware: first published snapshot went from `endpoints=0 default=<none>` to `endpoints=3` with a real default |
 | `EndpointAdded` carried no friendly name | Once the above was fixed, every endpoint displayed a raw GUID-shaped id instead of a real name (e.g. not "Hoparlör (Realtek(R) Audio)") | The passive `OnDeviceAdded` callback now only posts a raw id through the existing internal (non-`AudioEvent`) channel; the audio core thread itself resolves the real name via `IMMDeviceEnumerator::GetDevice` before emitting the enriched `AudioEvent::EndpointAdded { id, friendly_name }` — the callback itself still never makes a COM call | Real hardware: all three endpoints now show their real names end to end, confirmed both in a fresh `--run` and in the widget's hover list |
 
+## UI redesign (theme tokens, panel, widget, tray)
+
+Verified so far by automated tests and offscreen renders only; the items
+marked *pending* still need a pass on real hardware with the release build.
+
+| Check | Method | Status |
+|---|---|---|
+| Theme resolution (explicit mode wins; System follows `AppsUseLightTheme`; unreadable means light) | `theme::tests` | Passing |
+| Text tokens keep their contrast on the panel ground and on raised cards, both variants | `theme::tests` (WCAG ratios: primary ≥ 7, secondary ≥ 4.5) | Passing |
+| A document written before `theme_mode` existed still loads, everything else intact | `store::tests::profile_store_from_document_without_theme_mode_loads` | Passing |
+| Unknown `theme_mode` value degrades to System instead of rejecting the document | `store::tests` | Passing |
+| Snapshot lists saved entries for present endpoints, never a pid placeholder; Forget publishes a new revision | `manager::tests` | Passing |
+| Icon handle → RGBA (alpha icons, mask-only legacy icons, premultiplied shell bitmaps) | `app_icon::tests`, including a real `CreateIconIndirect` round trip | Passing |
+| Widget geometry: 48 px badge, 32 px rows, hit zones, profile-only rows not clickable, every composed frame premultiplied | `widget::tests` | Passing |
+| Panel and widget layout in light and dark, including the empty, profile-only, settings and shortcut-recording states | Offscreen renders (egui tessellated and rasterised on the CPU; the widget composed with its real GDI text path into a memory DC) | Matches the design |
+| Overlay memory with real application icons loaded stays within ADR-0004 (≤90 MB open, ≤70 MB closed-after-open) | `Get-Process` on the release build | *pending* |
+| Light/dark switch in Windows Settings repaints the widget and an open panel | Manual | *pending* |
+| Tray check items stay in sync after changes from the panel and the widget | Manual | *pending* |
+| Packaged (Store) applications show their package logo | Manual, with a Store app playing audio | *pending* |
+
 ## Known limitations carried into the release
 
 See `README.md`'s "Known limitations" section: `IPolicyConfig` dependency
