@@ -13,4 +13,7 @@ pub use json_repository::JsonFileRepository;
 pub use manager::{Dispatch, PersistRequest, PersistResult, StateManager, PERSIST_DEBOUNCE};
 pub use repository::{InMemoryRepository, ProfileRepository, RepoError};
 pub use rules::RuleNotice;
-pub use store::{AppRules, EndpointProfile, ProfileStore, SessionEntry, Settings};
+pub use store::{
+    AppRules, DevicePriority, EndpointProfile, PriorityEntry, PriorityList, ProfileStore,
+    SessionEntry, Settings,
+};

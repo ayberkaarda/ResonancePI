@@ -719,6 +719,9 @@ pub struct ImportOutcome {
     pub settings: Option<ImportedSettings>,
 }
 
+/// Most devices one priority list holds.
+pub const MAX_PRIORITY_DEVICES: usize = 32;
+
 /// One saved profile entry: the level an application gets on an endpoint.
 #[derive(Debug, Clone)]
 pub struct SavedEntryView {
