@@ -333,21 +333,33 @@ fn seed_startup_state(
         let dispatches = state.handle_audio_event(AudioEvent::EndpointAdded {
             id: endpoint.id.clone(),
             friendly_name: endpoint.friendly_name.clone(),
+            flow: endpoint.flow,
         });
         apply_dispatches(state, dispatches, cmd_tx);
     }
 
-    // `Role::Multimedia` is not a free choice: the reducer coalesces the three
-    // roles Windows reports separately by treating multimedia as the single
-    // trigger and ignoring the rest, so any other role would be discarded
-    // without a trace.
-    if let Some(id) = &startup.default_render {
-        let dispatches = state.handle_audio_event(AudioEvent::DefaultEndpointChanged {
-            flow: DataFlow::Render,
-            role: Role::Multimedia,
-            id: Some(id.clone()),
-        });
-        apply_dispatches(state, dispatches, cmd_tx);
+    // Console and communications are only recorded; multimedia goes last
+    // because it is the role the reducer restores on, coalescing the three
+    // roles Windows reports separately. A machine that would not say which
+    // device has the multimedia role falls back to the console one.
+    let defaults = &startup.role_defaults;
+    let multimedia = defaults
+        .multimedia
+        .clone()
+        .or_else(|| startup.default_render.clone());
+    for (role, id) in [
+        (Role::Console, defaults.console.clone()),
+        (Role::Communications, defaults.communications.clone()),
+        (Role::Multimedia, multimedia),
+    ] {
+        if let Some(id) = id {
+            let dispatches = state.handle_audio_event(AudioEvent::DefaultEndpointChanged {
+                flow: DataFlow::Render,
+                role,
+                id: Some(id),
+            });
+            apply_dispatches(state, dispatches, cmd_tx);
+        }
     }
 
     debug!(
@@ -559,11 +571,15 @@ fn log_audio_event(event: &AudioEvent) {
         AudioEvent::DefaultEndpointChanged { flow, role, id } => {
             debug!(?flow, ?role, id = id.as_deref(), "DefaultEndpointChanged");
         }
-        AudioEvent::EndpointStateChanged { id, state } => {
-            debug!(%id, ?state, "EndpointStateChanged");
+        AudioEvent::EndpointStateChanged { id, state, flow } => {
+            debug!(%id, ?state, ?flow, "EndpointStateChanged");
         }
-        AudioEvent::EndpointAdded { id, friendly_name } => {
-            debug!(%id, %friendly_name, "EndpointAdded");
+        AudioEvent::EndpointAdded {
+            id,
+            friendly_name,
+            flow,
+        } => {
+            debug!(%id, %friendly_name, ?flow, "EndpointAdded");
         }
         AudioEvent::EndpointRemoved(id) => debug!(%id, "EndpointRemoved"),
         AudioEvent::SessionCreated { endpoint, session } => {

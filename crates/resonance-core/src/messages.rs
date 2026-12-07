@@ -304,6 +304,44 @@ impl RoleSet {
     }
 }
 
+impl RoleSet {
+    /// Whether no role at all is selected.
+    pub fn is_empty(&self) -> bool {
+        !(self.console || self.multimedia || self.communications)
+    }
+}
+
+/// The default playback endpoint for each of the three roles Windows keeps
+/// apart. `None` where there is none, or it is not known yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoleDefaults {
+    pub console: Option<EndpointId>,
+    pub multimedia: Option<EndpointId>,
+    pub communications: Option<EndpointId>,
+}
+
+impl RoleDefaults {
+    pub fn get(&self, role: Role) -> Option<&EndpointId> {
+        match role {
+            Role::Console => self.console.as_ref(),
+            Role::Multimedia => self.multimedia.as_ref(),
+            Role::Communications => self.communications.as_ref(),
+        }
+    }
+
+    /// Records `id` for `role`. Returns whether anything changed.
+    pub fn set(&mut self, role: Role, id: Option<EndpointId>) -> bool {
+        let slot = match role {
+            Role::Console => &mut self.console,
+            Role::Multimedia => &mut self.multimedia,
+            Role::Communications => &mut self.communications,
+        };
+        let changed = slot.as_deref() != id.as_deref();
+        *slot = id;
+        changed
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndpointState {
     Active,
@@ -347,6 +385,8 @@ pub struct EndpointView {
     pub id: EndpointId,
     pub friendly_name: Arc<str>,
     pub state: EndpointState,
+    /// Playback or recording. Only playback endpoints are ever switched to.
+    pub flow: DataFlow,
 }
 
 #[derive(Debug, Clone)]
@@ -374,17 +414,21 @@ pub enum AudioEvent {
         role: Role,
         id: Option<EndpointId>,
     },
+    /// An endpoint's state changed. Windows reports this for recording
+    /// devices as well as playback ones; `flow` says which.
     EndpointStateChanged {
         id: EndpointId,
         state: EndpointState,
+        flow: DataFlow,
     },
-    /// A render endpoint appeared. `friendly_name` is the display name read
-    /// from the device itself, so a consumer never has to invent one: an
-    /// endpoint seen for the first time still gets a readable label rather
-    /// than its id.
+    /// An endpoint appeared. `friendly_name` is the display name read from
+    /// the device itself, so a consumer never has to invent one: an endpoint
+    /// seen for the first time still gets a readable label rather than its
+    /// id. Windows reports recording devices here too; `flow` says which.
     EndpointAdded {
         id: EndpointId,
         friendly_name: Arc<str>,
+        flow: DataFlow,
     },
     EndpointRemoved(EndpointId),
     SessionCreated {
@@ -478,6 +522,10 @@ pub struct Snapshot {
     /// a device that is unplugged right now, and named when it is pressed.
     pub known_endpoints: Arc<[EndpointView]>,
     pub default_endpoint: Option<EndpointId>,
+    /// The default playback endpoint per role, as far as it is known.
+    pub role_defaults: RoleDefaults,
+    /// The roles a switch changes (`Settings.switch_roles`).
+    pub switch_roles: RoleSet,
     pub live_sessions: Arc<[SessionView]>,
     /// Every saved profile entry for the endpoints currently present, so a UI
     /// can tell a saved application from one that is only playing, and list
@@ -491,12 +539,38 @@ pub struct Snapshot {
     pub revision: u64,
 }
 
+impl EndpointView {
+    /// Whether this is a playback endpoint that is connected and enabled:
+    /// the only kind a switch may target.
+    pub fn can_play(&self) -> bool {
+        self.flow == DataFlow::Render && self.state == EndpointState::Active
+    }
+}
+
 impl Snapshot {
-    /// Whether `id` is connected and usable right now.
+    /// Whether `id` is a connected playback device, usable right now.
     pub fn is_present(&self, id: &EndpointId) -> bool {
         self.endpoints
             .iter()
-            .any(|endpoint| &endpoint.id == id && endpoint.state == EndpointState::Active)
+            .any(|endpoint| &endpoint.id == id && endpoint.can_play())
+    }
+
+    /// Whether a switch to `id` has nothing left to do: every role a switch
+    /// changes already has `id` as its default. `false` when no role is
+    /// configured, since nothing could then confirm a switch at all.
+    pub fn roles_on(&self, id: &EndpointId) -> bool {
+        let roles = self.switch_roles;
+        if roles.is_empty() {
+            return false;
+        }
+        [
+            (roles.console, Role::Console),
+            (roles.multimedia, Role::Multimedia),
+            (roles.communications, Role::Communications),
+        ]
+        .into_iter()
+        .filter(|(selected, _)| *selected)
+        .all(|(_, role)| self.role_defaults.get(role) == Some(id))
     }
 
     /// The name to show for `id`: from the devices present, else from the
@@ -515,7 +589,7 @@ impl Snapshot {
     /// first present device; with the default the only present device, it is
     /// the default itself. `None` when no device is present at all.
     pub fn cycle_target(&self) -> Option<&EndpointView> {
-        let present = |endpoint: &&EndpointView| endpoint.state == EndpointState::Active;
+        let present = |endpoint: &&EndpointView| endpoint.can_play();
         let start = self.default_endpoint.as_ref().and_then(|default| {
             self.endpoints
                 .iter()
@@ -648,6 +722,14 @@ mod tests {
             id: Arc::from(id),
             friendly_name: Arc::from(id.to_uppercase()),
             state,
+            flow: DataFlow::Render,
+        }
+    }
+
+    fn microphone(id: &str) -> EndpointView {
+        EndpointView {
+            flow: DataFlow::Capture,
+            ..endpoint(id, EndpointState::Active)
         }
     }
 
@@ -656,6 +738,8 @@ mod tests {
             endpoints: endpoints.into(),
             known_endpoints: Arc::from(Vec::new()),
             default_endpoint: default.map(Arc::from),
+            role_defaults: RoleDefaults::default(),
+            switch_roles: RoleSet::all(),
             live_sessions: Arc::from(Vec::new()),
             saved: Arc::from(Vec::new()),
             switching_available: true,
@@ -695,6 +779,44 @@ mod tests {
             )),
             None
         );
+    }
+
+    /// A microphone plugged in while running is an active endpoint too, but
+    /// it is never a playback device to cycle to or switch to.
+    #[test]
+    fn cycling_skips_recording_devices() {
+        let devices = vec![
+            endpoint("a", EndpointState::Active),
+            microphone("m"),
+            endpoint("c", EndpointState::Active),
+        ];
+        let snap = snapshot(devices, Some("a"));
+        assert_eq!(target(&snap), Some("c"));
+        assert!(!snap.is_present(&Arc::from("m")));
+
+        let snap = snapshot(vec![microphone("m")], None);
+        assert_eq!(target(&snap), None);
+    }
+
+    #[test]
+    fn a_device_has_the_roles_only_when_every_configured_role_is_on_it() {
+        let mut snap = snapshot(vec![endpoint("a", EndpointState::Active)], Some("a"));
+        let a: EndpointId = Arc::from("a");
+        snap.role_defaults.set(Role::Console, Some(a.clone()));
+        snap.role_defaults.set(Role::Multimedia, Some(a.clone()));
+        snap.role_defaults
+            .set(Role::Communications, Some(Arc::from("headset")));
+        assert!(!snap.roles_on(&a), "calls are still on the headset");
+
+        snap.switch_roles.communications = false;
+        assert!(snap.roles_on(&a));
+
+        snap.switch_roles = RoleSet::default();
+        assert!(!snap.roles_on(&a), "no role configured confirms nothing");
+
+        let mut defaults = RoleDefaults::default();
+        assert!(defaults.set(Role::Console, Some(a.clone())));
+        assert!(!defaults.set(Role::Console, Some(a)));
     }
 
     #[test]
