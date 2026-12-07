@@ -212,9 +212,16 @@ impl eframe::App for ResonanceApp {
         self.handle_signals(ctx);
         self.apply_theme(ctx);
         self.icons.poll(ctx);
-        let live = self.state().live_sessions();
-        self.icons
-            .retain(live.iter().map(|(pid, process)| (*pid, process)));
+        // The live set only changes with a new snapshot; nothing is copied or
+        // rebuilt on the repaints in between.
+        let trimmed = self.icons.trimmed_revision();
+        let fresh = self.state().live_sessions_since(trimmed);
+        if let Some((revision, live)) = fresh {
+            self.icons.retain(
+                revision,
+                live.iter().map(|(pid, instance)| (*pid, instance)),
+            );
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

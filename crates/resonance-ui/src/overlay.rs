@@ -27,7 +27,7 @@ use egui::{
 };
 use resonance_core::messages::{
     EndpointId, EndpointState, EndpointView, HotkeyConfig, ProcessKey, SavedEntryView,
-    SessionState, SessionView, Snapshot, ThemeMode, UiCommand,
+    SessionInstanceId, SessionState, SessionView, Snapshot, ThemeMode, UiCommand,
 };
 
 use crate::app_icon::IconLoader;
@@ -167,18 +167,23 @@ impl OverlayState {
         }
     }
 
-    /// The sessions the latest snapshot lists, by process id and key.
-    pub(crate) fn live_sessions(&self) -> Vec<(u32, ProcessKey)> {
-        self.snapshot
-            .as_ref()
-            .map(|snapshot| {
-                snapshot
-                    .live_sessions
-                    .iter()
-                    .map(|session| (session.pid, session.process.clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
+    /// The latest snapshot's revision and its sessions, by process id and
+    /// session instance, for trimming the icon cache. `None` when the
+    /// revision is the one already given.
+    pub(crate) fn live_sessions_since(
+        &self,
+        seen: Option<u64>,
+    ) -> Option<(u64, Vec<(u32, SessionInstanceId)>)> {
+        let snapshot = self.snapshot.as_ref()?;
+        if seen == Some(snapshot.revision) {
+            return None;
+        }
+        let live = snapshot
+            .live_sessions
+            .iter()
+            .map(|session| (session.pid, session.instance.clone()))
+            .collect();
+        Some((snapshot.revision, live))
     }
 
     pub(crate) fn palette(&self) -> &'static Palette {
@@ -1636,7 +1641,7 @@ fn draw_session_row(
     );
     let texture = icons.icon(
         session.pid,
-        &session.process,
+        &session.instance,
         ui.ctx().pixels_per_point(),
         metrics::APP_ICON,
     );
