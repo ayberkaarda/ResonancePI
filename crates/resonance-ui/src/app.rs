@@ -196,6 +196,9 @@ impl eframe::App for ResonanceApp {
         self.handle_signals(ctx);
         self.apply_theme(ctx);
         self.icons.poll(ctx);
+        let live = self.state().live_sessions();
+        self.icons
+            .retain(live.iter().map(|(pid, process)| (*pid, process)));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
