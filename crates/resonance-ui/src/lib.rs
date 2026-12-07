@@ -36,6 +36,7 @@ mod widget;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
 use resonance_core::messages::{
@@ -46,8 +47,9 @@ use resonance_core::messages::{
 use app::{lock, ResonanceApp};
 use hotkey::HotkeyControl;
 use overlay::{overlay_viewport, OverlayState};
+use switching::{Effect, Switcher};
 use theme::Appearance;
-use toast::{Outcome, Toast};
+use toast::Toast;
 
 /// Something that asks the interface to change, raised from the tray icon or
 /// the keyboard shortcut rather than from the interface itself.
@@ -185,13 +187,16 @@ pub fn run(
     // time one is shown.
     let toast = Toast::new(Arc::clone(&shared));
 
-    spawn_snapshot_bridge(
+    let (press_tx, press_rx) = crossbeam_channel::unbounded::<ShortcutAction>();
+    spawn_snapshot_bridge(BridgeContext {
         snapshot_rx,
-        bridge_shutdown_rx,
-        Arc::clone(&latest_snapshot),
-        waker.clone(),
-        Arc::clone(&toast),
-    );
+        press_rx,
+        shutdown_rx: bridge_shutdown_rx,
+        latest_snapshot: Arc::clone(&latest_snapshot),
+        waker: waker.clone(),
+        toast: Arc::clone(&toast),
+        ui_cmd_tx: ui_cmd_tx.clone(),
+    });
 
     // The shortcuts are shared with the settings view, which re-registers
     // them when the user records or clears one, and with the tray menu and
@@ -205,10 +210,8 @@ pub fn run(
         },
         shortcut_handler(ShortcutContext {
             signal_tx: signal_tx.clone(),
-            ui_cmd_tx: ui_cmd_tx.clone(),
             waker: waker.clone(),
-            snapshot: Arc::clone(&latest_snapshot),
-            toast: Arc::clone(&toast),
+            press_tx,
         }),
     );
 
@@ -297,60 +300,28 @@ pub fn run(
 /// What a pressed shortcut needs to act on.
 struct ShortcutContext {
     signal_tx: Sender<UiSignal>,
-    ui_cmd_tx: Sender<UiCommand>,
     waker: Waker,
-    snapshot: Arc<Mutex<Option<Snapshot>>>,
-    toast: Arc<Toast>,
+    /// Device and cycle presses, handed to the snapshot bridge.
+    press_tx: Sender<ShortcutAction>,
 }
 
 /// What a pressed shortcut does, run on the shortcut thread.
 ///
-/// The panel's shortcut toggles the panel, as it always has. A device
-/// shortcut, or the cycle, works out its device from the newest snapshot,
-/// asks the backend to switch, and confirms with a toast — or, when the
-/// device is not connected or switching is unavailable, says so instead.
+/// The panel's shortcut toggles the panel, as it always has. A device or
+/// cycle press is handed to the snapshot bridge, the one thread that knows
+/// the newest snapshot and the switch being followed (see `switching`).
 fn shortcut_handler(context: ShortcutContext) -> impl Fn(ShortcutAction) + Send + Sync + 'static {
-    move |action| {
-        // A switch still waiting for confirmation is where a quick second
-        // press of the cycle goes on from; nothing else about the snapshot
-        // (its revision, say) decides that.
-        let pending = context.toast.switch_in_flight();
-        let outcome = {
-            let snapshot = lock(&context.snapshot);
-            toast::resolve(&action, snapshot.as_ref(), pending.as_ref())
-        };
-
-        match &outcome {
-            Outcome::OpenPanel => {
-                if context.signal_tx.send(UiSignal::ToggleOverlay).is_ok() {
-                    wake(&context.waker);
-                }
+    move |action| match action {
+        ShortcutAction::OpenPanel => {
+            if context.signal_tx.send(UiSignal::ToggleOverlay).is_ok() {
+                wake(&context.waker);
             }
-            // Sent again even while an earlier request for the same device
-            // is pending: that one may have been refused.
-            Outcome::Switch {
-                id,
-                name,
-                already: false,
-            } => {
-                switch_to(&context.ui_cmd_tx, id);
-                context.toast.await_switch(id.clone(), name.clone());
+        }
+        other => {
+            if context.press_tx.send(other).is_err() {
+                tracing::warn!("the snapshot bridge had stopped when a shortcut was pressed");
             }
-            _ => {}
         }
-
-        if let Some(content) = toast::content_for(&outcome) {
-            context.toast.show(content);
-        }
-    }
-}
-
-fn switch_to(ui_cmd_tx: &Sender<UiCommand>, id: &EndpointId) {
-    if ui_cmd_tx
-        .send(UiCommand::SwitchEndpoint(id.clone()))
-        .is_err()
-    {
-        tracing::warn!("the backend had already stopped when a shortcut switched");
     }
 }
 
@@ -528,40 +499,87 @@ fn show_overlay_until_closed(
 /// consuming the channel, which would otherwise grow without bound. A repaint
 /// is requested only when an overlay is actually open, which is what keeps the
 /// process from waking up for state nobody is looking at.
-fn spawn_snapshot_bridge(
+///
+/// The same thread handles device and cycle shortcut presses and follows the
+/// switch each one asks for (see `switching`): owning both the snapshots and
+/// the pending switch is what keeps a press, a confirmation and a deadline
+/// from ever interleaving.
+/// Asks the backend to make `id` the default.
+fn switch_to(ui_cmd_tx: &Sender<UiCommand>, id: &EndpointId) {
+    if ui_cmd_tx
+        .send(UiCommand::SwitchEndpoint(id.clone()))
+        .is_err()
+    {
+        tracing::warn!("the backend had already stopped when a shortcut switched");
+    }
+}
+
+/// Everything the snapshot bridge works with.
+struct BridgeContext {
     snapshot_rx: Receiver<Snapshot>,
+    press_rx: Receiver<ShortcutAction>,
     shutdown_rx: Receiver<()>,
     latest_snapshot: Arc<Mutex<Option<Snapshot>>>,
     waker: Waker,
     toast: Arc<Toast>,
-) {
+    ui_cmd_tx: Sender<UiCommand>,
+}
+
+fn spawn_snapshot_bridge(context: BridgeContext) {
+    let BridgeContext {
+        snapshot_rx,
+        mut press_rx,
+        shutdown_rx,
+        latest_snapshot,
+        waker,
+        toast,
+        ui_cmd_tx,
+    } = context;
     let spawned = std::thread::Builder::new()
         .name("resonance-ui-bridge".into())
         .spawn(move || {
+            let mut switcher = Switcher::new(latest_snapshot);
             loop {
-                let snapshot = crossbeam_channel::select! {
-                    recv(snapshot_rx) -> msg => match msg {
-                        Ok(snapshot) => snapshot,
-                        Err(_) => break,
+                let deadline = match switcher.deadline() {
+                    Some(at) => crossbeam_channel::at(at),
+                    None => crossbeam_channel::never(),
+                };
+                let effects = crossbeam_channel::select! {
+                    recv(snapshot_rx) -> msg => {
+                        let Ok(snapshot) = msg else { break };
+                        // Keep only the newest: anything still queued has
+                        // already been superseded, so it is dropped without
+                        // ever being drawn.
+                        let mut newest = snapshot;
+                        while let Ok(later) = snapshot_rx.try_recv() {
+                            newest = later;
+                        }
+                        let effects = switcher.snapshot(newest, Instant::now());
+                        wake(&waker);
+                        effects
                     },
+                    recv(press_rx) -> msg => match msg {
+                        Ok(action) => switcher.press(&action, Instant::now()),
+                        Err(_) => {
+                            // The shortcuts are gone; stop listening for
+                            // them rather than wake on the closed channel.
+                            press_rx = crossbeam_channel::never();
+                            Vec::new()
+                        }
+                    },
+                    recv(deadline) -> _ => switcher.tick(Instant::now()),
                     // The sending half lives in `run`; it is dropped on
                     // shutdown, and the resulting disconnect is the signal to
                     // stop.
                     recv(shutdown_rx) -> _ => break,
                 };
 
-                // Keep only the newest: anything still queued has already been
-                // superseded, so it is dropped without ever being drawn.
-                let mut newest = snapshot;
-                while let Ok(later) = snapshot_rx.try_recv() {
-                    newest = later;
+                for effect in effects {
+                    match effect {
+                        Effect::Switch(id) => switch_to(&ui_cmd_tx, &id),
+                        Effect::Toast(content) => toast.show(content),
+                    }
                 }
-
-                // A switch a shortcut asked for is confirmed — or found to
-                // have failed — here, as the snapshots arrive.
-                toast.observe(&newest);
-                *lock(&latest_snapshot) = Some(newest);
-                wake(&waker);
             }
         });
 
