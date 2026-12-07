@@ -2145,7 +2145,11 @@ impl StateManager {
             .filter(|id| seen.insert(id.clone()))
             .take(MAX_PRIORITY_DEVICES)
             .map(|id| {
-                let name = self.priority_name(&id).to_string();
+                // A name that is only the id says nothing a later read of the
+                // real one could not; it is not stored.
+                let name = Some(self.priority_name(&id))
+                    .filter(|name| **name != *id)
+                    .map_or_else(String::new, |name| name.to_string());
                 PriorityEntry { id, name }
             })
             .collect();
@@ -2178,8 +2182,14 @@ impl StateManager {
     /// What to call a device in a priority list: its own name while it is
     /// here, else the one the list stored, else the one the store
     /// remembers, else its id.
+    /// A live name that is only the id (the core could not read the real
+    /// one) yields to a stored one.
     fn priority_name(&self, id: &EndpointId) -> Arc<str> {
-        if let Some(view) = self.live_endpoints.get(id) {
+        if let Some(view) = self
+            .live_endpoints
+            .get(id)
+            .filter(|view| view.friendly_name != *id)
+        {
             return view.friendly_name.clone();
         }
         self.store
@@ -2196,9 +2206,11 @@ impl StateManager {
             )
     }
 
-    /// A listed device arrived under a name the list does not have yet.
+    /// A listed device arrived under a name the list does not have yet. A
+    /// name that is only the id — the core falls back to it when the real
+    /// one cannot be read — never replaces one.
     fn rename_priority_entry(&mut self, id: &EndpointId, name: &str) {
-        if name.is_empty() {
+        if name.is_empty() || name == &**id {
             return;
         }
         let priority = &mut self.store.settings.device_priority;
@@ -6647,6 +6659,27 @@ mod tests {
                 "Headphones (Bluetooth)"
             );
             assert!(m.is_dirty());
+        }
+
+        /// A name the core could not read arrives as the device's id; it
+        /// never replaces the name the list holds, nor is stored for a
+        /// device added under it.
+        #[test]
+        fn a_name_that_is_only_the_id_never_replaces_a_stored_one() {
+            let now = Instant::now();
+            let mut m = started(now);
+            set(&mut m, DataFlow::Render, false, &[HEADPHONES]);
+            m.handle_audio_event_at(AudioEvent::EndpointRemoved(id(HEADPHONES)), now);
+            m.handle_audio_event_at(endpoint_added(HEADPHONES, HEADPHONES), now);
+            assert_eq!(
+                m.settings().device_priority.outputs.devices[0].name,
+                "Headphones"
+            );
+            assert_eq!(&*view(&m, DataFlow::Render).devices[0].name, "Headphones");
+
+            m.handle_audio_event_at(endpoint_added(USB, USB), now);
+            set(&mut m, DataFlow::Render, false, &[HEADPHONES, USB]);
+            assert_eq!(m.settings().device_priority.outputs.devices[1].name, "");
         }
 
         #[test]
