@@ -33,7 +33,10 @@ use windows_core::{
 const AUDIO_POLICY_CONFIG_CLASS: &str = "Windows.Media.Internal.AudioPolicyConfig";
 const DEVICE_INTERFACE_PREFIX: &str = r"\\?\SWD#MMDEVAPI#";
 const RENDER_INTERFACE_SUFFIX: &str = "#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
-const RENDER_ROLES: [ERole; 2] = [eConsole, eMultimedia];
+/// The roles a write covers, in the order EarTrumpet writes them.
+const WRITE_ROLES: [ERole; 2] = [eMultimedia, eConsole];
+/// The roles a read tries, console first.
+const READ_ROLES: [ERole; 2] = [eConsole, eMultimedia];
 
 /// The three WinRT base slots after `IUnknown`.
 ///
@@ -221,7 +224,7 @@ impl AppRouter {
         })
     }
 
-    /// Persist the render endpoint for the process's console and multimedia roles.
+    /// Persist the render endpoint for the process's multimedia and console roles.
     pub fn set_process_endpoint(&self, pid: u32, endpoint_id: &str) -> windows::core::Result<()> {
         if endpoint_id.is_empty() {
             return Err(ComError::new(E_INVALIDARG, "expected a render endpoint ID"));
@@ -237,7 +240,7 @@ impl AppRouter {
     /// Read the persisted render override, preferring console if both roles
     /// have a value. Two empty HSTRINGs yield `None`. Windows errors propagate.
     pub fn process_endpoint(&self, pid: u32) -> windows::core::Result<Option<String>> {
-        for role in RENDER_ROLES {
+        for role in READ_ROLES {
             let mut device_id = HSTRING::new();
             // SAFETY: the factory stays on its owning thread. The out pointer
             // refers to an empty HSTRING on the stack. When Windows writes an
@@ -270,7 +273,7 @@ impl AppRouter {
     /// Attempt both roles even after a failure and return the first error.
     fn write_endpoint(&self, pid: u32, device_id: &HSTRING) -> windows::core::Result<()> {
         let mut first_error = None;
-        for role in RENDER_ROLES {
+        for role in WRITE_ROLES {
             // SAFETY: the factory stays on its owning thread. `device_id`
             // remains alive throughout the call and `Ref` passes its handle
             // by value without transferring ownership. `EDataFlow` and
@@ -281,13 +284,13 @@ impl AppRouter {
                         pid,
                         eRender,
                         role,
-                        device_id.into(),
+                        Ref::from(device_id),
                     ),
                     Policy::Downlevel(policy) => policy.SetPersistedDefaultAudioEndpoint(
                         pid,
                         eRender,
                         role,
-                        device_id.into(),
+                        Ref::from(device_id),
                     ),
                 }
             };
@@ -347,5 +350,24 @@ mod tests {
         ] {
             assert_eq!(endpoint_id_from_device_interface_path(path), None);
         }
+    }
+
+    /// A capture device's path carries another interface class and is never
+    /// taken for a render endpoint; matching is exact, so a differently cased
+    /// prefix is refused rather than guessed at.
+    #[test]
+    fn inverse_refuses_capture_paths_and_altered_markers() {
+        let capture = format!(
+            "{DEVICE_INTERFACE_PREFIX}{ENDPOINT_ID}#{{2eef81be-33fa-4800-9670-1cd474972c3f}}"
+        );
+        assert_eq!(endpoint_id_from_device_interface_path(&capture), None);
+        let lower = DEVICE_PATH.replace("MMDEVAPI", "mmdevapi");
+        assert_eq!(endpoint_id_from_device_interface_path(&lower), None);
+    }
+
+    #[test]
+    fn writes_cover_both_render_roles_and_reads_try_console_first() {
+        assert_eq!(WRITE_ROLES, [eMultimedia, eConsole]);
+        assert_eq!(READ_ROLES, [eConsole, eMultimedia]);
     }
 }
