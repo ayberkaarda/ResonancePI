@@ -1,0 +1,9 @@
+PackageIdentifier: AyberkArda.Resonance
+PackageVersion: '{{VERSION}}'
+PackageLocale: en-US
+Publisher: Ayberk Arda
+PackageName: Resonance
+License: 'MIT OR Apache-2.0'
+ShortDescription: Per-application volume memory per audio output device for Windows.
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
