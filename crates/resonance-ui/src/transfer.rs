@@ -429,6 +429,19 @@ pub(crate) fn stale_entries(entries: &[u64], now: u64, days: u32) -> usize {
         .count()
 }
 
+/// When a saved row's application was last seen, in words.
+pub(crate) fn seen_caption(seen_at: u64, now: u64) -> String {
+    let days = now.saturating_sub(seen_at) / SECONDS_PER_DAY;
+    match days {
+        0 => "Seen today".to_owned(),
+        1 => "Seen yesterday".to_owned(),
+        2..=13 => format!("Seen {days} days ago"),
+        14..=59 => format!("Seen {} weeks ago", days / 7),
+        60..=364 => format!("Seen {} months ago", days / 30),
+        _ => "Seen over a year ago".to_owned(),
+    }
+}
+
 /// The ages the cleanup stepper offers, shortest first; zero (never) last.
 pub(crate) const CLEANUP_STEPS: [u32; 8] = [7, 14, 30, 60, 90, 180, 365, 0];
 
@@ -492,6 +505,19 @@ mod tests {
         assert_eq!(stale_entries(&entries, now, 30), 2);
         assert_eq!(stale_entries(&entries, now, 7), 3);
         assert_eq!(stale_entries(&entries, now, 0), 0, "off");
+    }
+
+    #[test]
+    fn seen_captions_read_naturally() {
+        let now = 1000 * SECONDS_PER_DAY;
+        let ago = |days: u64| now - days * SECONDS_PER_DAY;
+        assert_eq!(seen_caption(now + 50, now), "Seen today");
+        assert_eq!(seen_caption(ago(0), now), "Seen today");
+        assert_eq!(seen_caption(ago(1), now), "Seen yesterday");
+        assert_eq!(seen_caption(ago(6), now), "Seen 6 days ago");
+        assert_eq!(seen_caption(ago(21), now), "Seen 3 weeks ago");
+        assert_eq!(seen_caption(ago(95), now), "Seen 3 months ago");
+        assert_eq!(seen_caption(ago(400), now), "Seen over a year ago");
     }
 
     #[test]
