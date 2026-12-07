@@ -58,6 +58,11 @@ const SECONDS_PER_DAY: u64 = 86_400;
 /// application opens a stream.
 const SEEN_REFRESH: Duration = Duration::from_secs(SECONDS_PER_DAY);
 
+/// How long after a saved level is sent a resync's reading of the session
+/// is taken to predate it. The core runs the resync and the restore back to
+/// back, so their events arrive well within this.
+const RESTORE_WINDOW: Duration = Duration::from_secs(2);
+
 /// Volume assumed for a profile entry whose volume is not known from any
 /// source (no stored entry, no live session): full scale, i.e. "do not
 /// attenuate".
@@ -116,11 +121,14 @@ pub struct StateManager {
     capture_default: Option<EndpointId>,
     /// The default capture endpoint per role, as Windows last reported it.
     capture_role_defaults: RoleDefaults,
-    /// Sessions a saved level was just sent to. A resync's reading of one
-    /// describes it before that write lands, so it is not recorded: it would
-    /// replace the saved level with the very one the restore is undoing.
-    /// Cleared by the session's next change, ours or not.
-    restoring: HashSet<SessionInstanceId>,
+    /// Sessions a saved level was just sent to, and when. A resync's reading
+    /// of one describes it before that write lands, so it is not recorded:
+    /// it would replace the saved level with the very one the restore is
+    /// undoing. Cleared by the session's next change (ours or not), by a
+    /// seed or a forget of its entry, and ignored once older than
+    /// [`RESTORE_WINDOW`], so a write that never echoes cannot hide a later
+    /// reading for good.
+    restoring: HashMap<SessionInstanceId, Instant>,
     /// The default render endpoint per role, as Windows last reported it.
     /// Only multimedia drives restores; all three tell whether a switch to a
     /// device still has something to do.
@@ -299,7 +307,7 @@ impl StateManager {
             default_endpoint: None,
             capture_default: None,
             capture_role_defaults: RoleDefaults::default(),
-            restoring: HashSet::new(),
+            restoring: HashMap::new(),
             role_defaults: RoleDefaults::default(),
             role_sequence: 0,
             live_endpoints: HashMap::new(),
@@ -624,7 +632,16 @@ impl StateManager {
                 volume,
                 muted,
             } => {
-                self.on_session_volume_read(&instance, volume, muted);
+                self.on_session_volume_read(&instance, volume, muted, now);
+                Vec::new()
+            }
+            // An expired session is gone: the core releases it at once, so no
+            // disconnect will follow, and a row left behind would be dead.
+            AudioEvent::SessionStateChanged {
+                instance,
+                state: SessionState::Expired,
+            } => {
+                self.end_session(&instance);
                 Vec::new()
             }
             AudioEvent::SessionStateChanged { instance, state } => {
@@ -633,9 +650,6 @@ impl StateManager {
                 };
                 session.state = state;
                 self.revision += 1;
-                if state == SessionState::Expired {
-                    self.forget_ended_processes();
-                }
                 // A session that starts playing again may be the first chance
                 // to route its process.
                 self.route_session(&instance).into_iter().collect()
@@ -648,12 +662,7 @@ impl StateManager {
                 applied,
             } => self.on_route_result(pid, &process, endpoint, request, applied),
             AudioEvent::SessionDisconnected { instance, .. } => {
-                self.lock_guards.remove(&instance);
-                self.restoring.remove(&instance);
-                if self.live_sessions.remove(&instance).is_some() {
-                    self.revision += 1;
-                    self.forget_ended_processes();
-                }
+                self.end_session(&instance);
                 Vec::new()
             }
             // Not state-affecting: reported by the wiring layer, which owns
@@ -781,7 +790,8 @@ impl StateManager {
         match stored {
             Some(entry) => {
                 self.mark_seen(&session.endpoint, &session.process, SystemTime::now());
-                self.restoring.insert(session.instance.clone());
+                self.restoring
+                    .insert(session.instance.clone(), Instant::now());
                 Some(Dispatch::new(
                     generation,
                     CoreCommand::ApplySessionVolume {
@@ -792,6 +802,8 @@ impl StateManager {
                 ))
             }
             None => {
+                // Nothing saved is being restored: a reading is real again.
+                self.restoring.remove(&session.instance);
                 self.record_entry(
                     &session.endpoint,
                     &session.process,
@@ -882,7 +894,13 @@ impl StateManager {
     /// unlocked entry, the profile, as a change from outside would; a locked
     /// level is not put back here and does not use up the lock's allowance,
     /// since the restore queued with the resync already applies it.
-    fn on_session_volume_read(&mut self, instance: &SessionInstanceId, volume: f32, muted: bool) {
+    fn on_session_volume_read(
+        &mut self,
+        instance: &SessionInstanceId,
+        volume: f32,
+        muted: bool,
+        now: Instant,
+    ) {
         let Some(session) = self.live_sessions.get_mut(instance) else {
             return;
         };
@@ -891,7 +909,13 @@ impl StateManager {
         let endpoint = session.endpoint.clone();
         let process = session.process.clone();
         self.revision += 1;
-        if self.restoring.contains(instance) {
+        let restoring = self
+            .restoring
+            .remove(instance)
+            .is_some_and(|sent| now.saturating_duration_since(sent) < RESTORE_WINDOW);
+        if restoring {
+            // Still in flight: the echo, or the window, clears it later.
+            self.restoring.insert(instance.clone(), now);
             return;
         }
         if self.held_level(&endpoint, &process).is_none() {
@@ -933,6 +957,52 @@ impl StateManager {
         self.removed.insert(id);
     }
 
+    /// A session ended (expired or disconnected): it leaves the live view
+    /// with everything kept for it.
+    fn end_session(&mut self, instance: &SessionInstanceId) {
+        self.lock_guards.remove(instance);
+        self.restoring.remove(instance);
+        if self.live_sessions.remove(instance).is_some() {
+            self.revision += 1;
+            self.forget_ended_processes();
+        }
+    }
+
+    /// Whether each recording device on this machine, present or not, and
+    /// each present device whose flow is not known yet: the devices an
+    /// import gives no level.
+    fn recording_or_unknown(&self) -> HashSet<EndpointId> {
+        self.live_endpoints
+            .values()
+            .filter(|view| view.flow != Some(DataFlow::Render))
+            .map(|view| view.id.clone())
+            .chain(
+                self.store
+                    .endpoints
+                    .iter()
+                    .filter(|(_, profile)| profile.flow == DataFlow::Capture)
+                    .map(|(id, _)| id.clone()),
+            )
+            .collect()
+    }
+
+    /// Forgets what was kept for a device that turns out to record: its
+    /// levels and locks, and the lock's loop limit of its sessions.
+    fn clear_recording_levels(&mut self, id: &EndpointId) {
+        let Some(profile) = self.store.endpoints.get_mut(id) else {
+            return;
+        };
+        if profile.flow != DataFlow::Capture || profile.sessions.is_empty() {
+            return;
+        }
+        profile.sessions.clear();
+        let live = &self.live_sessions;
+        self.lock_guards
+            .retain(|instance, _| live.get(instance).is_none_or(|s| &s.endpoint != id));
+        self.mark_dirty();
+        self.revision += 1;
+    }
+
     /// The device itself says which flow it is; a remembered device whose
     /// stored flow disagrees (one stored before the news reached the store,
     /// or by a build that did not know recording devices) takes the device's
@@ -944,15 +1014,13 @@ impl StateManager {
         let Some(profile) = self.store.endpoints.get_mut(id) else {
             return;
         };
-        if profile.flow == flow {
-            return;
+        if profile.flow != flow {
+            profile.flow = flow;
+            self.mark_dirty();
+            self.revision += 1;
         }
-        profile.flow = flow;
-        if flow == DataFlow::Capture {
-            profile.sessions.clear();
-        }
-        self.mark_dirty();
-        self.revision += 1;
+        // Whichever way it got its tag, a recording device holds no level.
+        self.clear_recording_levels(id);
     }
 
     fn drop_endpoint(&mut self, id: &EndpointId) {
@@ -966,7 +1034,7 @@ impl StateManager {
         self.lock_guards
             .retain(|instance, _| live.contains_key(instance));
         self.restoring
-            .retain(|instance| live.contains_key(instance));
+            .retain(|instance, _| live.contains_key(instance));
         self.forget_ended_processes();
         changed |= self.live_sessions.len() != before;
         if changed {
@@ -1051,6 +1119,12 @@ impl StateManager {
                     .get_mut(&endpoint)
                     .and_then(|profile| profile.sessions.remove(&process))
                     .is_some();
+                // Nothing of it is being restored any more.
+                let live = &self.live_sessions;
+                self.restoring.retain(|instance, _| {
+                    live.get(instance)
+                        .is_none_or(|s| s.endpoint != endpoint || s.process != process)
+                });
                 if removed {
                     self.mark_dirty();
                     // The saved set is part of the published snapshot.
@@ -1911,10 +1985,24 @@ impl StateManager {
     /// counted for both.
     pub fn preview_import(&self, document: &str) -> Result<ImportSummary, ImportProblem> {
         let imported = profile_transfer::parse_import(document).map_err(problem)?;
-        let (merged, preview) =
-            profile_transfer::apply_import(&self.store, &imported, MergeMode::Merge, false);
-        let (replaced, _) =
-            profile_transfer::apply_import(&self.store, &imported, MergeMode::Replace, false);
+        let recording = self.recording_or_unknown();
+        let (merged, preview) = profile_transfer::apply_import_with(
+            &self.store,
+            &imported,
+            MergeMode::Merge,
+            false,
+            &recording,
+        );
+        if !profile_transfer::brings_content(&preview, &imported) {
+            return Err(ImportProblem::Empty);
+        }
+        let (replaced, _) = profile_transfer::apply_import_with(
+            &self.store,
+            &imported,
+            MergeMode::Replace,
+            false,
+            &recording,
+        );
         Ok(summary(
             preview,
             changed_routes(&self.store, &merged),
@@ -1950,8 +2038,20 @@ impl StateManager {
             ImportMode::Merge => MergeMode::Merge,
             ImportMode::Replace => MergeMode::Replace,
         };
-        let (mut result, preview) =
-            profile_transfer::apply_import(&self.store, &imported, mode, import_settings);
+        let recording = self.recording_or_unknown();
+        let (mut result, preview) = profile_transfer::apply_import_with(
+            &self.store,
+            &imported,
+            mode,
+            import_settings,
+            &recording,
+        );
+        // Judged after the levels of recording devices are left out: a file
+        // whose only levels were theirs would leave a Replace erasing every
+        // saved output for nothing.
+        if !profile_transfer::brings_content(&preview, &imported) {
+            return (Err(ImportProblem::Empty), Vec::new());
+        }
         let routes = changed_routes(&self.store, &result);
         let settings_applied = import_settings && preview.has_settings;
         if settings_applied {
@@ -1986,7 +2086,14 @@ impl StateManager {
 
         let mut dispatches = Vec::new();
         for session in &sessions {
-            if !has_stable_identity(&session.process) {
+            // Only a session on a device known to play gets a level: a
+            // recording device's level is the microphone's own, and one of
+            // unknown flow may be a microphone.
+            let playback = self
+                .live_endpoints
+                .get(&session.endpoint)
+                .is_some_and(|view| view.flow == Some(DataFlow::Render));
+            if !has_stable_identity(&session.process) || !playback {
                 continue;
             }
             let entry_in = |store: &ProfileStore| {
@@ -2018,7 +2125,8 @@ impl StateManager {
             // A level or lock that changed starts the session's loop limit
             // afresh; every other session keeps its own.
             self.lock_guards.remove(&session.instance);
-            self.restoring.insert(session.instance.clone());
+            self.restoring
+                .insert(session.instance.clone(), Instant::now());
         }
 
         let mut changed: Vec<ProcessKey> = self
@@ -2160,7 +2268,13 @@ impl StateManager {
             profile.flow = flow;
         }
         profile.last_seen = now;
-        profile
+        if profile.flow == DataFlow::Capture && !profile.sessions.is_empty() {
+            self.clear_recording_levels(endpoint);
+        }
+        self.store
+            .endpoints
+            .get_mut(endpoint)
+            .expect("the profile was just made")
     }
 
     /// Display name for an endpoint we only know by id: the stored profile
@@ -3267,6 +3381,85 @@ mod tests {
             .endpoints
             .get(&id(MICROPHONE))
             .is_none_or(|profile| profile.sessions.is_empty()));
+    }
+
+    /// However a remembered device learns it records — a default-input
+    /// notification first, the device itself later — its levels and locks
+    /// go, so no old lock is put back on the microphone.
+    #[test]
+    fn a_device_retagged_as_a_microphone_loses_its_levels_and_locks() {
+        let mut store = ProfileStore::default();
+        let mut misread = profile(&[("obs64.exe", entry_at(0.4, days_ago(1)))]);
+        misread
+            .sessions
+            .get_mut(&ProcessKey::from("obs64.exe"))
+            .unwrap()
+            .locked = true;
+        store.endpoints.insert(id(MICROPHONE), misread);
+        let mut m = clean(StateManager::from_store(store));
+
+        m.handle_audio_event(capture_default_changed(Some(MICROPHONE)));
+        let stored = &m.store().endpoints[&id(MICROPHONE)];
+        assert_eq!(stored.flow, DataFlow::Capture);
+        assert!(stored.sessions.is_empty());
+
+        m.handle_audio_event(microphone_added(MICROPHONE, "Microphone"));
+        m.handle_audio_event(session_created(MICROPHONE, "obs64.exe", "i1", 0.6));
+        let out = m.handle_audio_event(external("i1", 0.9, false));
+        assert!(applies(&out).is_empty(), "no lock is put back");
+        assert!(stored_is_empty(&m, MICROPHONE));
+    }
+
+    fn stored_is_empty(m: &StateManager, endpoint: &str) -> bool {
+        m.store()
+            .endpoints
+            .get(&id(endpoint))
+            .is_none_or(|profile| profile.sessions.is_empty())
+    }
+
+    /// A restore whose write never echoes cannot hide a later reading: the
+    /// mark expires, and forgetting the entry or seeding it afresh drops it.
+    #[test]
+    fn a_restore_without_an_echo_does_not_hide_later_readings() {
+        let mut m = manager();
+        m.handle_audio_event(endpoint_added(SPEAKERS, "Speakers"));
+        m.handle_audio_event(session_created(SPEAKERS, "spotify.exe", "s1", 0.7));
+        m.handle_audio_event(default_changed(Some(SPEAKERS)));
+        let read = |volume| AudioEvent::SessionVolumeRead {
+            instance: SessionInstanceId::from("s1"),
+            volume,
+            muted: false,
+        };
+
+        // Within the window a reading is the restore's past; after it, real.
+        let now = Instant::now();
+        m.handle_audio_event_at(read(0.3), now);
+        assert_eq!(stored(&m, SPEAKERS, "spotify.exe").unwrap().volume, 0.7);
+        m.handle_audio_event_at(read(0.5), now + RESTORE_WINDOW + Duration::from_millis(1));
+        assert_eq!(stored(&m, SPEAKERS, "spotify.exe").unwrap().volume, 0.5);
+
+        // Forgetting the entry drops a mark a new restore set.
+        m.handle_audio_event(default_changed(Some(HEADPHONES)));
+        m.handle_audio_event(default_changed(Some(SPEAKERS)));
+        m.handle_ui_command(forget(SPEAKERS, "spotify.exe"));
+        m.handle_audio_event(read(0.4));
+        assert_eq!(stored(&m, SPEAKERS, "spotify.exe").unwrap().volume, 0.4);
+    }
+
+    /// An expired session leaves the live view at once: the core releases
+    /// it, so no disconnect follows, and a reopened recorder shows one row.
+    #[test]
+    fn an_expired_session_leaves_the_live_view() {
+        let mut m = manager();
+        m.handle_audio_event(microphone_added(MICROPHONE, "Microphone"));
+        m.handle_audio_event(session_created(MICROPHONE, "obs64.exe", "i1", 0.5));
+        m.handle_audio_event(AudioEvent::SessionStateChanged {
+            instance: SessionInstanceId::from("i1"),
+            state: SessionState::Expired,
+        });
+        assert!(m.live_session(&SessionInstanceId::from("i1")).is_none());
+        m.handle_audio_event(session_created(MICROPHONE, "obs64.exe", "i2", 0.5));
+        assert_eq!(m.snapshot().live_sessions.len(), 1);
     }
 
     /// A store holding levels on a microphone (written by an earlier build
@@ -4583,6 +4776,61 @@ mod tests {
             out.extend(m.on_persist_result(PersistResult::Saved));
         }
         (answer.try_recv().expect("the reducer answers"), out)
+    }
+
+    /// A pre-fix backup holding a level for a microphone this machine only
+    /// knows live: the import neither applies it to the microphone (which
+    /// would move every app on it) nor stores the microphone as an output.
+    /// A device whose flow is not known yet gets no live level either.
+    #[test]
+    fn an_import_never_touches_a_live_microphone() {
+        let mut m = transfer_manager();
+        m.handle_audio_event(microphone_added(MICROPHONE, "Microphone"));
+        m.handle_audio_event(session_created(MICROPHONE, "obs64.exe", "mic1", 0.8));
+        m.handle_audio_event(AudioEvent::EndpointAdded {
+            id: id("{unknown}"),
+            friendly_name: Arc::from("Unknown"),
+            flow: None,
+        });
+        m.handle_audio_event(session_created("{unknown}", "obs64.exe", "u1", 0.8));
+        let m_before = m.store().endpoints.get(&id(MICROPHONE)).cloned();
+        let document = format!(
+            r#"{{ "endpoints": {{
+                "{MICROPHONE}": {{ "sessions": {{ "obs64.exe": {{ "volume": 0.1 }} }} }},
+                "{{unknown}}": {{ "sessions": {{ "obs64.exe": {{ "volume": 0.1 }} }} }},
+                "{SPEAKERS}": {{ "sessions": {{ "spotify.exe": {{ "volume": 0.9 }} }} }}
+            }} }}"#
+        );
+        let (outcome, out) = import(&mut m, &document, ImportMode::Merge, false);
+        assert!(outcome.is_ok());
+        assert_eq!(applies(&out), vec![("s1".to_owned(), 0.9, false)]);
+        assert_eq!(
+            m.store().endpoints.get(&id(MICROPHONE)).cloned(),
+            m_before,
+            "the microphone is neither given a level nor retagged"
+        );
+        assert_ne!(
+            stored(&m, "{unknown}", "obs64.exe").map(|entry| entry.volume),
+            Some(0.1),
+            "a device of unknown flow takes no level from the file"
+        );
+    }
+
+    /// A file whose only level belongs to a microphone here brings nothing;
+    /// a Replace with it is refused instead of erasing every saved output.
+    #[test]
+    fn a_replace_that_would_bring_only_a_microphone_level_is_refused() {
+        let mut m = transfer_manager();
+        m.handle_audio_event(microphone_added(MICROPHONE, "Microphone"));
+        let before = m.store().clone();
+        let document = format!(
+            r#"{{ "endpoints": {{ "{MICROPHONE}": {{ "sessions": {{ "obs64.exe": {{ "volume": 0.1 }} }} }} }} }}"#
+        );
+        assert_eq!(m.preview_import(&document), Err(ImportProblem::Empty));
+        let (outcome, out) = import(&mut m, &document, ImportMode::Replace, false);
+        assert_eq!(outcome, Err(ImportProblem::Empty));
+        assert!(out.is_empty());
+        assert_eq!(m.store(), &before, "nothing erased");
     }
 
     #[test]
