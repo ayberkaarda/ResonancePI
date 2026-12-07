@@ -1596,6 +1596,36 @@ mod tests {
         );
     }
 
+    /// A hand-edited document with a bare letter bound would take that letter
+    /// from every application; it is dropped on load, and refused when sent.
+    #[test]
+    fn shortcuts_without_a_modifier_are_dropped_on_load_and_refused() {
+        let bare = HotkeyConfig {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            win: false,
+            key: 0x41,
+        };
+        let mut store = ProfileStore::default();
+        store.settings.cycle_hotkey = Some(bare);
+        store.settings.device_hotkeys = vec![resonance_core::messages::DeviceHotkey {
+            endpoint_id: id(SPEAKERS),
+            hotkey: bare,
+        }];
+
+        let mut m = clean(StateManager::from_store(store));
+        assert_eq!(m.settings().cycle_hotkey, None);
+        assert!(m.settings().device_hotkeys.is_empty());
+
+        m.handle_ui_command(UiCommand::SetDeviceHotkey {
+            endpoint: id(SPEAKERS),
+            hotkey: Some(bare),
+        });
+        assert!(m.settings().device_hotkeys.is_empty());
+        assert!(!m.is_dirty());
+    }
+
     #[test]
     fn snapshot_lists_remembered_devices_that_are_not_present() {
         let mut m = manager();
