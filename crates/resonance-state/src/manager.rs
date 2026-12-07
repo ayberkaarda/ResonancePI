@@ -28,23 +28,32 @@
 //!   stale work is the core's decision; this module only produces the
 //!   information needed to make it.
 
+use crate::profile_transfer::{self, ImportError, ImportPreview, MergeMode};
 use crate::repository::{ProfileRepository, RepoError};
 use crate::rules::{LockGuard, Reapply, RuleNotice, LOCK_COOLDOWN, LOCK_TOLERANCE};
 use crate::store::{EndpointProfile, ProfileStore, SessionEntry, Settings};
 use resonance_core::messages::{
-    has_stable_identity, AppRoute, AudioEvent, CoreCommand, DataFlow, EndpointId, EndpointState,
-    EndpointView, HotkeyConfig, ProcessKey, Role, RoleDefaults, SavedEntryView, SessionInstanceId,
-    SessionState, SessionView, ShortcutAction, Snapshot, UiCommand,
+    clamp_prune_days, has_stable_identity, AppRoute, AudioEvent, CoreCommand, DataFlow, EndpointId,
+    EndpointState, EndpointView, HotkeyConfig, ImportMode, ImportOutcome, ImportProblem,
+    ImportSummary, ImportedSettings, ProcessKey, Role, RoleDefaults, SavedEntryView,
+    SessionInstanceId, SessionState, SessionView, ShortcutAction, Snapshot, UiCommand,
+    PRUNE_DAYS_OFF,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Write-behind debounce window: bursts of mutations collapse into one save.
 pub const PERSIST_DEBOUNCE: Duration = Duration::from_millis(300);
 
 /// Seconds in a day, used by [`StateManager::prune`].
 const SECONDS_PER_DAY: u64 = 86_400;
+
+/// How stale a saved entry's time may grow before seeing its application
+/// again refreshes it. Coarse on purpose: the time only decides a cleanup
+/// counted in days, and a finer one would write the store each time an
+/// application opens a stream.
+const SEEN_REFRESH: Duration = Duration::from_secs(SECONDS_PER_DAY);
 
 /// Volume assumed for a profile entry whose volume is not known from any
 /// source (no stored entry, no live session): full scale, i.e. "do not
@@ -150,6 +159,9 @@ pub struct StateManager {
     /// suppresses a later one. Dropped when the process has no unexpired
     /// session left, since its pid may be reused.
     requests: HashMap<(u32, ProcessKey), RouteRequest>,
+    /// The next persist request skips the debounce: an import or a cleanup
+    /// is written at once rather than with the next burst of changes.
+    persist_now: bool,
 }
 
 /// One command sent for a process instance.
@@ -212,6 +224,7 @@ impl StateManager {
             intents: HashMap::new(),
             last_request: 0,
             requests: HashMap::new(),
+            persist_now: false,
         }
     }
 
@@ -319,6 +332,7 @@ impl StateManager {
                         volume: clamp_volume(entry.volume),
                         muted: entry.muted,
                         locked: entry.locked,
+                        seen_at: Some(unix_seconds(entry.updated_at)).filter(|secs| *secs > 0),
                     })
             })
             .collect();
@@ -375,6 +389,25 @@ impl StateManager {
         };
         routes.sort_by(|a, b| a.process.cmp(&b.process));
 
+        // Every named entry on every device, present or not, for the cleanup
+        // to count against; the order carries no meaning.
+        let mut stored_entries = Vec::new();
+        let mut stored_devices = 0;
+        for profile in self.store.endpoints.values() {
+            let before = stored_entries.len();
+            stored_entries.extend(
+                profile
+                    .sessions
+                    .iter()
+                    .filter(|(process, _)| has_stable_identity(process))
+                    .map(|(_, entry)| unix_seconds(entry.updated_at)),
+            );
+            if stored_entries.len() > before {
+                stored_devices += 1;
+            }
+        }
+        stored_entries.sort_unstable();
+
         Snapshot {
             endpoints: endpoints.into(),
             known_endpoints: known_endpoints.into(),
@@ -387,6 +420,9 @@ impl StateManager {
             switching_available: self.switching_available,
             routes: routes.into(),
             routing_available: self.routing_available,
+            prune_after_days: self.store.settings.prune_after_days,
+            stored_entries: stored_entries.into(),
+            stored_devices,
             revision: self.revision,
         }
     }
@@ -591,14 +627,17 @@ impl StateManager {
             .copied();
 
         match stored {
-            Some(entry) => Some(Dispatch::new(
-                generation,
-                CoreCommand::ApplySessionVolume {
-                    instance: session.instance.clone(),
-                    volume: clamp_volume(entry.volume),
-                    muted: entry.muted,
-                },
-            )),
+            Some(entry) => {
+                self.mark_seen(&session.endpoint, &session.process, SystemTime::now());
+                Some(Dispatch::new(
+                    generation,
+                    CoreCommand::ApplySessionVolume {
+                        instance: session.instance.clone(),
+                        volume: clamp_volume(entry.volume),
+                        muted: entry.muted,
+                    },
+                ))
+            }
             None => {
                 self.record_entry(
                     &session.endpoint,
@@ -900,6 +939,36 @@ impl StateManager {
             } => self.set_volume_lock(&endpoint, &process, locked),
             UiCommand::SetPreferredEndpoint { process, endpoint } => {
                 self.set_preferred_endpoint(&process, endpoint)
+            }
+            // A new age is applied at once, so the cleanup the panel counted
+            // and confirmed is the one that happens.
+            UiCommand::SetPruneAfterDays(days) => {
+                self.set_prune_after_days(days, SystemTime::now());
+                Vec::new()
+            }
+            // The store is serialized here, where it lives; writing the file
+            // is the interface's job.
+            UiCommand::ExportProfiles {
+                include_settings,
+                reply,
+            } => {
+                let _ = reply.send(self.export_profiles(include_settings, SystemTime::now()));
+                Vec::new()
+            }
+            UiCommand::PreviewImport { document, reply } => {
+                let _ = reply.send(self.preview_import(&document));
+                Vec::new()
+            }
+            UiCommand::ImportProfiles {
+                document,
+                mode,
+                import_settings,
+                reply,
+            } => {
+                let (outcome, dispatches) =
+                    self.import_profiles(&document, mode, import_settings, SystemTime::now());
+                let _ = reply.send(outcome);
+                dispatches
             }
             // Overlay lifetime and process exit belong to the UI/app layer.
             UiCommand::ToggleOverlay | UiCommand::Quit => Vec::new(),
@@ -1343,10 +1412,11 @@ impl StateManager {
     /// rather than read here, so this stays a pure function of its inputs.
     pub fn take_persist_request(&mut self, now: Instant) -> Option<PersistRequest> {
         let dirty_since = self.dirty_since?;
-        if now.saturating_duration_since(dirty_since) < PERSIST_DEBOUNCE {
+        if !self.persist_now && now.saturating_duration_since(dirty_since) < PERSIST_DEBOUNCE {
             return None;
         }
         self.dirty_since = None;
+        self.persist_now = false;
         Some(PersistRequest(Arc::new(self.store.clone())))
     }
 
@@ -1354,6 +1424,7 @@ impl StateManager {
     /// `None` when there is nothing pending.
     pub fn flush_persist_request(&mut self) -> Option<PersistRequest> {
         self.dirty_since.take()?;
+        self.persist_now = false;
         Some(PersistRequest(Arc::new(self.store.clone())))
     }
 
@@ -1372,39 +1443,216 @@ impl StateManager {
 
     // --------------------------------------------------------------- pruning
 
-    /// Drops endpoint profiles not seen for `settings.prune_after_days`.
-    /// Endpoints that are currently present, and the current
-    /// default, are never pruned regardless of `last_seen`. `prune_after_days
-    /// == 0` disables pruning. Returns the number of profiles removed.
+    /// Removes the saved entries not seen for `settings.prune_after_days`,
+    /// by each entry's time (when its application was last seen on the
+    /// device or its level last set); an entry whose time is unknown stays.
+    /// A device left with no entry is forgotten as well once it has not been
+    /// seen for as long, unless it is present, the default or bound to a
+    /// shortcut. `prune_after_days == 0` turns all of it off. Returns the
+    /// number of entries removed; a cleanup that removed anything is written
+    /// at once.
     pub fn prune(&mut self, now: SystemTime) -> usize {
         let days = self.store.settings.prune_after_days;
-        if days == 0 {
+        if days == PRUNE_DAYS_OFF {
             return 0;
         }
+        let (mut pruned, removed) =
+            profile_transfer::prune_stale(&self.store, unix_seconds(now), days);
+
         let max_age = Duration::from_secs(u64::from(days) * SECONDS_PER_DAY);
-        let live: HashSet<EndpointId> = self.live_endpoints.keys().cloned().collect();
-        let default = self.default_endpoint.clone();
-
-        let before = self.store.endpoints.len();
-        self.store.endpoints.retain(|id, profile| {
-            if live.contains(id) || default.as_ref() == Some(id) {
-                return true;
-            }
-            // A `last_seen` in the future (clock moved backwards) is treated as
-            // fresh rather than as an error.
-            now.duration_since(profile.last_seen)
-                .map(|age| age < max_age)
-                .unwrap_or(true)
+        let bound: HashSet<&EndpointId> = self
+            .store
+            .settings
+            .device_hotkeys
+            .iter()
+            .map(|device| &device.endpoint_id)
+            .collect();
+        let before = pruned.endpoints.len();
+        pruned.endpoints.retain(|id, profile| {
+            !profile.sessions.is_empty()
+                || self.live_endpoints.contains_key(id)
+                || self.default_endpoint.as_ref() == Some(id)
+                || bound.contains(id)
+                // A `last_seen` in the future (clock moved backwards) is
+                // treated as fresh rather than as an error.
+                || now
+                    .duration_since(profile.last_seen)
+                    .map_or(true, |age| age < max_age)
         });
+        let forgotten = before - pruned.endpoints.len();
 
-        let removed = before - self.store.endpoints.len();
-        if removed > 0 {
+        if removed + forgotten > 0 {
+            self.store = pruned;
             self.mark_dirty();
+            self.persist_now = true;
+            // The saved entries and remembered devices are published.
+            self.revision += 1;
         }
         removed
     }
 
+    /// Stores a new cleanup age, brought into bounds, and applies it.
+    fn set_prune_after_days(&mut self, days: u32, now: SystemTime) -> usize {
+        let days = clamp_prune_days(days);
+        if self.store.settings.prune_after_days != days {
+            self.store.settings.prune_after_days = days;
+            self.mark_dirty();
+            self.revision += 1;
+        }
+        self.prune(now)
+    }
+
+    // -------------------------------------------------------- import/export
+
+    /// The saved profiles as an export document, with or without the
+    /// settings.
+    pub fn export_profiles(&self, include_settings: bool, now: SystemTime) -> String {
+        profile_transfer::export_document(&self.store, include_settings, unix_seconds(now))
+    }
+
+    /// What importing `document` would do to the profiles saved now. The
+    /// counts do not depend on the mode.
+    pub fn preview_import(&self, document: &str) -> Result<ImportSummary, ImportProblem> {
+        let imported = profile_transfer::parse_import(document).map_err(problem)?;
+        let (_, preview) =
+            profile_transfer::apply_import(&self.store, &imported, MergeMode::Merge, false);
+        Ok(summary(preview))
+    }
+
+    /// Imports `document` and applies the result to what is playing: each
+    /// live session with a saved level gets it, and an application whose
+    /// rules changed is routed again. The store is written at once; the
+    /// repository rotates the previous document into its backup as usual.
+    ///
+    /// Imported entries count as seen now, so a cleanup does not remove what
+    /// the user has just chosen to bring back. Shortcuts from imported
+    /// settings that would share a combination keep the first, as on load.
+    pub fn import_profiles(
+        &mut self,
+        document: &str,
+        mode: ImportMode,
+        import_settings: bool,
+        now: SystemTime,
+    ) -> (Result<ImportOutcome, ImportProblem>, Vec<Dispatch>) {
+        let mut imported = match profile_transfer::parse_import(document) {
+            Ok(imported) => imported,
+            Err(err) => return (Err(problem(err)), Vec::new()),
+        };
+        for profile in imported.endpoints.values_mut() {
+            for entry in profile.sessions.values_mut() {
+                entry.updated_at = now;
+            }
+        }
+        let mode = match mode {
+            ImportMode::Merge => MergeMode::Merge,
+            ImportMode::Replace => MergeMode::Replace,
+        };
+        let (mut result, preview) =
+            profile_transfer::apply_import(&self.store, &imported, mode, import_settings);
+        let settings_applied = import_settings && preview.has_settings;
+        if settings_applied {
+            let mut shortcuts = result.settings.shortcuts();
+            if shortcuts.drop_conflicts() {
+                result.settings.set_shortcuts(shortcuts);
+            }
+        }
+
+        let before = std::mem::replace(&mut self.store, result);
+        self.mark_dirty();
+        self.persist_now = true;
+        self.revision += 1;
+
+        let outcome = ImportOutcome {
+            summary: summary(preview),
+            settings: settings_applied.then(|| imported_settings(&self.store.settings)),
+        };
+        (Ok(outcome), self.apply_imported(&before))
+    }
+
+    /// Puts what an import changed into effect for the live sessions.
+    fn apply_imported(&mut self, before: &ProfileStore) -> Vec<Dispatch> {
+        let generation = self.switch_generation;
+        let mut sessions: Vec<SessionView> = self.live_sessions.values().cloned().collect();
+        sessions.sort_by(|a, b| a.instance.cmp(&b.instance));
+
+        let mut dispatches = Vec::new();
+        for session in &sessions {
+            if !has_stable_identity(&session.process) {
+                continue;
+            }
+            let Some(entry) = self
+                .store
+                .endpoints
+                .get(&session.endpoint)
+                .and_then(|profile| profile.sessions.get(&session.process))
+            else {
+                continue;
+            };
+            let volume = clamp_volume(entry.volume);
+            if (session.volume - volume).abs() > f32::EPSILON || session.muted != entry.muted {
+                dispatches.push(Dispatch::new(
+                    generation,
+                    CoreCommand::ApplySessionVolume {
+                        instance: session.instance.clone(),
+                        volume,
+                        muted: entry.muted,
+                    },
+                ));
+            }
+        }
+        // A lock that changed starts its sessions' loop limit afresh.
+        self.lock_guards.clear();
+
+        let mut changed: Vec<ProcessKey> = self
+            .store
+            .apps
+            .keys()
+            .chain(before.apps.keys())
+            .filter(|process| self.store.apps.get(*process) != before.apps.get(*process))
+            .cloned()
+            .collect();
+        changed.sort();
+        changed.dedup();
+        for process in changed {
+            self.new_intent(&process);
+            let instances: Vec<SessionInstanceId> = sessions
+                .iter()
+                .filter(|s| s.process == process)
+                .map(|s| s.instance.clone())
+                .collect();
+            dispatches.extend(
+                instances
+                    .iter()
+                    .filter_map(|instance| self.route_session(instance)),
+            );
+        }
+        dispatches
+    }
+
     // --------------------------------------------------------------- helpers
+
+    /// Refreshes the time of a saved entry whose application was just seen,
+    /// when it has grown older than [`SEEN_REFRESH`]. The time is what the
+    /// cleanup goes by, so an application in daily use is never removed just
+    /// because its level has not changed in a while.
+    fn mark_seen(&mut self, endpoint: &EndpointId, process: &ProcessKey, now: SystemTime) {
+        let Some(entry) = self
+            .store
+            .endpoints
+            .get_mut(endpoint)
+            .and_then(|profile| profile.sessions.get_mut(process))
+        else {
+            return;
+        };
+        let stale = now
+            .duration_since(entry.updated_at)
+            .is_ok_and(|age| age > SEEN_REFRESH);
+        if stale {
+            entry.updated_at = now;
+            self.mark_dirty();
+            self.revision += 1;
+        }
+    }
 
     /// Writes one profile entry and arms the debounce.
     ///
@@ -1481,6 +1729,44 @@ impl StateManager {
             .map(|profile| profile.friendly_name.as_str())
             .filter(|name| !name.is_empty())
             .map_or_else(|| id.clone(), Arc::from)
+    }
+}
+
+/// Seconds since the Unix epoch; zero for a time before it.
+fn unix_seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+fn summary(preview: ImportPreview) -> ImportSummary {
+    ImportSummary {
+        endpoints: preview.endpoints,
+        entries: preview.entries,
+        new_entries: preview.new_entries,
+        replaced_entries: preview.replaced_entries,
+        has_settings: preview.has_settings,
+    }
+}
+
+fn problem(error: ImportError) -> ImportProblem {
+    match error {
+        ImportError::NotJson => ImportProblem::NotJson,
+        ImportError::WrongFormat => ImportProblem::WrongFormat,
+        ImportError::UnsupportedVersion(version) => ImportProblem::UnsupportedVersion(version),
+        ImportError::Empty => ImportProblem::Empty,
+    }
+}
+
+fn imported_settings(settings: &Settings) -> ImportedSettings {
+    ImportedSettings {
+        hotkey: settings.hotkey,
+        cycle_hotkey: settings.cycle_hotkey,
+        device_hotkeys: settings.device_hotkeys.clone(),
+        autostart: settings.autostart,
+        widget_visible: settings.widget_visible,
+        theme_mode: settings.theme_mode,
+        theme_id: settings.theme_id,
+        accent_override: settings.accent_override,
     }
 }
 
@@ -2619,7 +2905,7 @@ mod tests {
 
         let removed = m.prune(now);
 
-        assert_eq!(removed, 1);
+        assert_eq!(removed, 0, "no saved entry was removed, only a device");
         assert!(m.store().endpoints.contains_key(&id(HEADPHONES)));
         assert!(m.store().endpoints.contains_key(&id(SPEAKERS)));
         assert!(!m.store().endpoints.contains_key(&id("{old}")));
@@ -3401,5 +3687,323 @@ mod tests {
             stored(&m, SPEAKERS, "spotify.exe").map(|e| e.volume),
             Some(0.6)
         );
+    }
+
+    // ------------------------------------------------- import, export, prune
+
+    fn entry_at(volume: f32, updated_at: SystemTime) -> SessionEntry {
+        SessionEntry {
+            volume,
+            muted: false,
+            updated_at,
+            locked: false,
+        }
+    }
+
+    fn profile(entries: &[(&str, SessionEntry)]) -> EndpointProfile {
+        EndpointProfile {
+            friendly_name: "Speakers".into(),
+            last_seen: SystemTime::now(),
+            sessions: entries
+                .iter()
+                .map(|(process, entry)| (ProcessKey::from(*process), *entry))
+                .collect(),
+        }
+    }
+
+    /// Speakers present and default, Spotify playing at 0.5 and saved at
+    /// 0.4, Discord saved at 0.7; a dark theme and autostart on.
+    fn transfer_manager() -> StateManager {
+        let now = SystemTime::now();
+        let mut store = ProfileStore::default();
+        store.endpoints.insert(
+            id(SPEAKERS),
+            profile(&[
+                ("spotify.exe", entry_at(0.4, now)),
+                ("discord.exe", entry_at(0.7, now)),
+            ]),
+        );
+        store.settings.autostart = true;
+        store.settings.theme_mode = resonance_core::messages::ThemeMode::Dark;
+        let mut m = StateManager::from_store(store);
+        m.handle_audio_event(endpoint_added(SPEAKERS, "Speakers"));
+        m.handle_audio_event(default_changed(Some(SPEAKERS)));
+        m.handle_audio_event(session_created(SPEAKERS, "spotify.exe", "s1", 0.4));
+        m.handle_audio_event(AudioEvent::SessionVolumeChanged {
+            instance: SessionInstanceId::from("s1"),
+            volume: 0.4,
+            muted: false,
+            own_change: true,
+        });
+        clean(m)
+    }
+
+    /// A document with Spotify at 0.9 and Firefox at 0.2 on the speakers,
+    /// and settings that turn autostart off and pick the Forest preset.
+    fn transfer_document(with_settings: bool) -> String {
+        let mut store = ProfileStore::default();
+        let then = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        store.endpoints.insert(
+            id(SPEAKERS),
+            profile(&[
+                ("spotify.exe", entry_at(0.9, then)),
+                ("firefox.exe", entry_at(0.2, then)),
+            ]),
+        );
+        store.settings.autostart = false;
+        store.settings.theme_id = resonance_core::messages::ThemeId::Forest;
+        profile_transfer::export_document(&store, with_settings, 1)
+    }
+
+    fn import(
+        m: &mut StateManager,
+        document: &str,
+        mode: ImportMode,
+        import_settings: bool,
+    ) -> (Result<ImportOutcome, ImportProblem>, Vec<Dispatch>) {
+        let (reply, answer) = crossbeam_channel::unbounded();
+        let out = m.handle_ui_command(UiCommand::ImportProfiles {
+            document: Arc::from(document),
+            mode,
+            import_settings,
+            reply,
+        });
+        (answer.try_recv().expect("the reducer answers"), out)
+    }
+
+    #[test]
+    fn export_through_the_reducer_carries_the_store() {
+        let mut m = transfer_manager();
+        let (reply, answer) = crossbeam_channel::unbounded();
+        m.handle_ui_command(UiCommand::ExportProfiles {
+            include_settings: false,
+            reply,
+        });
+        let document = answer.try_recv().expect("the reducer answers");
+        let parsed = profile_transfer::parse_import(&document).unwrap();
+        assert_eq!(parsed.endpoints, m.store().endpoints);
+        assert!(!document.contains("\"settings\""));
+        assert!(!m.is_dirty(), "exporting changes nothing");
+    }
+
+    #[test]
+    fn a_preview_counts_against_the_store_and_changes_nothing() {
+        let mut m = transfer_manager();
+        let revision = m.revision();
+        let (reply, answer) = crossbeam_channel::unbounded();
+        m.handle_ui_command(UiCommand::PreviewImport {
+            document: Arc::from(transfer_document(true)),
+            reply,
+        });
+        assert_eq!(
+            answer.try_recv().unwrap(),
+            Ok(ImportSummary {
+                endpoints: 1,
+                entries: 2,
+                new_entries: 1,
+                replaced_entries: 1,
+                has_settings: true,
+            })
+        );
+        assert_eq!(m.revision(), revision);
+        assert!(!m.is_dirty());
+    }
+
+    #[test]
+    fn a_merge_import_keeps_other_entries_applies_levels_and_is_written_at_once() {
+        let mut m = transfer_manager();
+        let (outcome, out) = import(&mut m, &transfer_document(true), ImportMode::Merge, false);
+
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.summary.new_entries, 1);
+        assert_eq!(outcome.summary.replaced_entries, 1);
+        assert_eq!(outcome.settings, None, "settings were not asked for");
+        assert_eq!(stored(&m, SPEAKERS, "spotify.exe").unwrap().volume, 0.9);
+        assert_eq!(stored(&m, SPEAKERS, "firefox.exe").unwrap().volume, 0.2);
+        assert_eq!(stored(&m, SPEAKERS, "discord.exe").unwrap().volume, 0.7);
+        assert!(m.settings().autostart, "settings untouched");
+        assert_eq!(
+            applies(&out),
+            vec![("s1".to_owned(), 0.9, false)],
+            "the playing application takes its imported level"
+        );
+        // Imported entries count as seen now, not when they were exported.
+        let seen = stored(&m, SPEAKERS, "firefox.exe").unwrap().updated_at;
+        assert!(SystemTime::now().duration_since(seen).unwrap() < Duration::from_secs(60));
+        assert!(
+            m.take_persist_request(Instant::now()).is_some(),
+            "an import skips the debounce"
+        );
+        let snapshot = m.snapshot();
+        assert_eq!(snapshot.stored_entries.len(), 3);
+        assert_eq!(snapshot.stored_devices, 1);
+    }
+
+    #[test]
+    fn a_replace_import_keeps_only_the_file() {
+        let mut m = transfer_manager();
+        let (outcome, _) = import(&mut m, &transfer_document(false), ImportMode::Replace, true);
+
+        assert!(outcome.unwrap().settings.is_none(), "the file had none");
+        assert!(stored(&m, SPEAKERS, "discord.exe").is_none());
+        assert_eq!(stored(&m, SPEAKERS, "spotify.exe").unwrap().volume, 0.9);
+        assert_eq!(m.store().endpoints[&id(SPEAKERS)].sessions.len(), 2);
+        assert!(m.settings().autostart, "nothing to import settings from");
+    }
+
+    #[test]
+    fn imported_settings_replace_the_current_ones_and_are_reported() {
+        let mut m = transfer_manager();
+        let (outcome, _) = import(&mut m, &transfer_document(true), ImportMode::Merge, true);
+
+        let settings = outcome.unwrap().settings.expect("settings were imported");
+        assert!(!settings.autostart);
+        assert_eq!(settings.theme_id, resonance_core::messages::ThemeId::Forest);
+        assert!(!m.settings().autostart);
+        assert_eq!(
+            m.settings().theme_mode,
+            resonance_core::messages::ThemeMode::System,
+            "the whole settings object is the file's"
+        );
+    }
+
+    #[test]
+    fn imported_shortcuts_that_collide_keep_the_first() {
+        let mut m = manager();
+        let document = r#"{ "settings": {
+                "hotkey": { "ctrl": true, "alt": false, "shift": true, "win": false, "key": 65 },
+                "cycle_hotkey": { "ctrl": true, "alt": false, "shift": true, "win": false, "key": 65 }
+            } }"#;
+        let (outcome, _) = import(&mut m, document, ImportMode::Merge, true);
+        let settings = outcome.unwrap().settings.unwrap();
+        assert_eq!(settings.hotkey, combo(65));
+        assert_eq!(settings.cycle_hotkey, None);
+        assert_eq!(m.settings().cycle_hotkey, None);
+    }
+
+    #[test]
+    fn an_unreadable_import_is_refused_and_changes_nothing() {
+        let mut m = transfer_manager();
+        let before = m.store().clone();
+        for (document, expected) in [
+            ("{", ImportProblem::NotJson),
+            ("[]", ImportProblem::WrongFormat),
+            (
+                r#"{"format":"resonance-profiles","version":9,"store":{}}"#,
+                ImportProblem::UnsupportedVersion(9),
+            ),
+            (r#"{"endpoints":{}}"#, ImportProblem::Empty),
+        ] {
+            let (outcome, out) = import(&mut m, document, ImportMode::Replace, true);
+            assert_eq!(outcome, Err(expected));
+            assert!(out.is_empty());
+        }
+        assert_eq!(m.store(), &before);
+        assert!(!m.is_dirty());
+    }
+
+    #[test]
+    fn an_imported_preference_routes_the_playing_application() {
+        let mut m = routing_manager();
+        m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s1", 77));
+        let document = format!(
+            r#"{{ "apps": {{ "spotify.exe": {{ "preferred_endpoint": "{HEADPHONES}" }} }} }}"#
+        );
+        let (outcome, out) = import(&mut m, &document, ImportMode::Merge, false);
+        assert!(outcome.is_ok());
+        assert_eq!(routes(&out), vec![(77, Some(HEADPHONES.to_owned()))]);
+    }
+
+    fn aged_manager(days_old: &[(&str, u64)]) -> StateManager {
+        let now = SystemTime::now();
+        let mut store = ProfileStore::default();
+        let entries: Vec<(&str, SessionEntry)> = days_old
+            .iter()
+            .map(|(process, days)| {
+                let at = now - Duration::from_secs(days * SECONDS_PER_DAY);
+                (*process, entry_at(0.5, at))
+            })
+            .collect();
+        store.endpoints.insert(id(SPEAKERS), profile(&entries));
+        let mut gone = profile(&[(
+            "old.exe",
+            entry_at(0.5, now - Duration::from_secs(400 * SECONDS_PER_DAY)),
+        )]);
+        gone.last_seen = now - Duration::from_secs(400 * SECONDS_PER_DAY);
+        store.endpoints.insert(id("{gone}"), gone);
+        clean(StateManager::from_store(store))
+    }
+
+    #[test]
+    fn a_new_cleanup_age_prunes_at_once_and_is_written_at_once() {
+        let mut m = aged_manager(&[("fresh.exe", 3), ("month.exe", 40), ("year.exe", 200)]);
+
+        m.handle_ui_command(UiCommand::SetPruneAfterDays(30));
+
+        assert_eq!(m.settings().prune_after_days, 30);
+        assert!(stored(&m, SPEAKERS, "fresh.exe").is_some());
+        assert!(stored(&m, SPEAKERS, "month.exe").is_none());
+        assert!(stored(&m, SPEAKERS, "year.exe").is_none());
+        assert!(
+            !m.store().endpoints.contains_key(&id("{gone}")),
+            "a device left with nothing, not seen for as long, is forgotten"
+        );
+        assert!(m.take_persist_request(Instant::now()).is_some());
+        assert_eq!(m.snapshot().prune_after_days, 30);
+        assert_eq!(m.snapshot().stored_entries.len(), 1);
+    }
+
+    #[test]
+    fn startup_prune_uses_the_stored_age() {
+        let mut m = aged_manager(&[("fresh.exe", 3), ("year.exe", 200)]);
+        assert_eq!(m.settings().prune_after_days, 90);
+        assert_eq!(m.prune(SystemTime::now()), 2, "year.exe and old.exe");
+        assert!(stored(&m, SPEAKERS, "fresh.exe").is_some());
+        assert_eq!(m.prune(SystemTime::now()), 0, "nothing left to remove");
+    }
+
+    #[test]
+    fn a_cleanup_age_out_of_bounds_is_brought_into_them_and_zero_turns_it_off() {
+        let mut m = aged_manager(&[("week.exe", 8), ("days.exe", 2)]);
+        m.handle_ui_command(UiCommand::SetPruneAfterDays(3));
+        assert_eq!(m.settings().prune_after_days, 7);
+        assert!(stored(&m, SPEAKERS, "week.exe").is_none());
+        assert!(stored(&m, SPEAKERS, "days.exe").is_some());
+
+        m.handle_ui_command(UiCommand::SetPruneAfterDays(5000));
+        assert_eq!(m.settings().prune_after_days, 365);
+
+        let mut m = aged_manager(&[("year.exe", 500)]);
+        m.handle_ui_command(UiCommand::SetPruneAfterDays(0));
+        assert_eq!(m.settings().prune_after_days, 0);
+        assert!(stored(&m, SPEAKERS, "year.exe").is_some(), "cleanup is off");
+    }
+
+    #[test]
+    fn seeing_an_application_again_refreshes_its_time() {
+        let mut m = aged_manager(&[("spotify.exe", 60)]);
+        m.handle_audio_event(endpoint_added(SPEAKERS, "Speakers"));
+        m.handle_audio_event(session_created(SPEAKERS, "spotify.exe", "s1", 0.3));
+        let seen = stored(&m, SPEAKERS, "spotify.exe").unwrap();
+        assert!(SystemTime::now().duration_since(seen.updated_at).unwrap() < SEEN_REFRESH);
+        assert_eq!(seen.volume, 0.5, "the level is restored, not recorded");
+
+        m.handle_ui_command(UiCommand::SetPruneAfterDays(30));
+        assert!(stored(&m, SPEAKERS, "spotify.exe").is_some());
+    }
+
+    #[test]
+    fn saved_rows_carry_when_they_were_last_seen() {
+        let m = transfer_manager();
+        let snapshot = m.snapshot();
+        assert!(snapshot.saved.iter().all(|entry| entry.seen_at.is_some()));
+
+        let store = profile_transfer::parse_import(
+            r#"{"endpoints":{"{speakers}":{"sessions":{"old.exe":{"volume":0.4}}}}}"#,
+        )
+        .unwrap();
+        let mut m = StateManager::from_store(store);
+        m.handle_audio_event(endpoint_added(SPEAKERS, "Speakers"));
+        assert_eq!(m.snapshot().saved[0].seen_at, None, "unknown time");
     }
 }

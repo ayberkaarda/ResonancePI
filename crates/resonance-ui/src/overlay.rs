@@ -4105,6 +4105,9 @@ mod tests {
             switching_available: true,
             routes: Arc::from(Vec::new()),
             routing_available: false,
+            prune_after_days: 90,
+            stored_entries: Arc::from(Vec::new()),
+            stored_devices: 0,
             revision: 1,
         }
     }
@@ -4276,6 +4279,7 @@ mod tests {
             volume: 0.4,
             muted: false,
             locked: false,
+            seen_at: None,
         }]);
 
         assert!(is_saved(&snap, &Arc::from("a"), &Arc::from("spotify.exe")));
@@ -4655,6 +4659,7 @@ mod tests {
                 volume: 0.5,
                 muted: false,
                 locked: false,
+                seen_at: None,
             }]);
         }
         s.set_snapshot(snap);
@@ -4736,6 +4741,7 @@ mod tests {
             volume: 0.3,
             muted: false,
             locked: false,
+            seen_at: None,
         };
         // Firefox plays unsaved, so the only Forget on the device is the
         // offline Spotify entry's.
@@ -5540,6 +5546,7 @@ mod tests {
             volume,
             muted: false,
             locked,
+            seen_at: None,
         };
         // VLC is saved, locked, and not playing.
         snap.saved = Arc::from(vec![

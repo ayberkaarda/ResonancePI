@@ -148,7 +148,8 @@ pub struct Settings {
     pub overlay_opacity: f32,
     #[serde(default, deserialize_with = "lenient::autostart")]
     pub autostart: bool,
-    /// Drop entries not seen for N days (default 90).
+    /// Drop entries not seen for N days (default 90), kept within
+    /// `PRUNE_DAYS_MIN..=PRUNE_DAYS_MAX`; zero turns the cleanup off.
     #[serde(
         default = "default_prune_after_days",
         deserialize_with = "lenient::prune_after_days"
@@ -598,8 +599,8 @@ mod accent_override {
 /// cost the user the saved profiles stored beside it.
 mod lenient {
     use resonance_core::messages::{
-        has_stable_identity, AccentId, DeviceHotkey, EndpointId, HotkeyConfig, ProcessKey, RoleSet,
-        ThemeId, ThemeMode,
+        clamp_prune_days, has_stable_identity, AccentId, DeviceHotkey, EndpointId, HotkeyConfig,
+        ProcessKey, RoleSet, ThemeId, ThemeMode,
     };
     use serde::{Deserialize, Deserializer};
     use serde_json::Value;
@@ -638,8 +639,14 @@ mod lenient {
         read(d, bool::deserialize, || false)
     }
 
+    /// A whole number of days, brought into bounds (zero, which turns the
+    /// cleanup off, is kept); anything else reads as the default.
     pub fn prune_after_days<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
-        read(d, u32::deserialize, super::default_prune_after_days)
+        let read_days = |value: Value| -> Result<u32, serde_json::Error> {
+            let days = u64::deserialize(value)?;
+            Ok(clamp_prune_days(u32::try_from(days).unwrap_or(u32::MAX)))
+        };
+        read(d, read_days, super::default_prune_after_days)
     }
 
     pub fn hotkey<'de, D: Deserializer<'de>>(d: D) -> Result<HotkeyConfig, D::Error> {
@@ -1215,6 +1222,34 @@ mod tests {
                 }
                 assert_eq!(settings, expected, "{key} = {bad}");
             }
+        }
+    }
+
+    /// A cleanup age outside its bounds is brought into them rather than
+    /// dropped: a hand-edited "1" would otherwise empty the store at the next
+    /// start, and "100000" would read as the 90-day default. Zero still turns
+    /// the cleanup off, and a value that is not a whole number of days reads
+    /// as the default.
+    #[test]
+    fn prune_after_days_is_read_leniently_into_bounds() {
+        for (stored, read) in [
+            ("0", 0),
+            ("1", 7),
+            ("6", 7),
+            ("7", 7),
+            ("45", 45),
+            ("365", 365),
+            ("366", 365),
+            ("4294967296", 365),
+            ("18446744073709551615", 365),
+            ("-3", 90),
+            ("30.5", 90),
+            (r#""30""#, 90),
+            ("null", 90),
+        ] {
+            let json = format!(r#"{{ "prune_after_days": {stored} }}"#);
+            let settings: Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(settings.prune_after_days, read, "{stored}");
         }
     }
 

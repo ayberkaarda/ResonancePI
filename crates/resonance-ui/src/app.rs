@@ -312,6 +312,9 @@ mod tests {
             switching_available: false,
             routes: Arc::from(Vec::new()),
             routing_available: false,
+            prune_after_days: 90,
+            stored_entries: Arc::from(Vec::new()),
+            stored_devices: 0,
             revision,
         }
     }

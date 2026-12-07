@@ -1972,6 +1972,9 @@ mod tests {
             switching_available: true,
             routes: Arc::from(Vec::new()),
             routing_available: false,
+            prune_after_days: 90,
+            stored_entries: Arc::from(Vec::new()),
+            stored_devices: 0,
             revision: 1,
         };
         let rows = rows_for(Some(&snapshot));

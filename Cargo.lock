@@ -2262,6 +2262,7 @@ dependencies = [
 name = "resonance-state"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
  "resonance-core",
  "serde",
  "serde_json",
