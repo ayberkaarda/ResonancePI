@@ -28,6 +28,7 @@ mod layered;
 mod overlay;
 mod theme;
 mod theme_presets;
+mod toast;
 mod tray;
 mod widget;
 
@@ -35,12 +36,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::{Receiver, Sender};
-use resonance_core::messages::{AccentId, HotkeyConfig, Snapshot, ThemeId, ThemeMode, UiCommand};
+use resonance_core::messages::{
+    AccentId, DeviceHotkey, EndpointId, HotkeyConfig, ShortcutAction, ShortcutSet, Snapshot,
+    ThemeId, ThemeMode, UiCommand,
+};
 
 use app::{lock, ResonanceApp};
 use hotkey::HotkeyControl;
 use overlay::{overlay_viewport, OverlayState};
 use theme::Appearance;
+use toast::{Outcome, Toast};
 
 /// Something that asks the interface to change, raised from the tray icon or
 /// the keyboard shortcut rather than from the interface itself.
@@ -62,10 +67,14 @@ pub(crate) enum UiSignal {
 
 /// The settings saved by the backend that the interface needs before the
 /// first snapshot arrives.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct InitialSettings {
-    /// The shortcut to register at startup.
+    /// The shortcut that shows and hides the panel.
     pub hotkey: HotkeyConfig,
+    /// The shortcut that moves to the next output device, if one is set.
+    pub cycle_hotkey: Option<HotkeyConfig>,
+    /// One shortcut per output device that has one.
+    pub device_hotkeys: Vec<DeviceHotkey>,
     /// Whether "start with Windows" is on.
     pub autostart: bool,
     /// Whether the corner widget is on screen.
@@ -177,21 +186,38 @@ pub fn run(
         waker.clone(),
     );
 
-    // The shortcut is shared with the settings view, which re-registers it
-    // when the user records a new combination, and with the tray menu, which
-    // names it. It is released once everything holding it has let go.
-    let hotkey = {
-        let signal_tx = signal_tx.clone();
-        let waker = waker.clone();
-        HotkeyControl::new(initial.hotkey, move || {
-            if signal_tx.send(UiSignal::ToggleOverlay).is_ok() {
-                wake(&waker);
-            }
-        })
-    };
+    // The toast that confirms a device shortcut. Its thread starts the first
+    // time one is shown.
+    let toast = Toast::new(Arc::clone(&shared));
 
-    if !hotkey.apply(initial.hotkey) {
+    // The shortcuts are shared with the settings view, which re-registers
+    // them when the user records or clears one, and with the tray menu and
+    // the widget, which name the panel's. They are released once everything
+    // holding them has let go.
+    let hotkey = HotkeyControl::new(
+        ShortcutSet {
+            open_panel: initial.hotkey,
+            cycle: initial.cycle_hotkey,
+            devices: initial.device_hotkeys.clone(),
+        },
+        shortcut_handler(ShortcutContext {
+            signal_tx: signal_tx.clone(),
+            ui_cmd_tx: ui_cmd_tx.clone(),
+            waker: waker.clone(),
+            snapshot: Arc::clone(&latest_snapshot),
+            toast: Arc::clone(&toast),
+        }),
+    );
+
+    let refused = hotkey.start();
+    if refused.contains(&ShortcutAction::OpenPanel) {
         tracing::info!("the overlay shortcut is unavailable; use the tray icon instead");
+    }
+    if !refused.is_empty() {
+        tracing::info!(
+            count = refused.len(),
+            "some shortcuts are in use by other applications"
+        );
     }
 
     // Held for its side effect: the icon disappears when it is dropped, at the
@@ -234,6 +260,10 @@ pub fn run(
         }
     };
 
+    if let Some(widget) = &widget {
+        toast.set_anchor(widget.window());
+    }
+
     let state = Arc::new(Mutex::new(OverlayState::new(
         ui_cmd_tx.clone(),
         Arc::clone(&hotkey),
@@ -251,10 +281,81 @@ pub fn run(
         shared: &shared,
     });
 
+    // The widget's window goes away with `widget` below; a toast raised after
+    // that must not look for it.
+    toast.set_anchor(0);
+
     // Stops the bridge thread before the channels it holds go away.
     drop(bridge_shutdown_tx);
 
     result
+}
+
+/// What a pressed shortcut needs to act on.
+struct ShortcutContext {
+    signal_tx: Sender<UiSignal>,
+    ui_cmd_tx: Sender<UiCommand>,
+    waker: Waker,
+    snapshot: Arc<Mutex<Option<Snapshot>>>,
+    toast: Arc<Toast>,
+}
+
+/// What a pressed shortcut does, run on the shortcut thread.
+///
+/// The panel's shortcut toggles the panel, as it always has. A device
+/// shortcut, or the cycle, works out its device from the newest snapshot,
+/// asks the backend to switch, and confirms with a toast — or, when the
+/// device is not connected or switching is unavailable, says so instead.
+fn shortcut_handler(context: ShortcutContext) -> impl Fn(ShortcutAction) + Send + Sync + 'static {
+    // The device a shortcut switched to, with the revision of the snapshot
+    // it was worked out from. Until a newer snapshot arrives the switch has
+    // not been reported back yet, so a quick second press of the cycle goes
+    // on from this device rather than from the stale default.
+    let last_switch: Mutex<Option<(u64, EndpointId)>> = Mutex::new(None);
+
+    move |action| {
+        let outcome = {
+            let snapshot = lock(&context.snapshot);
+            let snapshot = snapshot.as_ref();
+            let mut last = lock(&last_switch);
+            let pending = match (snapshot, last.as_ref()) {
+                (Some(snapshot), Some((revision, id))) if snapshot.revision == *revision => {
+                    Some(id.clone())
+                }
+                _ => None,
+            };
+            let outcome = toast::resolve(&action, snapshot, pending.as_ref());
+            if let (Outcome::Switch { id, .. }, Some(snapshot)) = (&outcome, snapshot) {
+                *last = Some((snapshot.revision, id.clone()));
+            }
+            outcome
+        };
+
+        match &outcome {
+            Outcome::OpenPanel => {
+                if context.signal_tx.send(UiSignal::ToggleOverlay).is_ok() {
+                    wake(&context.waker);
+                }
+            }
+            Outcome::Switch {
+                id, already: false, ..
+            } => switch_to(&context.ui_cmd_tx, id),
+            _ => {}
+        }
+
+        if let Some(content) = toast::content_for(&outcome) {
+            context.toast.show(content);
+        }
+    }
+}
+
+fn switch_to(ui_cmd_tx: &Sender<UiCommand>, id: &EndpointId) {
+    if ui_cmd_tx
+        .send(UiCommand::SwitchEndpoint(id.clone()))
+        .is_err()
+    {
+        tracing::warn!("the backend had already stopped when a shortcut switched");
+    }
 }
 
 /// Everything [`main_loop`] needs, bundled so the function takes one argument

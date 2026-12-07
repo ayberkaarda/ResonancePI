@@ -291,6 +291,8 @@ fn overlay_mode() -> ExitCode {
         handles.snapshot_rx.clone(),
         resonance_ui::InitialSettings {
             hotkey: handles.initial_hotkey,
+            cycle_hotkey: handles.initial_cycle_hotkey,
+            device_hotkeys: handles.initial_device_hotkeys.clone(),
             autostart: handles.initial_autostart,
             widget_visible: handles.initial_widget_visible,
             widget_position: handles.initial_widget_position,

@@ -335,10 +335,18 @@ fn command(context: &Context, command: UiCommand) {
 /// window and takes the icon off the screen.
 pub(crate) struct Widget {
     thread_id: u32,
+    /// The window, as a raw handle, for the toast to sit next to. Only ever
+    /// read from other threads, never used to change the window.
+    window: isize,
     handle: Option<JoinHandle<()>>,
 }
 
 impl Widget {
+    /// The widget's window, as a raw handle.
+    pub(crate) fn window(&self) -> isize {
+        self.window
+    }
+
     /// Puts the widget back on screen.
     pub(crate) fn show(&self) {
         self.post(WM_WIDGET_SHOW);
@@ -401,7 +409,7 @@ pub(crate) fn spawn(widget: WidgetContext) -> Result<Widget, String> {
         position,
     } = widget;
     let visible = shared.widget_visible.load(Ordering::Relaxed);
-    let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<u32, String>>(1);
+    let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<(u32, isize), String>>(1);
 
     let handle = std::thread::Builder::new()
         .name("resonance-widget".into())
@@ -443,7 +451,7 @@ pub(crate) fn spawn(widget: WidgetContext) -> Result<Widget, String> {
             let window = hwnd.0 as isize;
             watched.appearance.watch(window);
 
-            if ready_tx.send(Ok(thread_id)).is_err() {
+            if ready_tx.send(Ok((thread_id, window))).is_err() {
                 watched.appearance.unwatch(window);
                 destroy_window(instance, hwnd);
                 return;
@@ -456,8 +464,9 @@ pub(crate) fn spawn(widget: WidgetContext) -> Result<Widget, String> {
         .map_err(|e| e.to_string())?;
 
     match ready_rx.recv() {
-        Ok(Ok(thread_id)) => Ok(Widget {
+        Ok(Ok((thread_id, window))) => Ok(Widget {
             thread_id,
+            window,
             handle: Some(handle),
         }),
         Ok(Err(err)) => {
