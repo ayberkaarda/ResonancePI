@@ -299,6 +299,7 @@ mod tests {
     fn snapshot(revision: u64) -> Snapshot {
         Snapshot {
             endpoints: Arc::from(Vec::new()),
+            known_endpoints: Arc::from(Vec::new()),
             default_endpoint: None,
             live_sessions: Arc::from(Vec::new()),
             saved: Arc::from(Vec::new()),
