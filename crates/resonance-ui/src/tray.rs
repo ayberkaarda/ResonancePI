@@ -551,7 +551,10 @@ mod tests {
 
     #[test]
     fn the_handlers_do_not_keep_the_shortcut_or_settings_alive() {
-        let hotkey = HotkeyControl::new(resonance_core::messages::HotkeyConfig::default(), || {});
+        let hotkey = HotkeyControl::with_registrar(
+            resonance_core::messages::ShortcutSet::default(),
+            Box::new(crate::hotkey::FakeRegistrar::default()),
+        );
         let shared = Arc::new(SharedSettings::new(
             false,
             true,
