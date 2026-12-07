@@ -3,9 +3,10 @@
 Kept current as the implementation progresses. See ADR-0001 (language),
 ADR-0002 (the undocumented `IPolicyConfig` API), ADR-0003 (UI framework),
 ADR-0004 (the overlay memory budget), ADR-0005 (the corner widget),
-ADR-0006 (per-app routing through the undocumented `AudioPolicyConfig`) and
-ADR-0007 (recording devices, and why their levels are never saved) for
-the reasoning behind the choices below.
+ADR-0006 (per-app routing through the undocumented `AudioPolicyConfig`),
+ADR-0007 (recording devices, and why their levels are never saved) and
+ADR-0008 (device priority: when a choice made by hand wins, and why the
+rules apply at startup) for the reasoning behind the choices below.
 
 ## Problem
 
@@ -376,6 +377,49 @@ microphone level is the microphone's level.
   every configured role; a device that is the multimedia default while
   calls go elsewhere still offers "Make default".
 
+## Device priority
+
+An opt-in list of devices per flow, most wanted first; the first one
+connected becomes the default. See ADR-0008 for the policy.
+
+- **Settings.** `Settings.device_priority` holds `outputs` and `inputs`,
+  each a `PriorityList` (`enabled`, and `devices`: id and last known name,
+  at most `MAX_PRIORITY_DEVICES`, each once). Read leniently; a document
+  without the key reads as both off and empty, so the schema stays 3. The
+  lists travel inside the settings object of an export, and a listed
+  device is never forgotten by a cleanup.
+- **Engine.** `resonance-state/src/priority.rs` is pure: a `PriorityRule`
+  per flow holds the request on its way, a choice made by hand, the end of
+  the settling window and a `LoopGuard` (the volume lock's sliding window,
+  now taking its limits as a value). The reducer feeds it: a change in the
+  set of connected devices of a flow (from `EndpointAdded`,
+  `EndpointStateChanged` and `EndpointRemoved`) opens a 5 s settling window
+  and, when a listed device or the chosen one is among the changes, lifts
+  a choice; a default reported for a switch role is the rule's own
+  request, Windows settling (the rule applies again) or a choice;
+  `UiCommand::SwitchEndpoint` is always a choice. A decision to switch is
+  a `SetDefaultEndpoint` with the configured roles, dispatched under the
+  current switch generation like a switch from the panel. Nothing is sent
+  while switching is unavailable, no role is configured, the rule is off,
+  or the rules have not been started.
+- **Startup.** `spawn_backend` calls `StateManager::start_priority_rules`
+  after seeding (see "Startup seeding"), which applies each rule that is on
+  once.
+- **Snapshot.** `Snapshot.priority` carries each flow's `PriorityView`
+  (the list with each device's name and whether it is connected, the other
+  known devices of the flow that can be added, and a `PriorityStatus`:
+  off, empty, none connected, following, held by a choice, paused) and the
+  last `PriorityEvent` with a sequence number.
+- **Interface.** Settings › Device priority (shown only while switching is
+  available) has an Output/Input switch in its title bar, the rule's
+  switch with a sentence saying what it is doing, the list in 32 px rows
+  with 28 px up, down and remove buttons (Ctrl+Up / Ctrl+Down, or Alt,
+  move the row whose button has focus), and the devices that can be added.
+  The settings view now scrolls, to make room for the row. The snapshot
+  bridge shows the switch toast once per new `PriorityEvent`.
+- **Logging.** `RuleNotice::PrioritySwitch` and `PriorityPaused` are
+  logged by the wiring layer, like the lock's notice.
+
 ## Profiles: export, import and cleanup
 
 Settings › Profiles exports the saved levels to a file, imports one, and
@@ -585,7 +629,8 @@ resonance/
     ├── ADR-0004-overlay-memory-budget.md
     ├── ADR-0005-corner-widget.md
     ├── ADR-0006-per-app-routing.md
-    └── ADR-0007-recording-devices.md
+    ├── ADR-0007-recording-devices.md
+    └── ADR-0008-device-priority.md
 ```
 
 `resonance-state` must compile and test on any OS, with no dependency on
@@ -625,9 +670,9 @@ Single source of truth: `crates/resonance-core/src/messages.rs`.
   reducer (switch endpoint, set a session's volume/mute, forget a saved
   entry, lock a saved level, choose an application's output, set the panel's, the cycle's or a device's shortcut, set
   autostart, set the theme mode, preset or accent, set the corner
-  widget's visibility or position, set the cleanup age, export, preview or
-  import the profiles — those three answered on a reply channel — toggle
-  the overlay, quit).
+  widget's visibility or position, set the cleanup age, set a flow's device
+  priority list, export, preview or import the profiles — those three
+  answered on a reply channel — toggle the overlay, quit).
 - `Snapshot` — an owned, cheaply-cloneable read model published by the
   reducer after each step; the only thing the UI thread ever sees of the
   rest of the system. Besides the playback endpoints, the recording ones
@@ -641,7 +686,8 @@ Single source of truth: `crates/resonance-core/src/messages.rs`.
   application's preferred output and whether routing is available, false
   without the `app-routing` feature. And the cleanup age, every saved
   entry's time (for counting what a cleanup would remove), how many devices
-  hold one, and when each listed saved entry was last seen.
+  hold one, and when each listed saved entry was last seen. And both device
+  priority rules with what they last did (`priority`).
 - `ImportMode` / `ImportSummary` / `ImportProblem` / `ImportedSettings` /
   `ImportOutcome` — what the profile transfer commands carry and answer.
 - `ShortcutSet` / `DeviceHotkey` / `ShortcutAction` — every global shortcut
@@ -686,6 +732,10 @@ after startup, never what was already there — a real, measured defect
 (both the overlay panel and the corner widget showed no devices at all on
 a plain fresh launch, indefinitely, on hardware with three real active
 endpoints) rather than a hypothetical one.
+
+The device priority rules are started only once this seeding is done, so
+the devices that were already there are not taken for devices arriving one
+by one; starting applies each rule that is on once (ADR-0008).
 
 ## Persistence
 
