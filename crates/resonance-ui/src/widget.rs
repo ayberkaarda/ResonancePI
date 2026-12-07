@@ -1948,9 +1948,6 @@ fn on_setting_change(hwnd: HWND) {
     let Some(context) = context() else {
         return;
     };
-    // The taskbar's own light/dark mode is a separate setting from the app
-    // mode below; the tray decides for itself whether its icon changed.
-    crate::tray::notify_theme_change(&context.shared);
     if context.shared.appearance.refresh_system() {
         repaint(hwnd);
         wake(&context.waker);
