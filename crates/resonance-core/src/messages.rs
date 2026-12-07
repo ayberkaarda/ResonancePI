@@ -416,6 +416,9 @@ pub struct SessionInfo {
     pub endpoint: EndpointId,
     pub volume: f32,
     pub muted: bool,
+    /// Whether the session is playing (or recording) when it is hooked. An
+    /// expired session is never hooked.
+    pub state: SessionState,
 }
 
 #[derive(Debug, Clone)]
@@ -755,6 +758,8 @@ pub struct Snapshot {
     pub default_endpoint: Option<EndpointId>,
     /// The default recording device (multimedia role), as far as it is known.
     pub capture_default: Option<EndpointId>,
+    /// The default recording device per role, as far as it is known.
+    pub capture_role_defaults: RoleDefaults,
     /// The default playback endpoint per role, as far as it is known.
     pub role_defaults: RoleDefaults,
     /// Counts every change to `role_defaults`. Unlike `revision`, which any
@@ -835,6 +840,28 @@ impl Snapshot {
             DataFlow::Render => self.default_endpoint.as_ref(),
             DataFlow::Capture => self.capture_default.as_ref(),
         }
+    }
+
+    /// Whether a switch to `id`, a device of `flow`, has nothing left to do:
+    /// every role a switch changes already has it as that flow's default.
+    /// With no role configured, whether it is the multimedia default.
+    pub fn holds_roles(&self, flow: DataFlow, id: &EndpointId) -> bool {
+        let roles = self.switch_roles;
+        if roles.is_empty() {
+            return self.default_for(flow) == Some(id);
+        }
+        let defaults = match flow {
+            DataFlow::Render => &self.role_defaults,
+            DataFlow::Capture => &self.capture_role_defaults,
+        };
+        [
+            (roles.console, Role::Console),
+            (roles.multimedia, Role::Multimedia),
+            (roles.communications, Role::Communications),
+        ]
+        .into_iter()
+        .filter(|(selected, _)| *selected)
+        .all(|(_, role)| defaults.get(role) == Some(id))
     }
 
     /// Whether `id` is one of the recording devices present.
@@ -1148,6 +1175,7 @@ mod tests {
             known_endpoints: Arc::from(Vec::new()),
             default_endpoint: default.map(Arc::from),
             capture_default: None,
+            capture_role_defaults: RoleDefaults::default(),
             role_defaults: RoleDefaults::default(),
             role_sequence: 0,
             switch_roles: RoleSet::all(),
@@ -1226,6 +1254,31 @@ mod tests {
         );
         assert_eq!(target(&snap), Some("a"));
         assert!(!snap.is_present(&Arc::from("u")));
+    }
+
+    /// A device that is the multimedia default but not the communications
+    /// one still has a switch to make, for either flow.
+    #[test]
+    fn a_device_holds_the_roles_only_when_every_configured_role_is_on_it() {
+        let mut snap = snapshot(vec![endpoint("a", EndpointState::Active)], Some("a"));
+        snap.capture_endpoints = Arc::from(vec![microphone("m"), microphone("n")]);
+        let m: EndpointId = Arc::from("m");
+        snap.capture_default = Some(m.clone());
+        snap.capture_role_defaults
+            .set(Role::Console, Some(m.clone()));
+        snap.capture_role_defaults
+            .set(Role::Multimedia, Some(m.clone()));
+        snap.capture_role_defaults
+            .set(Role::Communications, Some(Arc::from("n")));
+        assert!(!snap.holds_roles(DataFlow::Capture, &m), "calls are on n");
+        snap.switch_roles.communications = false;
+        assert!(snap.holds_roles(DataFlow::Capture, &m));
+        snap.switch_roles = RoleSet::default();
+        assert!(
+            snap.holds_roles(DataFlow::Capture, &m),
+            "the multimedia default"
+        );
+        assert!(!snap.holds_roles(DataFlow::Capture, &Arc::from("n")));
     }
 
     /// Recording devices are a list of their own, with their own default,
