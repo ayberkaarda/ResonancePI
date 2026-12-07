@@ -64,6 +64,28 @@ icon.
 The screenshots above predate the current visual design and will be
 refreshed.
 
+## Device priority
+
+Settings › Device priority switches the default device for you. Keep a
+list of outputs and one of inputs (the **Output / Input** switch in the
+view's title bar), each with the device you want most first, and turn on
+"Switch outputs automatically" (or inputs). Whenever a listed device is
+plugged in, becomes available, or the default one goes away, the first
+connected device in the list becomes the default, and a toast says so.
+Both lists are off until you turn them on.
+
+- Add any device Resonance knows, connected or not; move rows with their
+  arrows (or Ctrl+Up / Ctrl+Down) and remove them with ×. An unplugged
+  device keeps its place, marked "Not connected".
+- A device you pick yourself — in Resonance, in Windows' sound settings or
+  in another app — stays the default until a listed device is plugged in
+  or removed; then the list applies again.
+- If something keeps moving the default back, the list stands aside for a
+  minute instead of fighting it, and says so.
+- When Resonance starts, each list that is on applies once.
+- The lists are settings, so they go into an export with settings. Device
+  priority needs switching, so it is not offered in profile-only mode.
+
 ## Back up and restore
 
 Settings › Profiles keeps the saved levels safe and tidy:
