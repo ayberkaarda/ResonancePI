@@ -1,11 +1,11 @@
-//! Per-application rules: the volume lock's loop limit, and what the reducer
-//! has to report about the rules it enforces.
+//! The rules' loop limits — the volume lock's and the device priority
+//! rule's — and what the reducer has to report about the rules it enforces.
 //!
 //! The reducer itself applies the rules (see [`crate::StateManager`]); this
 //! module holds the pieces that are about *how often* it may, so they can be
 //! read and tested on their own.
 
-use resonance_core::messages::{EndpointId, ProcessKey, SessionInstanceId};
+use resonance_core::messages::{DataFlow, EndpointId, ProcessKey, SessionInstanceId};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,16 @@ pub enum RuleNotice {
         instance: SessionInstanceId,
         cooldown: Duration,
     },
+    /// A priority rule asked for `endpoint` to become the default of its
+    /// flow.
+    PrioritySwitch {
+        flow: DataFlow,
+        endpoint: EndpointId,
+    },
+    /// The default of `flow` kept changing under a priority rule, which
+    /// stands aside for `cooldown` (or until its list is changed) rather than
+    /// fight whatever keeps changing it.
+    PriorityPaused { flow: DataFlow, cooldown: Duration },
 }
 
 /// What the guard allows for one drift of a locked level.
@@ -69,7 +79,8 @@ pub(crate) enum Reapply {
 
 /// Counts the re-applies of one rule over a sliding window: at most
 /// [`Limits::limit`] within any [`Limits::window`], however they fall against
-/// a clock tick. The volume lock keeps one per session ([`LOCK_LIMITS`]).
+/// a clock tick. The volume lock keeps one per session ([`LOCK_LIMITS`]); the
+/// device priority rule one per flow.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LoopGuard {
     /// When each re-apply still inside the window happened, oldest first.
@@ -108,6 +119,12 @@ impl LoopGuard {
         }
         self.recent.push_back(now);
         Reapply::Allowed
+    }
+
+    /// Forgets every count and any cooldown: the rule starts afresh.
+    pub(crate) fn reset(&mut self) {
+        self.recent.clear();
+        self.paused_until = None;
     }
 }
 

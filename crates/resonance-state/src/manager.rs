@@ -28,19 +28,22 @@
 //!   stale work is the core's decision; this module only produces the
 //!   information needed to make it.
 
+use crate::priority::{Cause, Decision, PriorityRule, PRIORITY_COOLDOWN};
 use crate::profile_transfer::{self, ImportError, ImportPreview, MergeMode};
 use crate::repository::{ProfileRepository, RepoError};
 use crate::rules::{LoopGuard, Reapply, RuleNotice, LOCK_COOLDOWN, LOCK_TOLERANCE};
 use crate::store::{
-    EndpointProfile, ProfileStore, SessionEntry, Settings, SCHEMA_VERSION, SEEN_SCHEMA_VERSION,
+    EndpointProfile, PriorityEntry, PriorityList, ProfileStore, SessionEntry, Settings,
+    SCHEMA_VERSION, SEEN_SCHEMA_VERSION,
 };
 use crossbeam_channel::Sender;
 use resonance_core::messages::{
     clamp_prune_days, has_stable_identity, AppRoute, AudioEvent, CoreCommand, DataFlow, EndpointId,
     EndpointState, EndpointView, HotkeyConfig, ImportMode, ImportOutcome, ImportProblem,
-    ImportSummary, ImportedSettings, ProcessKey, Role, RoleDefaults, SavedEntryView,
+    ImportSummary, ImportedSettings, PriorityDevice, PriorityEvent, PrioritySnapshot,
+    PriorityStatus, PriorityView, ProcessKey, Role, RoleDefaults, SavedEntryView,
     SessionInstanceId, SessionState, SessionView, ShortcutAction, Snapshot, UiCommand,
-    MAX_DOCUMENT_BYTES, PRUNE_DAYS_OFF,
+    MAX_DOCUMENT_BYTES, MAX_PRIORITY_DEVICES, PRUNE_DAYS_OFF,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -205,6 +208,17 @@ pub struct StateManager {
     /// have put settings into effect.
     imported_settings: Option<Arc<ImportedSettings>>,
     settings_sequence: u64,
+    /// The device priority rules as they run, one per flow (see
+    /// [`crate::priority`]); their lists are in the settings.
+    output_rule: PriorityRule,
+    input_rule: PriorityRule,
+    /// Whether the rules may act yet. Off until the wiring layer has seeded
+    /// the devices and defaults Windows reported at startup, so the seeding
+    /// itself is never mistaken for devices arriving one by one.
+    priority_armed: bool,
+    /// What a rule last did, and how many times one has.
+    priority_event: Option<PriorityEvent>,
+    priority_sequence: u64,
 }
 
 /// An import that waits for the changes made before it to be written.
@@ -334,6 +348,11 @@ impl StateManager {
             upgraded,
             imported_settings: None,
             settings_sequence: 0,
+            output_rule: PriorityRule::default(),
+            input_rule: PriorityRule::default(),
+            priority_armed: false,
+            priority_event: None,
+            priority_sequence: 0,
         };
         if changed {
             manager.mark_dirty();
@@ -559,6 +578,12 @@ impl StateManager {
             stored_devices,
             imported_settings: self.imported_settings.clone(),
             settings_sequence: self.settings_sequence,
+            priority: Arc::new(PrioritySnapshot {
+                outputs: self.priority_view(DataFlow::Render),
+                inputs: self.priority_view(DataFlow::Capture),
+                last_event: self.priority_event.clone(),
+                sequence: self.priority_sequence,
+            }),
             revision: self.revision,
         }
     }
@@ -576,26 +601,34 @@ impl StateManager {
     pub fn handle_audio_event_at(&mut self, event: AudioEvent, now: Instant) -> Vec<Dispatch> {
         match event {
             AudioEvent::DefaultEndpointChanged { flow, role, id } => {
-                self.on_default_endpoint_changed(flow, role, id)
+                self.on_default_endpoint_changed(flow, role, id, now)
             }
             // Recording devices are listed beside the playback ones; a
             // route only ever waits for a playback device, so asking for
-            // one here is harmless.
+            // one here is harmless. A device that arrives or leaves may
+            // change what a priority rule wants.
             AudioEvent::EndpointStateChanged { id, state, flow } => {
+                let before = self.present_devices();
                 self.on_endpoint_state_changed(id.clone(), state, flow);
-                self.route_waiting_for(&id)
+                let mut dispatches = self.route_waiting_for(&id);
+                dispatches.extend(self.on_devices_changed(before, now));
+                dispatches
             }
             AudioEvent::EndpointAdded {
                 id,
                 friendly_name,
                 flow,
             } => {
+                let before = self.present_devices();
                 self.on_endpoint_added(id.clone(), friendly_name, flow);
-                self.route_waiting_for(&id)
+                let mut dispatches = self.route_waiting_for(&id);
+                dispatches.extend(self.on_devices_changed(before, now));
+                dispatches
             }
             AudioEvent::EndpointRemoved(id) => {
+                let before = self.present_devices();
                 self.on_endpoint_removed(id);
-                Vec::new()
+                self.on_devices_changed(before, now)
             }
             AudioEvent::SessionCreated { endpoint, session } => {
                 let view = SessionView {
@@ -680,19 +713,33 @@ impl StateManager {
     /// physical switch performs exactly one restore. A recording device's
     /// change goes the same way on its own default (see
     /// [`StateManager::on_capture_default_changed`]).
+    ///
+    /// A role that actually moved is also news for the flow's priority rule
+    /// (see [`StateManager::on_priority_default`]).
     fn on_default_endpoint_changed(
         &mut self,
         flow: DataFlow,
         role: Role,
         id: Option<EndpointId>,
+        now: Instant,
     ) -> Vec<Dispatch> {
         if flow == DataFlow::Capture {
-            return self.on_capture_default_changed(role, id);
+            return self.on_capture_default_changed(role, id, now);
         }
-        if self.role_defaults.set(role, id.clone()) {
+        let moved = self.role_defaults.set(role, id.clone());
+        if moved {
             self.role_sequence += 1;
             self.revision += 1;
         }
+        let mut dispatches = self.restore_on_default(role, id.clone());
+        if moved {
+            dispatches.extend(self.on_priority_default(DataFlow::Render, role, id, now));
+        }
+        dispatches
+    }
+
+    /// The restore half of [`StateManager::on_default_endpoint_changed`].
+    fn restore_on_default(&mut self, role: Role, id: Option<EndpointId>) -> Vec<Dispatch> {
         if role != Role::Multimedia {
             return Vec::new();
         }
@@ -720,20 +767,28 @@ impl StateManager {
     /// (see `record_entry`), and the change does not start a new switch
     /// generation either. The device is remembered as a recording device,
     /// even when this news arrives before the device itself.
-    fn on_capture_default_changed(&mut self, role: Role, id: Option<EndpointId>) -> Vec<Dispatch> {
-        if self.capture_role_defaults.set(role, id.clone()) {
+    fn on_capture_default_changed(
+        &mut self,
+        role: Role,
+        id: Option<EndpointId>,
+        now: Instant,
+    ) -> Vec<Dispatch> {
+        let moved = self.capture_role_defaults.set(role, id.clone());
+        if moved {
             self.revision += 1;
         }
-        if role != Role::Multimedia || self.capture_default.as_deref() == id.as_deref() {
+        if role == Role::Multimedia && self.capture_default.as_deref() != id.as_deref() {
+            self.capture_default = id.clone();
+            self.revision += 1;
+            if let Some(id) = &id {
+                self.touch_endpoint_as(id, Some(DataFlow::Capture), SystemTime::now());
+                self.mark_dirty();
+            }
+        }
+        if !moved {
             return Vec::new();
         }
-        self.capture_default = id.clone();
-        self.revision += 1;
-        if let Some(id) = id {
-            self.touch_endpoint_as(&id, Some(DataFlow::Capture), SystemTime::now());
-            self.mark_dirty();
-        }
-        Vec::new()
+        self.on_priority_default(DataFlow::Capture, role, id, now)
     }
 
     /// Resyncs a device that just became the default and restores (or
@@ -937,6 +992,7 @@ impl StateManager {
     ) {
         self.correct_stored_flow(&id, flow);
         self.removed.remove(&id);
+        self.rename_priority_entry(&id, &friendly_name);
         self.live_endpoints.insert(
             id.clone(),
             EndpointView {
@@ -1095,13 +1151,22 @@ impl StateManager {
             {
                 Vec::new()
             }
-            UiCommand::SwitchEndpoint(id) => vec![Dispatch::new(
-                generation,
-                CoreCommand::SetDefaultEndpoint {
-                    id,
-                    roles: self.store.settings.switch_roles,
-                },
-            )],
+            // A switch asked for in Resonance is a choice made by hand: the
+            // flow's priority rule leaves it alone from now on, until a
+            // listed device arrives or leaves.
+            UiCommand::SwitchEndpoint(id) => {
+                if let Some(flow) = self.live_endpoints.get(&id).and_then(|view| view.flow) {
+                    self.rule_mut(flow).choose(id.clone());
+                    self.revision += 1;
+                }
+                vec![Dispatch::new(
+                    generation,
+                    CoreCommand::SetDefaultEndpoint {
+                        id,
+                        roles: self.store.settings.switch_roles,
+                    },
+                )]
+            }
             UiCommand::SetSessionVolume {
                 endpoint,
                 process,
@@ -1189,6 +1254,11 @@ impl StateManager {
                 self.mark_dirty();
                 Vec::new()
             }
+            UiCommand::SetDevicePriority {
+                flow,
+                enabled,
+                devices,
+            } => self.set_device_priority(flow, enabled, devices, Instant::now()),
             UiCommand::SetVolumeLock {
                 endpoint,
                 process,
@@ -1840,14 +1910,388 @@ impl StateManager {
         dispatches
     }
 
+    // -------------------------------------------------------- device priority
+
+    /// Lets the priority rules act, once the devices and defaults Windows
+    /// reported at startup are in. Starting counts as every connected device
+    /// arriving at once: each rule that is on makes the first connected
+    /// device of its list the default, if it is not already (ADR-0008).
+    pub fn start_priority_rules(&mut self, now: Instant) -> Vec<Dispatch> {
+        self.priority_armed = true;
+        let mut dispatches = Vec::new();
+        for flow in [DataFlow::Render, DataFlow::Capture] {
+            self.rule_mut(flow).devices_changed(now, true);
+            dispatches.extend(self.apply_priority(flow, now));
+        }
+        dispatches
+    }
+
+    fn rule(&self, flow: DataFlow) -> &PriorityRule {
+        match flow {
+            DataFlow::Render => &self.output_rule,
+            DataFlow::Capture => &self.input_rule,
+        }
+    }
+
+    fn rule_mut(&mut self, flow: DataFlow) -> &mut PriorityRule {
+        match flow {
+            DataFlow::Render => &mut self.output_rule,
+            DataFlow::Capture => &mut self.input_rule,
+        }
+    }
+
+    /// The connected, enabled devices of each flow: playback, then
+    /// recording.
+    fn present_devices(&self) -> [HashSet<EndpointId>; 2] {
+        [
+            self.present_for(DataFlow::Render),
+            self.present_for(DataFlow::Capture),
+        ]
+    }
+
+    fn present_for(&self, flow: DataFlow) -> HashSet<EndpointId> {
+        self.live_endpoints
+            .values()
+            .filter(|view| view.is_active_for(flow))
+            .map(|view| view.id.clone())
+            .collect()
+    }
+
+    /// The first connected device of `flow`'s list.
+    fn priority_target(&self, flow: DataFlow) -> Option<EndpointId> {
+        self.store
+            .settings
+            .device_priority
+            .list(flow)
+            .devices
+            .iter()
+            .find(|entry| {
+                self.live_endpoints
+                    .get(&entry.id)
+                    .is_some_and(|view| view.is_active_for(flow))
+            })
+            .map(|entry| entry.id.clone())
+    }
+
+    /// Whether `id` holds every role a switch changes, as Windows last
+    /// reported the defaults of `flow`.
+    fn holds_roles(&self, flow: DataFlow, id: &EndpointId) -> bool {
+        let roles = self.store.settings.switch_roles;
+        let defaults = match flow {
+            DataFlow::Render => &self.role_defaults,
+            DataFlow::Capture => &self.capture_role_defaults,
+        };
+        [
+            (roles.console, Role::Console),
+            (roles.multimedia, Role::Multimedia),
+            (roles.communications, Role::Communications),
+        ]
+        .into_iter()
+        .filter(|(selected, _)| *selected)
+        .all(|(_, role)| defaults.get(role) == Some(id))
+    }
+
+    /// What `flow`'s rule does now: asks for the first connected device of
+    /// its list, through the same command a switch from the panel sends,
+    /// unless that device already holds every role a switch changes, a
+    /// request for it is on its way, a choice made by hand holds the rule
+    /// back, or the rule stands aside after hitting its loop limit.
+    ///
+    /// Nothing while the rules are not started yet, while switching is
+    /// unavailable (built without it, or refused by Windows), while the rule
+    /// is off, and while no role is configured for a switch to change.
+    fn apply_priority(&mut self, flow: DataFlow, now: Instant) -> Vec<Dispatch> {
+        let roles = self.store.settings.switch_roles;
+        if !self.priority_armed
+            || !self.switching_available
+            || roles.is_empty()
+            || !self.store.settings.device_priority.list(flow).enabled
+        {
+            return Vec::new();
+        }
+        let target = self.priority_target(flow);
+        let held = target.as_ref().is_some_and(|id| self.holds_roles(flow, id));
+        match self.rule_mut(flow).decide(target.as_ref(), held, now) {
+            Decision::Nothing => Vec::new(),
+            Decision::Switch(id) => {
+                self.notices.push(RuleNotice::PrioritySwitch {
+                    flow,
+                    endpoint: id.clone(),
+                });
+                self.revision += 1;
+                vec![Dispatch::new(
+                    self.switch_generation,
+                    CoreCommand::SetDefaultEndpoint { id, roles },
+                )]
+            }
+            Decision::StandAside => {
+                self.notices.push(RuleNotice::PriorityPaused {
+                    flow,
+                    cooldown: PRIORITY_COOLDOWN,
+                });
+                self.record_priority_event(PriorityEvent::Paused { flow });
+                Vec::new()
+            }
+        }
+    }
+
+    /// Devices arrived or left, `before` being the connected devices of
+    /// each flow beforehand. For each flow whose connected devices changed,
+    /// the rule starts settling — a new default Windows reports in a moment
+    /// is its reaction, not a choice — and a choice made by hand is lifted
+    /// when a listed device is among them, or the chosen device left. Then
+    /// the rule applies.
+    fn on_devices_changed(
+        &mut self,
+        before: [HashSet<EndpointId>; 2],
+        now: Instant,
+    ) -> Vec<Dispatch> {
+        let mut dispatches = Vec::new();
+        let [render, capture] = before;
+        for (flow, before) in [(DataFlow::Render, render), (DataFlow::Capture, capture)] {
+            let after = self.present_for(flow);
+            if after == before {
+                continue;
+            }
+            let list = self.store.settings.device_priority.list(flow);
+            let choice = self.rule(flow).choice.as_ref();
+            let lifts_choice = before
+                .symmetric_difference(&after)
+                .any(|id| list.contains(id))
+                || choice.is_some_and(|choice| before.contains(choice) && !after.contains(choice));
+            self.rule_mut(flow).devices_changed(now, lifts_choice);
+            self.revision += 1;
+            dispatches.extend(self.apply_priority(flow, now));
+        }
+        dispatches
+    }
+
+    /// A role of `flow` moved to `id`. For a role a switch changes, the rule
+    /// learns who moved it: its own request (done once every role holds the
+    /// device, which is announced), Windows settling after a device change
+    /// (the rule applies again), or a choice (which holds the rule back).
+    fn on_priority_default(
+        &mut self,
+        flow: DataFlow,
+        role: Role,
+        id: Option<EndpointId>,
+        now: Instant,
+    ) -> Vec<Dispatch> {
+        let roles = self.store.settings.switch_roles;
+        let watched = match role {
+            Role::Console => roles.console,
+            Role::Multimedia => roles.multimedia,
+            Role::Communications => roles.communications,
+        };
+        // No default at all is the last device leaving, which the device
+        // change itself already handles.
+        let Some(id) = id.filter(|_| self.priority_armed && watched) else {
+            return Vec::new();
+        };
+        match self.rule(flow).cause(&id, now) {
+            Cause::Rule => {
+                if self.holds_roles(flow, &id) {
+                    self.rule_mut(flow).pending = None;
+                    let name = self.priority_name(&id);
+                    self.record_priority_event(PriorityEvent::Switched {
+                        flow,
+                        endpoint: id,
+                        name,
+                    });
+                }
+                Vec::new()
+            }
+            Cause::Choice => {
+                self.rule_mut(flow).choose(id);
+                self.revision += 1;
+                Vec::new()
+            }
+            Cause::System => self.apply_priority(flow, now),
+        }
+    }
+
+    fn record_priority_event(&mut self, event: PriorityEvent) {
+        self.priority_event = Some(event);
+        self.priority_sequence += 1;
+        self.revision += 1;
+    }
+
+    /// Stores `flow`'s rule: its switch and its devices, most wanted first.
+    /// A repeat, an id that names nothing, a device not known to be of
+    /// `flow` (one already listed stays, known or not) and anything past
+    /// [`MAX_PRIORITY_DEVICES`] are dropped. A new device that is connected
+    /// is remembered, so it can be named once it is unplugged.
+    ///
+    /// A change starts the rule afresh — a choice made by hand and the loop
+    /// limit are forgotten — and applies it at once. A change that changes
+    /// nothing does neither.
+    fn set_device_priority(
+        &mut self,
+        flow: DataFlow,
+        enabled: bool,
+        devices: Vec<EndpointId>,
+        now: Instant,
+    ) -> Vec<Dispatch> {
+        let current = self.store.settings.device_priority.list(flow).clone();
+        let mut seen = HashSet::new();
+        let devices: Vec<PriorityEntry> = devices
+            .into_iter()
+            .filter(|id| !id.trim().is_empty())
+            .filter(|id| current.contains(id) || self.known_flow(id) == Some(flow))
+            .filter(|id| seen.insert(id.clone()))
+            .take(MAX_PRIORITY_DEVICES)
+            .map(|id| {
+                let name = self.priority_name(&id).to_string();
+                PriorityEntry { id, name }
+            })
+            .collect();
+        let list = PriorityList { enabled, devices };
+        if list == current {
+            return Vec::new();
+        }
+        let wall = SystemTime::now();
+        for entry in &list.devices {
+            if !current.contains(&entry.id) && self.live_endpoints.contains_key(&entry.id) {
+                self.touch_endpoint_as(&entry.id, Some(flow), wall);
+            }
+        }
+        *self.store.settings.device_priority.list_mut(flow) = list;
+        self.mark_dirty();
+        self.revision += 1;
+        self.rule_mut(flow).restart();
+        self.apply_priority(flow, now)
+    }
+
+    /// The flow `id` is known to be: its own word while it is here, else
+    /// what the store remembers of it.
+    fn known_flow(&self, id: &EndpointId) -> Option<DataFlow> {
+        match self.live_endpoints.get(id) {
+            Some(view) => view.flow,
+            None => self.store.endpoints.get(id).map(|profile| profile.flow),
+        }
+    }
+
+    /// What to call a device in a priority list: its own name while it is
+    /// here, else the one the list stored, else the one the store
+    /// remembers, else its id.
+    fn priority_name(&self, id: &EndpointId) -> Arc<str> {
+        if let Some(view) = self.live_endpoints.get(id) {
+            return view.friendly_name.clone();
+        }
+        self.store
+            .settings
+            .device_priority
+            .outputs
+            .devices
+            .iter()
+            .chain(&self.store.settings.device_priority.inputs.devices)
+            .find(|entry| &entry.id == id && !entry.name.is_empty())
+            .map_or_else(
+                || self.known_friendly_name(id),
+                |entry| Arc::from(entry.name.as_str()),
+            )
+    }
+
+    /// A listed device arrived under a name the list does not have yet.
+    fn rename_priority_entry(&mut self, id: &EndpointId, name: &str) {
+        if name.is_empty() {
+            return;
+        }
+        let priority = &mut self.store.settings.device_priority;
+        let mut renamed = false;
+        for entry in priority
+            .outputs
+            .devices
+            .iter_mut()
+            .chain(priority.inputs.devices.iter_mut())
+            .filter(|entry| &entry.id == id && entry.name != name)
+        {
+            entry.name = name.to_owned();
+            renamed = true;
+        }
+        if renamed {
+            self.mark_dirty();
+        }
+    }
+
+    /// `flow`'s rule as the interface shows it.
+    fn priority_view(&self, flow: DataFlow) -> PriorityView {
+        let list = self.store.settings.device_priority.list(flow);
+        let present = |id: &EndpointId| {
+            self.live_endpoints
+                .get(id)
+                .is_some_and(|view| view.is_active_for(flow))
+        };
+        let devices = list
+            .devices
+            .iter()
+            .map(|entry| PriorityDevice {
+                id: entry.id.clone(),
+                name: self.priority_name(&entry.id),
+                present: present(&entry.id),
+            })
+            .collect();
+
+        let mut others: Vec<PriorityDevice> = self
+            .live_endpoints
+            .values()
+            .filter(|view| view.flow == Some(flow))
+            .map(|view| view.id.clone())
+            .chain(
+                self.store
+                    .endpoints
+                    .iter()
+                    .filter(|(id, profile)| {
+                        profile.flow == flow && !self.live_endpoints.contains_key(*id)
+                    })
+                    .map(|(id, _)| id.clone()),
+            )
+            .filter(|id| !list.contains(id))
+            .map(|id| PriorityDevice {
+                name: self.priority_name(&id),
+                present: present(&id),
+                id,
+            })
+            .collect();
+        others.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+
+        let rule = self.rule(flow);
+        let target = self.priority_target(flow);
+        let status = if !list.enabled {
+            PriorityStatus::Off
+        } else if list.devices.is_empty() {
+            PriorityStatus::Empty
+        } else if rule.stood_aside {
+            PriorityStatus::Paused
+        } else if let Some(choice) = rule
+            .choice
+            .clone()
+            .filter(|choice| Some(choice) != target.as_ref())
+        {
+            PriorityStatus::Manual(choice)
+        } else {
+            match target {
+                Some(target) => PriorityStatus::Following(target),
+                None => PriorityStatus::NoneConnected,
+            }
+        };
+        PriorityView {
+            enabled: list.enabled,
+            devices,
+            others,
+            status,
+        }
+    }
+
     // --------------------------------------------------------------- pruning
 
     /// Removes the saved entries not seen for `settings.prune_after_days`,
     /// by each entry's time (when its application was last seen on the
     /// device or its level last set); an entry whose time is unknown stays.
     /// A device left with no entry is forgotten as well once it has not been
-    /// seen for as long, unless it is present, the default or bound to a
-    /// shortcut (or the default input). `prune_after_days == 0` turns all of
+    /// seen for as long, unless it is present, the default, bound to a
+    /// shortcut, in a priority list (or the default input).
+    /// `prune_after_days == 0` turns all of
     /// it off. Returns the
     /// number of entries removed; a cleanup that removed anything is written
     /// at once.
@@ -1888,6 +2332,7 @@ impl StateManager {
                 || self.default_endpoint.as_ref() == Some(id)
                 || self.capture_default.as_ref() == Some(id)
                 || bound.contains(id)
+                || self.store.settings.device_priority.contains(id)
                 // A `last_seen` in the future (clock moved backwards) is
                 // treated as fresh rather than as an error.
                 || now
@@ -5464,5 +5909,719 @@ mod tests {
         );
         let m = StateManager::from_store(store);
         assert_eq!(m.export_profiles(true, now), Err(ImportProblem::TooLarge));
+    }
+
+    /// The device priority rules, driven through the reducer the way the
+    /// wiring layer drives it: audio events with the time they are handled
+    /// at, commands from the interface, and the start after seeding.
+    mod device_priority {
+        use super::*;
+        use crate::priority::{
+            PRIORITY_COOLDOWN, PRIORITY_PENDING, PRIORITY_SETTLE, PRIORITY_SWITCH_LIMIT,
+        };
+        use resonance_core::messages::RoleSet;
+
+        const DOCK: &str = "{dock}";
+        const USB: &str = "{usb-headset}";
+        const HEADSET_MIC: &str = "{headset-mic}";
+
+        fn ms(n: u64) -> Duration {
+            Duration::from_millis(n)
+        }
+
+        /// Every role of `flow` moved to `endpoint`, the way Windows reports
+        /// a switch: one event per role.
+        fn roles_to(flow: DataFlow, endpoint: &str) -> Vec<AudioEvent> {
+            [Role::Console, Role::Communications, Role::Multimedia]
+                .into_iter()
+                .map(|role| AudioEvent::DefaultEndpointChanged {
+                    flow,
+                    role,
+                    id: Some(id(endpoint)),
+                })
+                .collect()
+        }
+
+        fn feed(m: &mut StateManager, events: Vec<AudioEvent>, now: Instant) -> Vec<Dispatch> {
+            events
+                .into_iter()
+                .flat_map(|event| m.handle_audio_event_at(event, now))
+                .collect()
+        }
+
+        /// Every device the dispatches ask to make the default.
+        fn switches(dispatches: &[Dispatch]) -> Vec<String> {
+            dispatches
+                .iter()
+                .filter_map(|d| match &d.command {
+                    CoreCommand::SetDefaultEndpoint { id, .. } => Some(id.to_string()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn set(
+            m: &mut StateManager,
+            flow: DataFlow,
+            enabled: bool,
+            devices: &[&str],
+        ) -> Vec<Dispatch> {
+            m.handle_ui_command(UiCommand::SetDevicePriority {
+                flow,
+                enabled,
+                devices: devices.iter().map(|d| id(d)).collect(),
+            })
+        }
+
+        fn view(m: &StateManager, flow: DataFlow) -> PriorityView {
+            m.snapshot().priority.view(flow).clone()
+        }
+
+        fn listed(m: &StateManager, flow: DataFlow) -> Vec<(String, bool)> {
+            view(m, flow)
+                .devices
+                .iter()
+                .map(|device| (device.id.to_string(), device.present))
+                .collect()
+        }
+
+        /// Speakers and headphones present, the speakers the default for
+        /// every role, switching available, the rules started at `now`.
+        fn started(now: Instant) -> StateManager {
+            let mut m = manager();
+            m.set_switching_available(true);
+            feed(
+                &mut m,
+                vec![
+                    endpoint_added(SPEAKERS, "Speakers"),
+                    endpoint_added(HEADPHONES, "Headphones"),
+                ],
+                now,
+            );
+            feed(&mut m, roles_to(DataFlow::Render, SPEAKERS), now);
+            assert!(m.start_priority_rules(now).is_empty(), "both rules are off");
+            m
+        }
+
+        /// A USB headset that was listed while connected, then unplugged.
+        fn unplugged_usb(m: &mut StateManager, now: Instant) {
+            m.handle_audio_event_at(endpoint_added(USB, "USB Headset"), now);
+            set(m, DataFlow::Render, false, &[USB]);
+            m.handle_audio_event_at(AudioEvent::EndpointRemoved(id(USB)), now);
+        }
+
+        // ------------------------------------------------- ordering
+
+        #[test]
+        fn the_first_connected_device_of_the_list_is_made_the_default() {
+            let now = Instant::now();
+            let mut m = started(now);
+            m.handle_audio_event_at(endpoint_added(USB, "USB Headset"), now);
+            set(
+                &mut m,
+                DataFlow::Render,
+                false,
+                &[USB, HEADPHONES, SPEAKERS],
+            );
+            m.handle_audio_event_at(AudioEvent::EndpointRemoved(id(USB)), now);
+
+            // The USB headset comes first but is not connected.
+            let out = set(&mut m, DataFlow::Render, true, &[USB, HEADPHONES, SPEAKERS]);
+            assert_eq!(switches(&out), [HEADPHONES]);
+            let generation = m.current_switch_generation();
+            assert!(out.iter().all(|d| !d.is_stale(generation)));
+            match &out[0].command {
+                CoreCommand::SetDefaultEndpoint { roles, .. } => assert_eq!(*roles, RoleSet::all()),
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                listed(&m, DataFlow::Render),
+                [
+                    (USB.to_owned(), false),
+                    (HEADPHONES.to_owned(), true),
+                    (SPEAKERS.to_owned(), true),
+                ]
+            );
+            assert_eq!(
+                view(&m, DataFlow::Render).status,
+                PriorityStatus::Following(id(HEADPHONES))
+            );
+        }
+
+        #[test]
+        fn nothing_is_sent_when_the_first_device_already_is_the_default() {
+            let now = Instant::now();
+            let mut m = started(now);
+            assert!(set(&mut m, DataFlow::Render, true, &[SPEAKERS, HEADPHONES]).is_empty());
+            assert_eq!(
+                view(&m, DataFlow::Render).status,
+                PriorityStatus::Following(id(SPEAKERS))
+            );
+            // A device that arrives below it changes nothing either.
+            let out = m.handle_audio_event_at(endpoint_added(DOCK, "Dock"), now + ms(100));
+            assert!(switches(&out).is_empty());
+        }
+
+        /// The roles a switch changes are the ones checked: with all three
+        /// configured, a device that holds only the multimedia role is not
+        /// yet the default, and the rule asks for the rest.
+        #[test]
+        fn a_device_that_holds_only_some_roles_is_switched_for_the_rest() {
+            let now = Instant::now();
+            let mut m = started(now);
+            m.handle_audio_event_at(
+                AudioEvent::DefaultEndpointChanged {
+                    flow: DataFlow::Render,
+                    role: Role::Communications,
+                    id: Some(id(HEADPHONES)),
+                },
+                now,
+            );
+            let out = set(&mut m, DataFlow::Render, true, &[SPEAKERS]);
+            assert_eq!(switches(&out), [SPEAKERS]);
+        }
+
+        #[test]
+        fn a_rule_that_is_off_or_cannot_switch_sends_nothing() {
+            let now = Instant::now();
+            let mut m = started(now);
+            assert!(set(&mut m, DataFlow::Render, false, &[HEADPHONES]).is_empty());
+            let out = m.handle_audio_event_at(endpoint_added(USB, "USB"), now + ms(10));
+            assert!(switches(&out).is_empty());
+            assert_eq!(view(&m, DataFlow::Render).status, PriorityStatus::Off);
+
+            // Switching unavailable: the list is kept, nothing is sent.
+            let mut m = started(now);
+            m.set_switching_available(false);
+            assert!(set(&mut m, DataFlow::Render, true, &[HEADPHONES]).is_empty());
+            assert!(m.settings().device_priority.outputs.enabled);
+
+            // No role configured for a switch to change.
+            let mut store = ProfileStore::default();
+            store.settings.switch_roles = RoleSet::default();
+            let mut m = StateManager::from_store(store);
+            m.set_switching_available(true);
+            feed(&mut m, vec![endpoint_added(HEADPHONES, "Headphones")], now);
+            m.start_priority_rules(now);
+            assert!(set(&mut m, DataFlow::Render, true, &[HEADPHONES]).is_empty());
+        }
+
+        // ------------------------------------------- arriving, leaving
+
+        #[test]
+        fn a_preferred_device_that_arrives_becomes_the_default_once() {
+            let now = Instant::now();
+            let mut m = started(now);
+            unplugged_usb(&mut m, now);
+            assert!(set(&mut m, DataFlow::Render, true, &[USB, SPEAKERS]).is_empty());
+
+            let later = now + ms(20_000);
+            let out = m.handle_audio_event_at(endpoint_added(USB, "USB Headset"), later);
+            assert_eq!(switches(&out), [USB]);
+            // Windows confirms it, one role at a time; nothing more is sent
+            // and the switch is announced once.
+            let out = feed(&mut m, roles_to(DataFlow::Render, USB), later + ms(50));
+            assert!(switches(&out).is_empty());
+            let snapshot = m.snapshot();
+            assert_eq!(snapshot.priority.sequence, 1);
+            assert_eq!(
+                snapshot.priority.last_event,
+                Some(PriorityEvent::Switched {
+                    flow: DataFlow::Render,
+                    endpoint: id(USB),
+                    name: Arc::from("USB Headset"),
+                })
+            );
+            assert!(m.take_notices().contains(&RuleNotice::PrioritySwitch {
+                flow: DataFlow::Render,
+                endpoint: id(USB),
+            }));
+        }
+
+        #[test]
+        fn a_device_that_becomes_active_counts_as_arriving() {
+            let now = Instant::now();
+            let mut m = started(now);
+            set(&mut m, DataFlow::Render, true, &[HEADPHONES, SPEAKERS]);
+            feed(&mut m, roles_to(DataFlow::Render, HEADPHONES), now + ms(10));
+
+            let state = |state| AudioEvent::EndpointStateChanged {
+                id: id(HEADPHONES),
+                state,
+                flow: Some(DataFlow::Render),
+            };
+            let later = now + ms(20_000);
+            // Unplugged: the default goes with it, the next device follows.
+            let out = m.handle_audio_event_at(state(EndpointState::Unplugged), later);
+            assert_eq!(switches(&out), [SPEAKERS]);
+            assert_eq!(
+                listed(&m, DataFlow::Render)[0],
+                (HEADPHONES.to_owned(), false),
+                "an unplugged device stays in the list, shown as absent"
+            );
+            feed(&mut m, roles_to(DataFlow::Render, SPEAKERS), later + ms(10));
+
+            // Plugged back in: it comes first again.
+            let out = m.handle_audio_event_at(state(EndpointState::Active), later + ms(30_000));
+            assert_eq!(switches(&out), [HEADPHONES]);
+        }
+
+        /// Windows moves the default by itself when the default device
+        /// leaves; the rule asks for its own device at once and does not ask
+        /// twice when Windows' own pick is reported meanwhile.
+        #[test]
+        fn when_the_default_leaves_the_next_listed_device_follows() {
+            let now = Instant::now();
+            let mut m = started(now);
+            m.handle_audio_event_at(endpoint_added(USB, "USB"), now);
+            set(&mut m, DataFlow::Render, true, &[USB, HEADPHONES]);
+            feed(&mut m, roles_to(DataFlow::Render, USB), now + ms(10));
+
+            let later = now + ms(20_000);
+            let out = m.handle_audio_event_at(AudioEvent::EndpointRemoved(id(USB)), later);
+            assert_eq!(switches(&out), [HEADPHONES]);
+            let out = feed(
+                &mut m,
+                roles_to(DataFlow::Render, SPEAKERS),
+                later + ms(100),
+            );
+            assert!(switches(&out).is_empty(), "the request is on its way");
+            let out = feed(
+                &mut m,
+                roles_to(DataFlow::Render, HEADPHONES),
+                later + ms(200),
+            );
+            assert!(switches(&out).is_empty());
+            assert_eq!(m.snapshot().priority.sequence, 2);
+        }
+
+        /// Windows makes a newly connected device the default on its own;
+        /// within the settling window that is its reaction, not a choice,
+        /// and the rule puts its own device back.
+        #[test]
+        fn windows_moving_the_default_to_a_new_device_is_undone() {
+            let now = Instant::now();
+            let mut m = started(now);
+            set(&mut m, DataFlow::Render, true, &[SPEAKERS]);
+
+            let plugged = now + ms(20_000);
+            let out = m.handle_audio_event_at(endpoint_added(DOCK, "Dock"), plugged);
+            assert!(switches(&out).is_empty());
+            let out = feed(&mut m, roles_to(DataFlow::Render, DOCK), plugged + ms(800));
+            assert_eq!(switches(&out), [SPEAKERS]);
+            let out = feed(
+                &mut m,
+                roles_to(DataFlow::Render, SPEAKERS),
+                plugged + ms(900),
+            );
+            assert!(switches(&out).is_empty());
+        }
+
+        // ------------------------------------------------ choices
+
+        /// Outside a settling window a new default is a choice — the user in
+        /// Windows' settings, or another tool — and wins: the rule neither
+        /// undoes it nor fights it, until a listed device arrives or leaves.
+        #[test]
+        fn a_default_chosen_elsewhere_wins_until_a_listed_device_changes() {
+            let now = Instant::now();
+            let mut m = started(now);
+            unplugged_usb(&mut m, now);
+            set(&mut m, DataFlow::Render, true, &[SPEAKERS, USB]);
+
+            let later = now + PRIORITY_SETTLE + ms(1);
+            let out = feed(&mut m, roles_to(DataFlow::Render, HEADPHONES), later);
+            assert!(switches(&out).is_empty());
+            assert_eq!(
+                view(&m, DataFlow::Render).status,
+                PriorityStatus::Manual(id(HEADPHONES))
+            );
+
+            // A device that is not listed coming and going changes nothing,
+            // and neither does Windows reacting to it.
+            let dock = later + ms(1_000);
+            assert!(
+                switches(&m.handle_audio_event_at(endpoint_added(DOCK, "Dock"), dock)).is_empty()
+            );
+            assert!(switches(&feed(
+                &mut m,
+                roles_to(DataFlow::Render, DOCK),
+                dock + ms(10)
+            ))
+            .is_empty());
+            feed(
+                &mut m,
+                roles_to(DataFlow::Render, HEADPHONES),
+                dock + ms(20_000),
+            );
+
+            // A listed device arriving lifts the choice.
+            let usb = dock + ms(40_000);
+            let out = m.handle_audio_event_at(endpoint_added(USB, "USB"), usb);
+            assert_eq!(switches(&out), [SPEAKERS]);
+        }
+
+        /// A switch asked for in Resonance is a choice from the moment it is
+        /// asked, even while devices are settling.
+        #[test]
+        fn a_switch_from_the_panel_wins_even_while_devices_settle() {
+            let now = Instant::now();
+            let mut m = started(now);
+            set(&mut m, DataFlow::Render, true, &[SPEAKERS]);
+            let plugged = now + ms(20_000);
+            m.handle_audio_event_at(endpoint_added(DOCK, "Dock"), plugged);
+
+            let out = m.handle_ui_command(UiCommand::SwitchEndpoint(id(HEADPHONES)));
+            assert_eq!(switches(&out), [HEADPHONES]);
+            let out = feed(
+                &mut m,
+                roles_to(DataFlow::Render, HEADPHONES),
+                plugged + ms(300),
+            );
+            assert!(
+                switches(&out).is_empty(),
+                "the panel's choice is not undone"
+            );
+            assert_eq!(
+                view(&m, DataFlow::Render).status,
+                PriorityStatus::Manual(id(HEADPHONES))
+            );
+
+            // The chosen device leaving lifts the choice.
+            let out = m.handle_audio_event_at(
+                AudioEvent::EndpointRemoved(id(HEADPHONES)),
+                plugged + ms(60_000),
+            );
+            assert_eq!(switches(&out), [SPEAKERS]);
+        }
+
+        /// Choosing the device the list would pick anyway holds nothing back.
+        #[test]
+        fn choosing_the_first_device_by_hand_still_reads_as_following() {
+            let now = Instant::now();
+            let mut m = started(now);
+            set(&mut m, DataFlow::Render, true, &[SPEAKERS]);
+            m.handle_ui_command(UiCommand::SwitchEndpoint(id(SPEAKERS)));
+            assert_eq!(
+                view(&m, DataFlow::Render).status,
+                PriorityStatus::Following(id(SPEAKERS))
+            );
+        }
+
+        #[test]
+        fn changing_the_list_lifts_a_choice_and_applies_at_once() {
+            let now = Instant::now();
+            let mut m = started(now);
+            set(&mut m, DataFlow::Render, true, &[HEADPHONES]);
+            feed(&mut m, roles_to(DataFlow::Render, HEADPHONES), now + ms(10));
+            m.handle_ui_command(UiCommand::SwitchEndpoint(id(SPEAKERS)));
+            feed(&mut m, roles_to(DataFlow::Render, SPEAKERS), now + ms(20));
+
+            // The same list again changes nothing and lifts nothing.
+            assert!(set(&mut m, DataFlow::Render, true, &[HEADPHONES]).is_empty());
+            // A new order does both.
+            let out = set(&mut m, DataFlow::Render, true, &[HEADPHONES, SPEAKERS]);
+            assert_eq!(switches(&out), [HEADPHONES]);
+        }
+
+        // ------------------------------------------------ flapping
+
+        /// Something keeps moving the default away while a device's
+        /// connection keeps dropping: the rule switches at most its limit
+        /// within the window, then stands aside, says so once, and stays
+        /// aside through further device changes until the cooldown ends.
+        #[test]
+        fn the_rule_stands_aside_instead_of_fighting() {
+            let start = Instant::now();
+            let mut m = started(start);
+            set(&mut m, DataFlow::Render, true, &[HEADPHONES]);
+            feed(&mut m, roles_to(DataFlow::Render, HEADPHONES), start);
+            m.take_notices();
+
+            let mut asked = 0;
+            let mut at = start + ms(30_000);
+            for round in 0..6 {
+                // The dock drops in or out, and Windows moves the default to
+                // the speakers right after.
+                let event = if round % 2 == 0 {
+                    endpoint_added(DOCK, "Dock")
+                } else {
+                    AudioEvent::EndpointRemoved(id(DOCK))
+                };
+                m.handle_audio_event_at(event, at);
+                let out = feed(&mut m, roles_to(DataFlow::Render, SPEAKERS), at + ms(100));
+                asked += switches(&out).len();
+                feed(&mut m, roles_to(DataFlow::Render, HEADPHONES), at + ms(200));
+                at += PRIORITY_PENDING;
+            }
+            assert_eq!(asked, PRIORITY_SWITCH_LIMIT as usize);
+            assert_eq!(view(&m, DataFlow::Render).status, PriorityStatus::Paused);
+            let paused: Vec<RuleNotice> = m
+                .take_notices()
+                .into_iter()
+                .filter(|notice| matches!(notice, RuleNotice::PriorityPaused { .. }))
+                .collect();
+            assert_eq!(
+                paused,
+                [RuleNotice::PriorityPaused {
+                    flow: DataFlow::Render,
+                    cooldown: PRIORITY_COOLDOWN,
+                }]
+            );
+            assert_eq!(
+                m.snapshot().priority.last_event,
+                Some(PriorityEvent::Paused {
+                    flow: DataFlow::Render
+                })
+            );
+
+            // Once the cooldown is over, the next device change applies it.
+            let resumed = at + PRIORITY_COOLDOWN;
+            m.handle_audio_event_at(endpoint_added(USB, "USB"), resumed);
+            let out = feed(
+                &mut m,
+                roles_to(DataFlow::Render, SPEAKERS),
+                resumed + ms(100),
+            );
+            assert_eq!(switches(&out), [HEADPHONES]);
+        }
+
+        /// The rule's own switch, reported by Windows, never makes it switch
+        /// again, however many times Windows repeats a role.
+        #[test]
+        fn repeated_reports_of_the_rules_own_switch_send_nothing() {
+            let now = Instant::now();
+            let mut m = started(now);
+            let out = set(&mut m, DataFlow::Render, true, &[HEADPHONES]);
+            assert_eq!(switches(&out), [HEADPHONES]);
+            for repeat in 0..3 {
+                let out = feed(
+                    &mut m,
+                    roles_to(DataFlow::Render, HEADPHONES),
+                    now + ms(repeat),
+                );
+                assert!(switches(&out).is_empty());
+            }
+            assert_eq!(m.snapshot().priority.sequence, 1, "announced once");
+        }
+
+        // ------------------------------------------------ startup
+
+        /// Seeding the devices and defaults at startup is not devices
+        /// arriving: nothing happens until the rules are started, and then
+        /// each rule that is on applies once.
+        #[test]
+        fn the_rules_apply_once_when_started_and_not_while_seeding() {
+            let now = Instant::now();
+            let mut store = ProfileStore::default();
+            store.settings.device_priority.outputs = PriorityList {
+                enabled: true,
+                devices: vec![PriorityEntry {
+                    id: id(HEADPHONES),
+                    name: "Headphones".into(),
+                }],
+            };
+            let mut m = StateManager::from_store(store);
+            m.set_switching_available(true);
+            let seeded = feed(
+                &mut m,
+                vec![
+                    endpoint_added(SPEAKERS, "Speakers"),
+                    endpoint_added(HEADPHONES, "Headphones"),
+                ],
+                now,
+            );
+            let seeded_defaults = feed(&mut m, roles_to(DataFlow::Render, SPEAKERS), now);
+            assert!(switches(&seeded).is_empty() && switches(&seeded_defaults).is_empty());
+
+            let out = m.start_priority_rules(now);
+            assert_eq!(switches(&out), [HEADPHONES]);
+
+            // Windows then reports the defaults it already had: the rule's
+            // request stands, and nothing is sent twice.
+            let out = feed(&mut m, roles_to(DataFlow::Render, SPEAKERS), now + ms(10));
+            assert!(switches(&out).is_empty());
+            let out = feed(&mut m, roles_to(DataFlow::Render, HEADPHONES), now + ms(20));
+            assert!(switches(&out).is_empty());
+        }
+
+        // ------------------------------------------------ inputs
+
+        #[test]
+        fn the_input_rule_switches_the_default_input_on_its_own() {
+            let now = Instant::now();
+            let mut m = started(now);
+            feed(
+                &mut m,
+                vec![
+                    microphone_added(MICROPHONE, "Microphone"),
+                    microphone_added(HEADSET_MIC, "Headset Microphone"),
+                ],
+                now,
+            );
+            feed(&mut m, roles_to(DataFlow::Capture, MICROPHONE), now);
+
+            let out = set(&mut m, DataFlow::Capture, true, &[HEADSET_MIC, MICROPHONE]);
+            assert_eq!(switches(&out), [HEADSET_MIC]);
+            // Confirmed on the recording side; the outputs are untouched.
+            let out = feed(
+                &mut m,
+                roles_to(DataFlow::Capture, HEADSET_MIC),
+                now + ms(10),
+            );
+            assert!(switches(&out).is_empty());
+            assert_eq!(
+                m.snapshot().priority.last_event,
+                Some(PriorityEvent::Switched {
+                    flow: DataFlow::Capture,
+                    endpoint: id(HEADSET_MIC),
+                    name: Arc::from("Headset Microphone"),
+                })
+            );
+            assert_eq!(view(&m, DataFlow::Render).status, PriorityStatus::Off);
+            assert_eq!(m.default_endpoint().map(|d| &**d), Some(SPEAKERS));
+
+            // A playback device arriving is no news for the input rule.
+            let out = m.handle_audio_event_at(endpoint_added(USB, "USB"), now + ms(30_000));
+            assert!(switches(&out).is_empty());
+        }
+
+        // ------------------------------------------------ the list itself
+
+        /// What a list may hold: known devices of its own flow, each once,
+        /// up to the limit; a device already listed stays even when nothing
+        /// else is known of it (it came with an import).
+        #[test]
+        fn a_list_keeps_only_devices_of_its_own_flow_each_once() {
+            let now = Instant::now();
+            let mut m = started(now);
+            m.handle_audio_event_at(microphone_added(MICROPHONE, "Microphone"), now);
+            set(
+                &mut m,
+                DataFlow::Render,
+                false,
+                &[
+                    HEADPHONES,
+                    MICROPHONE,
+                    "{never-seen}",
+                    "",
+                    HEADPHONES,
+                    SPEAKERS,
+                ],
+            );
+            assert_eq!(
+                listed(&m, DataFlow::Render),
+                [(HEADPHONES.to_owned(), true), (SPEAKERS.to_owned(), true)]
+            );
+
+            let mut store = ProfileStore::default();
+            store.settings.device_priority.outputs.devices = vec![PriorityEntry {
+                id: id("{elsewhere}"),
+                name: "Studio Monitors".into(),
+            }];
+            let mut m = StateManager::from_store(store);
+            m.handle_audio_event_at(endpoint_added(SPEAKERS, "Speakers"), now);
+            set(&mut m, DataFlow::Render, false, &[SPEAKERS, "{elsewhere}"]);
+            let devices = view(&m, DataFlow::Render).devices;
+            assert_eq!(devices[1].id, id("{elsewhere}"));
+            assert_eq!(&*devices[1].name, "Studio Monitors");
+            assert!(!devices[1].present);
+
+            let many: Vec<String> = (0..MAX_PRIORITY_DEVICES + 4)
+                .map(|i| format!("{{device-{i}}}"))
+                .collect();
+            let mut m = started(now);
+            for device in &many {
+                m.handle_audio_event_at(endpoint_added(device, device), now);
+            }
+            let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+            set(&mut m, DataFlow::Render, false, &refs);
+            assert_eq!(
+                view(&m, DataFlow::Render).devices.len(),
+                MAX_PRIORITY_DEVICES
+            );
+        }
+
+        /// An unplugged device stays listed by its name, is offered no more
+        /// among the devices to add, and is never cleaned away.
+        #[test]
+        fn an_unplugged_listed_device_keeps_its_name_and_is_never_pruned() {
+            let now = Instant::now();
+            let mut m = started(now);
+            m.handle_audio_event_at(endpoint_added(USB, "USB Headset"), now);
+            assert!(view(&m, DataFlow::Render)
+                .others
+                .iter()
+                .any(|device| device.id == id(USB)));
+            set(&mut m, DataFlow::Render, false, &[USB]);
+            assert!(view(&m, DataFlow::Render)
+                .others
+                .iter()
+                .all(|device| device.id != id(USB)));
+            m.handle_audio_event_at(AudioEvent::EndpointRemoved(id(USB)), now);
+
+            let devices = view(&m, DataFlow::Render).devices;
+            assert_eq!(&*devices[0].name, "USB Headset");
+            assert!(!devices[0].present);
+
+            // Long after, a cleanup forgets idle devices but not this one.
+            m.store.settings.prune_after_days = 7;
+            m.prune(SystemTime::now() + Duration::from_secs(400 * SECONDS_PER_DAY));
+            assert!(m.store().endpoints.contains_key(&id(USB)));
+            assert_eq!(&*view(&m, DataFlow::Render).devices[0].name, "USB Headset");
+        }
+
+        /// A listed device that comes back under another name is listed
+        /// under it, and the list is written.
+        #[test]
+        fn a_listed_device_is_renamed_when_it_arrives_renamed() {
+            let now = Instant::now();
+            let mut m = started(now);
+            set(&mut m, DataFlow::Render, false, &[HEADPHONES]);
+            m.take_persist_request(Instant::now() + PERSIST_DEBOUNCE);
+            m.handle_audio_event_at(AudioEvent::EndpointRemoved(id(HEADPHONES)), now);
+            m.handle_audio_event_at(endpoint_added(HEADPHONES, "Headphones (Bluetooth)"), now);
+            assert_eq!(
+                m.settings().device_priority.outputs.devices[0].name,
+                "Headphones (Bluetooth)"
+            );
+            assert!(m.is_dirty());
+        }
+
+        #[test]
+        fn the_others_are_every_known_device_of_the_flow_by_name() {
+            let now = Instant::now();
+            let mut m = started(now);
+            m.handle_audio_event_at(microphone_added(MICROPHONE, "Microphone"), now);
+            let others: Vec<String> = view(&m, DataFlow::Render)
+                .others
+                .iter()
+                .map(|device| device.name.to_string())
+                .collect();
+            assert_eq!(others, ["Headphones", "Speakers"]);
+            let inputs: Vec<String> = view(&m, DataFlow::Capture)
+                .others
+                .iter()
+                .map(|device| device.name.to_string())
+                .collect();
+            assert_eq!(inputs, ["Microphone"]);
+        }
+
+        #[test]
+        fn a_list_change_is_stored_and_published() {
+            let now = Instant::now();
+            let mut m = started(now);
+            let before = m.revision();
+            set(&mut m, DataFlow::Render, false, &[SPEAKERS]);
+            assert!(m.is_dirty());
+            assert!(m.revision() > before);
+            assert_eq!(
+                m.settings().device_priority.outputs.devices[0],
+                PriorityEntry {
+                    id: id(SPEAKERS),
+                    name: "Speakers".into(),
+                }
+            );
+        }
     }
 }

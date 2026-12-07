@@ -604,6 +604,17 @@ pub enum UiCommand {
     SetAccent(Option<AccentId>),
     SetWidgetVisible(bool),
     SetWidgetPosition(f32, f32),
+    /// One flow's device priority rule: whether it is on, and the devices
+    /// it prefers, most wanted first. Replaces the flow's whole list; a
+    /// device of the other flow, one of unknown flow, a repeat and anything
+    /// past [`MAX_PRIORITY_DEVICES`] are dropped. A change starts the rule
+    /// afresh: a choice made by hand stops holding it back, and it applies
+    /// at once.
+    SetDevicePriority {
+        flow: DataFlow,
+        enabled: bool,
+        devices: Vec<EndpointId>,
+    },
     /// Remove saved entries not seen for this many days, now and from then
     /// on; zero turns the cleanup off. Other values are brought into
     /// [`PRUNE_DAYS_MIN`]`..=`[`PRUNE_DAYS_MAX`].
@@ -722,6 +733,81 @@ pub struct ImportOutcome {
 /// Most devices one priority list holds.
 pub const MAX_PRIORITY_DEVICES: usize = 32;
 
+/// A device in a priority list, or one that could be added to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriorityDevice {
+    pub id: EndpointId,
+    /// The name it has now, or the one it last had when it is not here.
+    pub name: Arc<str>,
+    /// Whether it is connected and enabled, so the rule can pick it.
+    pub present: bool,
+}
+
+/// What a priority rule is doing right now.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PriorityStatus {
+    /// The rule is off.
+    #[default]
+    Off,
+    /// The rule is on but lists no device.
+    Empty,
+    /// None of the listed devices is connected; Windows keeps its choice.
+    NoneConnected,
+    /// The first connected device in the list is the default, or is being
+    /// made the default.
+    Following(EndpointId),
+    /// A default chosen by hand holds until a listed device arrives or
+    /// leaves (or the chosen one leaves).
+    Manual(EndpointId),
+    /// The default kept changing, so the rule stands aside for a while.
+    Paused,
+}
+
+/// One flow's priority rule as the interface shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PriorityView {
+    pub enabled: bool,
+    /// The list, most wanted first; a device that is not connected stays.
+    pub devices: Vec<PriorityDevice>,
+    /// Every other device of the flow this machine knows, present or
+    /// remembered, by name: what can be added.
+    pub others: Vec<PriorityDevice>,
+    pub status: PriorityStatus,
+}
+
+/// Something a priority rule did that is worth telling the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PriorityEvent {
+    /// Windows confirmed the switch the rule asked for.
+    Switched {
+        flow: DataFlow,
+        endpoint: EndpointId,
+        name: Arc<str>,
+    },
+    /// The default kept changing; the rule stands aside for a while.
+    Paused { flow: DataFlow },
+}
+
+/// Both priority rules, and what they last did.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PrioritySnapshot {
+    pub outputs: PriorityView,
+    pub inputs: PriorityView,
+    pub last_event: Option<PriorityEvent>,
+    /// Moves each time a rule records a new `last_event`.
+    pub sequence: u64,
+}
+
+impl PrioritySnapshot {
+    /// The rule for `flow`.
+    pub fn view(&self, flow: DataFlow) -> &PriorityView {
+        match flow {
+            DataFlow::Render => &self.outputs,
+            DataFlow::Capture => &self.inputs,
+        }
+    }
+}
+
 /// One saved profile entry: the level an application gets on an endpoint.
 #[derive(Debug, Clone)]
 pub struct SavedEntryView {
@@ -805,6 +891,8 @@ pub struct Snapshot {
     /// Moves each time an import puts settings into effect; the interface
     /// applies `imported_settings` when it sees it move.
     pub settings_sequence: u64,
+    /// The device priority rules, for the settings and the toast.
+    pub priority: Arc<PrioritySnapshot>,
     pub revision: u64,
 }
 
@@ -1205,6 +1293,7 @@ mod tests {
             stored_devices: 0,
             imported_settings: None,
             settings_sequence: 0,
+            priority: Arc::default(),
             revision: 1,
         }
     }
