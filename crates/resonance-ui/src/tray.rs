@@ -29,19 +29,16 @@ use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, PostThreadMessageW, TranslateMessage, MSG, WM_APP, WM_QUIT,
+    DispatchMessageW, GetMessageW, PostThreadMessageW, TranslateMessage, MSG, WM_QUIT,
 };
 
 use crate::hotkey::{self, HotkeyControl};
 use crate::icon::tray_icon_rgba;
-use crate::theme::{Variant, WM_THEME_CHANGED};
+use crate::theme::Variant;
 use crate::{wake, SharedSettings, UiSignal, Waker};
 
 const OPEN_ITEM_ID: &str = "resonance.open-overlay";
 
-/// Asks the tray thread to check whether its icon needs redrawing for the
-/// taskbar's light or dark mode.
-const WM_TRAY_THEME: u32 = WM_APP + 1;
 const SHOW_WIDGET_ITEM_ID: &str = "resonance.show-widget";
 const AUTOSTART_ITEM_ID: &str = "resonance.autostart";
 const QUIT_ITEM_ID: &str = "resonance.quit";
@@ -55,8 +52,17 @@ struct LiveItems {
     autostart: CheckMenuItem,
 }
 
+/// The icon and what redrawing it needs. It belongs to the tray thread and
+/// lives in its thread-local storage, so the listener's window procedure,
+/// which runs on that thread, can redraw it.
+struct IconState {
+    tray: tray_icon::TrayIcon,
+    links: Links,
+}
+
 thread_local! {
     static LIVE_ITEMS: RefCell<Option<LiveItems>> = const { RefCell::new(None) };
+    static ICON: RefCell<Option<IconState>> = const { RefCell::new(None) };
     /// The dot and wave colours the icon was last drawn in.
     static ICON_INKS: Cell<Option<(egui::Color32, egui::Color32)>> = const { Cell::new(None) };
 }
@@ -168,39 +174,46 @@ pub(crate) fn spawn(
             // SAFETY: GetCurrentThreadId reads the calling thread's own id and
             // cannot fail or touch memory we own.
             let thread_id = unsafe { GetCurrentThreadId() };
+            let links = Links::new(&shared, &hotkey);
 
-            // Held for the lifetime of this thread; dropped when the pump ends,
-            // which is what removes the icon.
-            let tray = match build_icon(&shared, &hotkey) {
-                Ok(tray) => {
-                    if ready_tx.send(Ok(thread_id)).is_err() {
-                        return;
-                    }
-                    tray
-                }
+            // The listener comes first and is registered for theme changes
+            // before the icon is drawn and before readiness is reported: the
+            // icon is drawn from what is in effect now, and every change
+            // from then on reaches the listener.
+            let listener = theme_listener::create();
+            if let Some(listener) = &listener {
+                shared.appearance.watch(listener.window());
+            }
+
+            // Held for the lifetime of this thread; dropped when the pump
+            // ends, which is what removes the icon.
+            match build_icon(&shared, &hotkey) {
+                Ok(tray) => ICON.with(|icon| {
+                    *icon.borrow_mut() = Some(IconState {
+                        tray,
+                        links: links.clone(),
+                    });
+                }),
                 Err(err) => {
+                    release_listener(listener, &links);
                     let _ = ready_tx.send(Err(err));
                     return;
                 }
-            };
+            }
+            if ready_tx.send(Ok(thread_id)).is_err() {
+                release_listener(listener, &links);
+                return;
+            }
 
-            let links = Links::new(&shared, &hotkey);
             install_handlers(signal_tx, waker, links.clone());
-            // Told when the user picks another preset, accent or mode.
-            shared.appearance.watch(thread_id);
             // Only weak links outlive this point in the handlers; these are
             // the thread's own strong references, released when it ends.
             drop(hotkey);
             drop(shared);
 
-            let listener = theme_listener::create();
-            pump_messages(&tray, &links);
-            if let Some(listener) = listener {
-                theme_listener::destroy(listener);
-            }
-            if let Some(shared) = links.shared.upgrade() {
-                shared.appearance.unwatch(thread_id);
-            }
+            pump_messages();
+            release_listener(listener, &links);
+            ICON.with(|icon| icon.borrow_mut().take());
             LIVE_ITEMS.with(|items| items.borrow_mut().take());
         })
         .map_err(|e| e.to_string())?;
@@ -219,6 +232,17 @@ pub(crate) fn spawn(
             Err("the tray thread stopped before it was ready".to_owned())
         }
     }
+}
+
+/// Withdraws the listener from the theme watchers, then destroys it.
+fn release_listener(listener: Option<theme_listener::Listener>, links: &Links) {
+    let Some(listener) = listener else {
+        return;
+    };
+    if let Some(shared) = links.shared.upgrade() {
+        shared.appearance.unwatch(listener.window());
+    }
+    theme_listener::destroy(listener);
 }
 
 fn build_icon(
@@ -276,40 +300,63 @@ fn tray_icon((dot, waves): (egui::Color32, egui::Color32)) -> Result<Icon, Strin
 /// Redraws the icon if the colours it should be drawn in changed since it was
 /// last drawn: the taskbar switched mode, or the user picked another preset
 /// or accent.
-fn refresh_icon(tray: &tray_icon::TrayIcon, links: &Links) {
-    let Some(shared) = links.shared.upgrade() else {
-        return;
-    };
-    let inks = icon_inks(&shared);
-    if ICON_INKS.with(Cell::get) == Some(inks) {
-        return;
-    }
-    match tray_icon(inks).and_then(|icon| tray.set_icon(Some(icon)).map_err(|e| e.to_string())) {
-        Ok(()) => ICON_INKS.with(|cell| cell.set(Some(inks))),
-        Err(err) => tracing::warn!(error = %err, "could not redraw the tray icon"),
-    }
+///
+/// Returns `false` if the icon is busy — this was reached from inside a
+/// redraw already under way — so the caller can try again later.
+fn refresh_icon() -> bool {
+    ICON.with(|icon| {
+        let Ok(icon) = icon.try_borrow() else {
+            return false;
+        };
+        let Some(IconState { tray, links }) = icon.as_ref() else {
+            return true;
+        };
+        let Some(shared) = links.shared.upgrade() else {
+            return true;
+        };
+        let inks = icon_inks(&shared);
+        if ICON_INKS.with(Cell::get) == Some(inks) {
+            return true;
+        }
+        match tray_icon(inks).and_then(|icon| tray.set_icon(Some(icon)).map_err(|e| e.to_string()))
+        {
+            Ok(()) => ICON_INKS.with(|cell| cell.set(Some(inks))),
+            Err(err) => tracing::warn!(error = %err, "could not redraw the tray icon"),
+        }
+        true
+    })
 }
 
-/// A hidden window whose only job is to hear Windows' settings broadcasts on
-/// the tray thread, so the icon follows the taskbar's light/dark mode without
-/// depending on any other window of ours existing. It is never shown.
+/// A hidden window on the tray thread that redraws the icon. It hears
+/// Windows' settings broadcasts, so the icon follows the taskbar's
+/// light/dark mode without depending on any other window of ours existing,
+/// and it is the window [`crate::theme::Appearance`] posts to when the user
+/// picks another preset, accent or mode. Both arrive as window messages,
+/// which a modal loop (the tray menu being open) still dispatches. It is
+/// never shown.
 mod theme_listener {
     use windows::core::w;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, PostThreadMessageW, RegisterClassExW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, PostMessageW, RegisterClassExW,
         UnregisterClassW, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
-    use super::WM_TRAY_THEME;
+    use crate::theme::WM_THEME_CHANGED;
 
     const CLASS: windows::core::PCWSTR = w!("ResonanceTrayThemeListener");
 
     pub(super) struct Listener {
         instance: HINSTANCE,
         hwnd: HWND,
+    }
+
+    impl Listener {
+        /// The raw handle, as theme watchers are registered.
+        pub(super) fn window(&self) -> isize {
+            self.hwnd.0 as isize
+        }
     }
 
     /// Creates the window, or `None` if the system refuses; the icon then
@@ -375,22 +422,22 @@ mod theme_listener {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if msg == WM_SETTINGCHANGE {
-            // Handled from the pump, which holds the icon.
-            // SAFETY: Posting a parameterless message to this thread's own
-            // queue.
-            let _ = unsafe {
-                PostThreadMessageW(GetCurrentThreadId(), WM_TRAY_THEME, WPARAM(0), LPARAM(0))
-            };
+        if (msg == WM_SETTINGCHANGE || msg == WM_THEME_CHANGED) && !super::refresh_icon() {
+            // The icon is mid-redraw; look again once that has finished.
+            // SAFETY: Posting a parameterless message to this live window.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_THEME_CHANGED, WPARAM(0), LPARAM(0)) };
         }
-        // SAFETY: Every message is passed on unchanged, as received.
+        if msg == WM_THEME_CHANGED {
+            return LRESULT(0);
+        }
+        // SAFETY: Every other message is passed on unchanged, as received.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 }
 
-/// Standard message pump, with one thread message of our own. Runs until
-/// `WM_QUIT` arrives, which is what the handle's drop posts.
-fn pump_messages(tray: &tray_icon::TrayIcon, links: &Links) {
+/// Standard message pump. Runs until `WM_QUIT` arrives, which is what the
+/// handle's drop posts.
+fn pump_messages() {
     let mut msg = MSG::default();
     loop {
         // SAFETY: `msg` is a live, correctly aligned MSG for the duration of
@@ -402,12 +449,6 @@ fn pump_messages(tray: &tray_icon::TrayIcon, links: &Links) {
         // way this thread is done.
         if result.0 <= 0 {
             break;
-        }
-
-        // A thread message has no window to be dispatched to.
-        if msg.message == WM_TRAY_THEME || msg.message == WM_THEME_CHANGED {
-            refresh_icon(tray, links);
-            continue;
         }
 
         // SAFETY: `msg` was just filled in by a successful GetMessageW call and
@@ -529,6 +570,51 @@ mod tests {
         assert!(links.shared.upgrade().is_none());
         // And a late event is a no-op rather than a crash.
         sync_items(&links);
+    }
+
+    /// A theme change reaches the listener as a message addressed to its
+    /// window, which a modal menu loop still dispatches; a thread message
+    /// would be dropped there. Withdrawn, the window hears nothing more.
+    #[test]
+    fn a_theme_change_is_posted_to_the_listener_window() {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE};
+
+        use crate::theme::{AccentId, Appearance, ThemeId, WM_THEME_CHANGED};
+
+        let listener = theme_listener::create().expect("a hidden listener window");
+        let window = listener.window();
+        let hwnd = HWND(window as *mut core::ffi::c_void);
+        let appearance = Appearance::new(
+            resonance_core::messages::ThemeMode::Dark,
+            ThemeId::Violet,
+            None,
+        );
+        let posted = || {
+            let mut msg = MSG::default();
+            // SAFETY: `msg` is a live MSG; the filter names this thread's own
+            // window and the one message being checked for.
+            let found = unsafe {
+                PeekMessageW(
+                    &mut msg,
+                    Some(hwnd),
+                    WM_THEME_CHANGED,
+                    WM_THEME_CHANGED,
+                    PM_REMOVE,
+                )
+            };
+            found.as_bool().then_some(msg.hwnd)
+        };
+
+        appearance.watch(window);
+        appearance.set_accent(Some(AccentId::Mint));
+        assert_eq!(posted(), Some(hwnd));
+
+        appearance.unwatch(window);
+        appearance.set_theme(ThemeId::Forest);
+        assert_eq!(posted(), None);
+
+        theme_listener::destroy(listener);
     }
 
     #[test]
