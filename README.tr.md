@@ -57,6 +57,26 @@ ikonuna ve tepsi ikonuna anında uygulanır.
 Yukarıdaki ekran görüntüleri güncel görsel tasarımdan öncesine aittir ve
 yenilenecektir.
 
+## Yedekleme ve geri yükleme
+
+Ayarlar › Profiles kayıtlı seviyeleri güvende ve düzenli tutar:
+
+- **Export…** her kayıtlı seviyeyi, kilidi ve tercih edilen çıkışı bir JSON
+  dosyasına kaydeder (varsayılan ad `resonance-profiles-YYYY-MM-DD.json`);
+  "Include settings" kapalı değilse ayarlarınız da dosyaya girer.
+- **Import…** böyle bir dosyayı (ya da `profiles.json` kopyasını) açar ve
+  hiçbir şeyi değiştirmeden önce içeriğini gösterir: cihazlar, girdiler,
+  kaçının yeni olduğu ve kaçının kayıtlı birinin yerini alacağı. Kayıtlı
+  olanlara eklemek için **Merge**, yalnızca dosyadakileri tutmak için
+  **Replace** seçin; ayarların da alınıp alınmayacağını belirleyin. Sonuç
+  hemen kaydedilir.
+- **Remove entries not seen for** belirli bir gün sayısı (7 günden bir yıla
+  ya da hiçbir zaman; varsayılan 90) boyunca bir cihazda çalmamış
+  uygulamaların seviyelerini unutur. Resonance her başladığında çalışır;
+  **Clean up now** kaç girdinin silineceğini gösterdikten sonra hemen
+  çalıştırır. Şu an çalmayan kayıtlı bir seviye, uygulamasının en son ne
+  zaman görüldüğünü gösterir.
+
 Arayüz olmadan arka ucu incelemek için iki ek komut satırı modu daha
 vardır — `resonance-app --run` ve `resonance-app --dump-events` — ayrıntılar
 için `resonance-app --help` komutuna bakın; bunlar geliştirme araçlarıdır,
