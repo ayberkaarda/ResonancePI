@@ -50,16 +50,25 @@ use std::time::SystemTime;
 /// knew the latter; it is brought forward when it is loaded (see
 /// `StateManager::from_store`).
 ///
-/// 3: every device carries its flow (`EndpointProfile::flow`), since levels
-/// are saved for recording devices too. A store of version 2 or older only
-/// ever held playback devices, and its devices read as such.
+/// 3: recording devices are remembered too. Each device carries its flow
+/// (`EndpointProfile::flow`), and recording devices are written under a key
+/// of their own, `capture_endpoints`, which an older release does not know
+/// and drops rather than reading a microphone as an output. A store of
+/// version 2 or older only ever held playback devices, and its devices read
+/// as such.
 pub const SCHEMA_VERSION: u32 = 3;
 
 /// The first schema version whose entry times mean "last seen".
 pub const SEEN_SCHEMA_VERSION: u32 = 2;
 
 /// Authoritative on-disk state, persisted as a whole on every write.
+///
+/// In memory every device is in `endpoints`, tagged with its flow. On disk
+/// the playback devices stay under `endpoints`, where every release has
+/// read them, and the recording devices go under `capture_endpoints` (see
+/// [`StoreFile`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StoreFile", into = "StoreFile")]
 pub struct ProfileStore {
     /// Schema version; migrations are keyed off this. Current:
     /// [`SCHEMA_VERSION`].
@@ -73,6 +82,60 @@ pub struct ProfileStore {
     /// it plays. Keyed like the session entries; a `pid:` key is never kept.
     #[serde(default, deserialize_with = "lenient::apps")]
     pub apps: HashMap<ProcessKey, AppRules>,
+}
+
+/// The shape a [`ProfileStore`] is written in.
+#[derive(Serialize, Deserialize)]
+struct StoreFile {
+    schema_version: u32,
+    /// Playback devices. One stored here keeps the flow it says it has (a
+    /// document without flows holds playback devices only).
+    endpoints: HashMap<EndpointId, EndpointProfile>,
+    /// Recording devices, each read as one whatever it says. Absent from
+    /// documents written before recording devices, and when there are none;
+    /// anything but an object of devices reads as none.
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        deserialize_with = "lenient::devices"
+    )]
+    capture_endpoints: HashMap<EndpointId, EndpointProfile>,
+    #[serde(default, deserialize_with = "lenient::settings")]
+    settings: Settings,
+    #[serde(default, deserialize_with = "lenient::apps")]
+    apps: HashMap<ProcessKey, AppRules>,
+}
+
+impl From<StoreFile> for ProfileStore {
+    fn from(file: StoreFile) -> Self {
+        let mut endpoints = file.endpoints;
+        for (id, mut profile) in file.capture_endpoints {
+            profile.flow = DataFlow::Capture;
+            endpoints.insert(id, profile);
+        }
+        Self {
+            schema_version: file.schema_version,
+            endpoints,
+            settings: file.settings,
+            apps: file.apps,
+        }
+    }
+}
+
+impl From<ProfileStore> for StoreFile {
+    fn from(store: ProfileStore) -> Self {
+        let (capture_endpoints, endpoints) = store
+            .endpoints
+            .into_iter()
+            .partition(|(_, profile)| profile.flow == DataFlow::Capture);
+        Self {
+            schema_version: store.schema_version,
+            endpoints,
+            capture_endpoints,
+            settings: store.settings,
+            apps: store.apps,
+        }
+    }
 }
 
 impl Default for ProfileStore {
@@ -113,11 +176,11 @@ impl AppRules {
 /// What is remembered of one device: its name, when it was last seen, and
 /// the level of each application on it.
 ///
-/// The map key is the endpoint id, and Windows gives a playback device and
-/// a recording device different ids even when they are one physical headset,
-/// so an application's level on its microphone and its level on its output
-/// are two entries that never touch. `flow` records which of the two the
-/// device is, so a device that is not present can still be told apart.
+/// The map key is the endpoint id; Windows gives a playback device and a
+/// recording device different ids even when they are one physical headset.
+/// `flow` records which of the two the device is, so a device that is not
+/// present can still be told apart. A recording device never holds a level:
+/// Windows ties a capture session's level to the device's own (ADR-0007).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EndpointProfile {
     /// Display only; the endpoint id is the map key.
@@ -746,6 +809,25 @@ mod lenient {
         read(d, super::accent_override::deserialize, || None)
     }
 
+    /// A map of devices; anything but an object reads as none, and a device
+    /// that cannot be read is dropped on its own.
+    pub fn devices<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<HashMap<EndpointId, super::EndpointProfile>, D::Error> {
+        let read_map = |value: Value| -> Result<_, serde_json::Error> {
+            let entries = HashMap::<EndpointId, Value>::deserialize(value)?;
+            Ok(entries
+                .into_iter()
+                .filter_map(|(id, device)| {
+                    super::EndpointProfile::deserialize(device)
+                        .ok()
+                        .map(|device| (id, device))
+                })
+                .collect())
+        };
+        read(d, read_map, HashMap::new)
+    }
+
     /// A device's flow: `"capture"` is a recording device; anything else,
     /// a value of the wrong type included, reads as playback, which is what
     /// every device stored before the flow existed was.
@@ -868,6 +950,71 @@ mod tests {
             assert_eq!(decoded.flow, read, "flow {stored:?}");
             assert_eq!(decoded.sessions.len(), 1, "flow {stored:?}: entry kept");
         }
+    }
+
+    /// Recording devices are written under a key of their own, so a release
+    /// that does not know them never reads a microphone as an output: it
+    /// sees only `endpoints`, which holds playback devices alone. Read back,
+    /// each device has its flow again, whatever the capture map says.
+    #[test]
+    fn recording_devices_are_written_where_an_older_release_cannot_misread_them() {
+        let device = |name: &str, flow| EndpointProfile {
+            friendly_name: name.to_string(),
+            flow,
+            last_seen: SystemTime::UNIX_EPOCH,
+            sessions: HashMap::new(),
+        };
+        let mut store = ProfileStore::default();
+        store.endpoints.insert(
+            EndpointId::from("speakers"),
+            device("Speakers", DataFlow::Render),
+        );
+        store.endpoints.insert(
+            EndpointId::from("mic"),
+            device("Microphone", DataFlow::Capture),
+        );
+
+        let written = serde_json::to_value(&store).expect("serialize");
+        let outputs = written["endpoints"].as_object().unwrap();
+        assert_eq!(outputs.keys().collect::<Vec<_>>(), ["speakers"]);
+        assert_eq!(written["capture_endpoints"]["mic"]["flow"], "capture");
+
+        // What the release before recording devices reads of it.
+        #[derive(Deserialize)]
+        struct OlderRelease {
+            endpoints: HashMap<EndpointId, serde_json::Value>,
+        }
+        let older: OlderRelease = serde_json::from_value(written.clone()).unwrap();
+        assert!(!older.endpoints.contains_key("mic"));
+
+        let reread: ProfileStore = serde_json::from_value(written).expect("reread");
+        assert_eq!(reread, store);
+
+        // A capture map that says otherwise of its devices, or is not a map.
+        let tagged: ProfileStore = serde_json::from_str(
+            r#"{ "schema_version": 3, "endpoints": {},
+                 "capture_endpoints": { "mic": { "friendly_name": "Mic", "flow": "render",
+                    "last_seen": { "secs": 1, "nanos": 0 }, "sessions": {} },
+                    "broken": 4 } }"#,
+        )
+        .expect("deserialize");
+        assert_eq!(
+            tagged.endpoints[&EndpointId::from("mic")].flow,
+            DataFlow::Capture
+        );
+        assert_eq!(tagged.endpoints.len(), 1, "an unreadable device is dropped");
+        for bad in ["null", "3", "[]", r#""x""#] {
+            let json = format!(
+                r#"{{ "schema_version": 3, "endpoints": {{}}, "capture_endpoints": {bad} }}"#
+            );
+            let store: ProfileStore = serde_json::from_str(&json)
+                .unwrap_or_else(|err| panic!("capture_endpoints = {bad}: {err}"));
+            assert!(store.endpoints.is_empty());
+        }
+
+        // Without recording devices the key is not written at all.
+        let plain = serde_json::to_value(ProfileStore::default()).unwrap();
+        assert!(plain.get("capture_endpoints").is_none());
     }
 
     #[test]
