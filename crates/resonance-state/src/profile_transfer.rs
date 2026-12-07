@@ -4,7 +4,7 @@ use crate::store::{AppRules, EndpointProfile, ProfileStore, Settings, SCHEMA_VER
 use resonance_core::messages::{DataFlow, EndpointId, ProcessKey, MAX_DOCUMENT_BYTES};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -131,10 +131,10 @@ pub fn parse_import(text: &str) -> Result<ProfileStore, ImportError> {
         if root.get("format").and_then(Value::as_str) != Some(EXPORT_FORMAT) {
             return Err(ImportError::WrongFormat);
         }
-        let version = root
-            .get("version")
-            .and_then(read_u32)
-            .ok_or(ImportError::WrongFormat)?;
+        let version = match root.get("version") {
+            None | Some(Value::Null) => return Err(ImportError::WrongFormat),
+            Some(version) => read_version(version)?,
+        };
         if version != EXPORT_VERSION {
             return Err(ImportError::UnsupportedVersion(version));
         }
@@ -144,11 +144,13 @@ pub fn parse_import(text: &str) -> Result<ProfileStore, ImportError> {
     } else {
         root
     };
-    if let Some(schema) = document
-        .get("schema_version")
-        .and_then(read_u32)
-        .filter(|schema| *schema > SCHEMA_VERSION)
-    {
+    // A schema this build cannot place (a newer one, or a number it cannot
+    // read at all) is refused, never taken as absent.
+    let schema = match document.get("schema_version") {
+        None | Some(Value::Null) => None,
+        Some(schema) => Some(read_version(schema)?),
+    };
+    if let Some(schema) = schema.filter(|schema| *schema > SCHEMA_VERSION) {
         return Err(ImportError::UnsupportedVersion(schema));
     }
 
@@ -174,8 +176,7 @@ pub fn parse_import(text: &str) -> Result<ProfileStore, ImportError> {
                 .collect()
         });
     let schema_version = if settings.is_some() {
-        let version = document.get("schema_version").and_then(read_u32);
-        persisted_schema_version(version.unwrap_or(WITHOUT_SETTINGS))
+        persisted_schema_version(schema.unwrap_or(WITHOUT_SETTINGS))
     } else {
         WITHOUT_SETTINGS
     };
@@ -192,6 +193,14 @@ pub fn parse_import(text: &str) -> Result<ProfileStore, ImportError> {
         return Err(ImportError::Empty);
     }
     Ok(store)
+}
+
+/// Whether an import, once applied, brings anything: a saved level on a
+/// playback device, an application rule, or settings. A file whose only
+/// levels belong to recording devices brings nothing, and a Replace with
+/// it would only erase the levels saved here.
+pub fn brings_content(preview: &ImportPreview, imported: &ProfileStore) -> bool {
+    preview.entries > 0 || !imported.apps.is_empty() || preview.has_settings
 }
 
 /// Whether a store holds anything an import can use: a saved entry of a
@@ -246,12 +255,15 @@ fn check_limits(document: &Map<String, Value>) -> Result<(), ImportError> {
 /// it can be imported again. Device shortcuts count only when the settings
 /// are exported with it.
 pub fn fits_import_limits(store: &ProfileStore, with_settings: bool) -> bool {
-    let entries: usize = store
-        .endpoints
-        .values()
-        .map(|profile| profile.sessions.len())
-        .sum();
-    store.endpoints.len() <= MAX_IMPORT_ENDPOINTS
+    // Only what an export carries counts: the playback devices.
+    let exported = || {
+        store
+            .endpoints
+            .values()
+            .filter(|profile| profile.flow == DataFlow::Render)
+    };
+    let entries: usize = exported().map(|profile| profile.sessions.len()).sum();
+    exported().count() <= MAX_IMPORT_ENDPOINTS
         && entries <= MAX_IMPORT_ENTRIES
         && store.apps.len() <= MAX_IMPORT_APPS
         && (!with_settings || store.settings.device_hotkeys.len() <= MAX_IMPORT_ENDPOINTS)
@@ -268,6 +280,17 @@ fn persisted_schema_version(schema_version: u32) -> u32 {
 fn read_u32(value: &Value) -> Option<u32> {
     u32::try_from(value.as_u64()?).ok()
 }
+
+/// A version or schema number that is present. One that is not a whole
+/// number this build can hold is refused as a version it does not know
+/// ([`UNREADABLE_VERSION`]).
+fn read_version(value: &Value) -> Result<u32, ImportError> {
+    read_u32(value).ok_or(ImportError::UnsupportedVersion(UNREADABLE_VERSION))
+}
+
+/// What [`ImportError::UnsupportedVersion`] carries for a version number
+/// that cannot be read.
+pub const UNREADABLE_VERSION: u32 = u32::MAX;
 
 // Fill fields required by the store's deserializer while keeping valid
 // siblings. An endpoint that is not an object is skipped. Every device read
@@ -348,7 +371,28 @@ pub fn apply_import(
     mode: MergeMode,
     import_settings: bool,
 ) -> (ProfileStore, ImportPreview) {
+    apply_import_with(current, imported, mode, import_settings, &HashSet::new())
+}
+
+/// [`apply_import`], also told which devices are recording devices on this
+/// machine (`recording`: present ones, and ones whose flow is not known
+/// yet). Neither they nor the recording devices the store remembers get a
+/// level from the file, and none is ever stored as a playback device.
+pub fn apply_import_with(
+    current: &ProfileStore,
+    imported: &ProfileStore,
+    mode: MergeMode,
+    import_settings: bool,
+    recording: &HashSet<EndpointId>,
+) -> (ProfileStore, ImportPreview) {
     let has_settings = imported.schema_version != WITHOUT_SETTINGS;
+    let is_recording = |id: &EndpointId| {
+        recording.contains(id)
+            || current
+                .endpoints
+                .get(id)
+                .is_some_and(|profile| profile.flow == DataFlow::Capture)
+    };
     let mut result = ProfileStore {
         schema_version: persisted_schema_version(current.schema_version),
         // A Replace keeps the recording devices remembered here: a file
@@ -370,7 +414,11 @@ pub fn apply_import(
         apps: import_apps(&current.apps, &imported.apps, mode),
     };
     let mut preview = ImportPreview {
-        endpoints: imported.endpoints.len(),
+        endpoints: imported
+            .endpoints
+            .keys()
+            .filter(|id| !is_recording(id))
+            .count(),
         entries: 0,
         has_settings,
         new_entries: 0,
@@ -378,6 +426,10 @@ pub fn apply_import(
     };
 
     for (id, source) in &imported.endpoints {
+        // A recording device keeps no saved level, and keeps its flow.
+        if is_recording(id) {
+            continue;
+        }
         let existing = current.endpoints.get(id);
         let target = result
             .endpoints
@@ -388,10 +440,6 @@ pub fn apply_import(
                 last_seen: source.last_seen,
                 sessions: HashMap::new(),
             });
-        // A device this machine knows as a microphone keeps no saved level.
-        if target.flow == DataFlow::Capture {
-            continue;
-        }
         for (process, entry) in source
             .sessions
             .iter()
@@ -587,7 +635,6 @@ mod tests {
     fn skips_damaged_records_and_keeps_valid_siblings() {
         let imported = parse_import(
             r#"{
-                "schema_version": false,
                 "settings": { "overlay_opacity": "bad", "autostart": true },
                 "endpoints": {
                     "speakers": {
@@ -1097,6 +1144,90 @@ mod tests {
         let current =
             format!(r#"{{"schema_version":{SCHEMA_VERSION},"settings":{{"autostart":true}}}}"#);
         assert!(parse_import(&current).is_ok());
+    }
+
+    /// A version or schema that is there but cannot be read (a fraction, a
+    /// sign, a number past what a version can be, text, a flag) is a
+    /// version this build does not know, never one that is absent: a
+    /// Replace with whatever else could be read would erase the levels here.
+    #[test]
+    fn an_unreadable_version_or_schema_is_refused() {
+        let unreadable = Err(ImportError::UnsupportedVersion(UNREADABLE_VERSION));
+        for bad in ["4294967296", "-1", "2.5", r#""3""#, "false", "[]", "{}"] {
+            let bare = format!(
+                r#"{{"schema_version":{bad},"settings":{{"autostart":true}},"endpoints":{{}}}}"#
+            );
+            assert_eq!(parse_import(&bare), unreadable, "schema {bad}");
+            let export = format!(
+                r#"{{"format":"resonance-profiles","version":{bad},"store":{{"settings":{{}}}}}}"#
+            );
+            assert_eq!(parse_import(&export), unreadable, "version {bad}");
+        }
+        // Absent or null is no version at all: a bare backup still reads.
+        for absent in ["", r#""schema_version":null,"#] {
+            let bare = format!(r#"{{{absent}"settings":{{"autostart":true}}}}"#);
+            assert!(parse_import(&bare).is_ok(), "{bare}");
+        }
+        assert_eq!(
+            parse_import(r#"{"format":"resonance-profiles","version":null,"store":{}}"#),
+            Err(ImportError::WrongFormat)
+        );
+    }
+
+    /// The export limits count what an export carries: a remembered
+    /// microphone does not push a full set of outputs over them.
+    #[test]
+    fn microphones_do_not_count_against_the_export_limits() {
+        let mut store = ProfileStore::default();
+        for i in 0..MAX_IMPORT_ENDPOINTS {
+            store
+                .endpoints
+                .insert(EndpointId::from(format!("out{i}")), endpoint(&[]));
+        }
+        assert!(fits_import_limits(&store, false));
+        let mut microphone = endpoint(&[]);
+        microphone.flow = DataFlow::Capture;
+        store
+            .endpoints
+            .insert(EndpointId::from("microphone"), microphone);
+        assert!(fits_import_limits(&store, false));
+        store
+            .endpoints
+            .insert(EndpointId::from("one-more"), endpoint(&[]));
+        assert!(!fits_import_limits(&store, false));
+    }
+
+    /// A device this machine knows only live as a recording device (no
+    /// profile here yet) gets no level from a file and is not stored as an
+    /// output; the levels of other devices still are.
+    #[test]
+    fn a_live_microphone_gets_no_level_from_an_import() {
+        let imported = parse_import(
+            r#"{"endpoints":{"mic":{"sessions":{"obs64.exe":{"volume":0.2}}},"speakers":{"sessions":{"b.exe":{"volume":0.6}}}}}"#,
+        )
+        .unwrap();
+        let recording: HashSet<EndpointId> = [EndpointId::from("mic")].into_iter().collect();
+        for mode in [MergeMode::Merge, MergeMode::Replace] {
+            let (result, preview) =
+                apply_import_with(&sample_store(), &imported, mode, false, &recording);
+            assert!(!result.endpoints.contains_key("mic"), "{mode:?}");
+            assert_eq!(preview.endpoints, 1, "{mode:?}");
+            assert_eq!(preview.entries, 1, "{mode:?}");
+            assert!(brings_content(&preview, &imported));
+        }
+
+        // A file whose only level is a microphone's brings nothing.
+        let only_mic =
+            parse_import(r#"{"endpoints":{"mic":{"sessions":{"obs64.exe":{"volume":0.2}}}}}"#)
+                .unwrap();
+        let (_, preview) = apply_import_with(
+            &sample_store(),
+            &only_mic,
+            MergeMode::Replace,
+            false,
+            &recording,
+        );
+        assert!(!brings_content(&preview, &only_mic));
     }
 
     /// A Replace keeps the microphones remembered here, and no import puts
