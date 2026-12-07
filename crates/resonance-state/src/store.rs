@@ -21,8 +21,10 @@
 //!   without deriving `Serialize`/`Deserialize`, so [`hotkey_config`] encodes
 //!   it as its five public fields, the same way [`role_set`] does for
 //!   `RoleSet`.
+//! - `ThemeMode` (`Settings::theme_mode`): likewise defined in
+//!   `resonance-core`, so [`theme_mode`] encodes it as a lower-case string.
 
-use resonance_core::messages::{EndpointId, HotkeyConfig, ProcessKey, RoleSet};
+use resonance_core::messages::{EndpointId, HotkeyConfig, ProcessKey, RoleSet, ThemeMode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::SystemTime;
@@ -100,6 +102,11 @@ pub struct Settings {
     /// `None`, which is the product default here.
     #[serde(default)]
     pub widget_position: Option<(f32, f32)>,
+    /// Light, dark, or following Windows (default). `ThemeMode::default()` is
+    /// already the product default, so a bare `#[serde(default)]` is correct
+    /// here: a document written before this key existed follows the system.
+    #[serde(default, with = "theme_mode")]
+    pub theme_mode: ThemeMode,
 }
 
 /// Matches `Settings::default()`. `RoleSet` derives `Default`, but that
@@ -140,6 +147,7 @@ impl Default for Settings {
             hotkey: HotkeyConfig::default(),
             widget_visible: true,
             widget_position: None,
+            theme_mode: ThemeMode::System,
         }
     }
 }
@@ -264,6 +272,40 @@ mod hotkey_config {
             shift: shadow.shift,
             win: shadow.win,
             key: shadow.key,
+        })
+    }
+}
+
+/// `ThemeMode` <-> a lower-case string for serde.
+///
+/// An unrecognised value — one written by a later build that added a mode
+/// this one does not know — falls back to following the system rather than
+/// failing the document: a colour preference is never worth rejecting the
+/// saved profiles it is stored next to.
+mod theme_mode {
+    use resonance_core::messages::ThemeMode;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(mode: &ThemeMode, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(match mode {
+            ThemeMode::System => "system",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        })
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<ThemeMode, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            "light" => ThemeMode::Light,
+            "dark" => ThemeMode::Dark,
+            _ => ThemeMode::System,
         })
     }
 }
@@ -428,7 +470,82 @@ mod tests {
         assert_eq!(settings.hotkey, HotkeyConfig::default());
         assert!(settings.widget_visible);
         assert_eq!(settings.widget_position, None);
+        assert_eq!(settings.theme_mode, ThemeMode::System);
         assert_eq!(settings, Settings::default());
+    }
+
+    /// A document written before `theme_mode` existed — every other key of the
+    /// previous release present — must load with the theme following the
+    /// system and everything else taken from the document.
+    #[test]
+    fn profile_store_from_document_without_theme_mode_loads() {
+        let json = r#"{
+            "schema_version": 1,
+            "endpoints": {
+                "{endpoint-guid}": {
+                    "friendly_name": "Speakers",
+                    "last_seen": { "secs": 1726000000, "nanos": 0 },
+                    "sessions": {
+                        "spotify.exe": {
+                            "volume": 0.4,
+                            "muted": true,
+                            "updated_at": { "secs": 1726000000, "nanos": 0 }
+                        }
+                    }
+                }
+            },
+            "settings": {
+                "switch_roles": { "console": true, "multimedia": true, "communications": true },
+                "overlay_position": null,
+                "overlay_opacity": 0.8,
+                "autostart": true,
+                "prune_after_days": 45,
+                "hotkey": { "ctrl": true, "alt": false, "shift": true, "win": false, "key": 77 },
+                "widget_visible": false,
+                "widget_position": [10.0, 20.0]
+            }
+        }"#;
+
+        let store: ProfileStore = serde_json::from_str(json).expect("deserialize");
+
+        assert_eq!(store.settings.theme_mode, ThemeMode::System);
+        assert!(!store.settings.widget_visible);
+        assert_eq!(store.settings.widget_position, Some((10.0, 20.0)));
+        assert_eq!(store.settings.prune_after_days, 45);
+        assert_eq!(store.settings.hotkey.key, 77);
+        let entry = store
+            .endpoints
+            .get(&EndpointId::from("{endpoint-guid}"))
+            .and_then(|profile| profile.sessions.get(&ProcessKey::from("spotify.exe")))
+            .expect("session preserved");
+        assert!(entry.muted);
+    }
+
+    #[test]
+    fn theme_mode_round_trips_through_json() {
+        for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+            let settings = Settings {
+                theme_mode: mode,
+                ..Settings::default()
+            };
+            let json = serde_json::to_string(&settings).expect("serialize");
+            let decoded: Settings = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(decoded.theme_mode, mode);
+        }
+
+        let dark: Settings = serde_json::from_str(r#"{ "theme_mode": "dark" }"#).expect("dark");
+        assert_eq!(dark.theme_mode, ThemeMode::Dark);
+    }
+
+    /// A mode written by a later build degrades to following the system
+    /// instead of rejecting the document.
+    #[test]
+    fn an_unknown_theme_mode_falls_back_to_system() {
+        let settings: Settings =
+            serde_json::from_str(r#"{ "theme_mode": "sepia", "autostart": true }"#)
+                .expect("deserialize");
+        assert_eq!(settings.theme_mode, ThemeMode::System);
+        assert!(settings.autostart);
     }
 
     /// Omitting one key at a time must leave the other fields alone.

@@ -495,6 +495,13 @@ impl StateManager {
                 self.mark_dirty();
                 Vec::new()
             }
+            // The theme is a persisted preference as well; resolving "follow
+            // the system" against the actual Windows setting is the UI's job.
+            UiCommand::SetThemeMode(mode) => {
+                self.store.settings.theme_mode = mode;
+                self.mark_dirty();
+                Vec::new()
+            }
             // Whether the corner widget is on screen is likewise a persisted
             // preference; the native window it refers to is owned by the UI
             // layer, which shows or hides it before sending this.
@@ -1301,6 +1308,19 @@ mod tests {
 
         assert!(out.is_empty());
         assert!(m.settings().autostart);
+        assert!(m.is_dirty());
+    }
+
+    #[test]
+    fn ui_set_theme_mode_updates_settings_and_dirties_the_store() {
+        use resonance_core::messages::ThemeMode;
+        let mut m = manager();
+        assert_eq!(m.settings().theme_mode, ThemeMode::System);
+
+        let out = m.handle_ui_command(UiCommand::SetThemeMode(ThemeMode::Dark));
+
+        assert!(out.is_empty());
+        assert_eq!(m.settings().theme_mode, ThemeMode::Dark);
         assert!(m.is_dirty());
     }
 

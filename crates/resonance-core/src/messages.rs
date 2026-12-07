@@ -46,6 +46,20 @@ impl Default for HotkeyConfig {
     }
 }
 
+/// Which light/dark variant of the interface's colours to use.
+///
+/// `System` follows the "app mode" Windows reports for applications (the
+/// `AppsUseLightTheme` value under the current user's `Personalize` key), so
+/// the overlay and the corner widget change along with the rest of the
+/// desktop. `Light` and `Dark` pin one variant regardless of that setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RoleSet {
     pub console: bool,
@@ -193,6 +207,7 @@ pub enum UiCommand {
     },
     SetHotkey(HotkeyConfig),
     SetAutostart(bool),
+    SetThemeMode(ThemeMode),
     SetWidgetVisible(bool),
     SetWidgetPosition(f32, f32),
     ToggleOverlay,
