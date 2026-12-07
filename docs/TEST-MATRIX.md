@@ -230,6 +230,13 @@ restored or locked (ADR-0007).
 | Exports stay version 1 with playback devices only; every imported device is a playback device; a backup of a newer schema is refused | `profile_transfer::tests` | Passing |
 | The Output/Input switch is reached by Tab, moves tabs, device line and rows to the inputs, keeps a selection per side; the Input view says its levels are shared and not saved, offers no rules or forget, and a level set there is sent for the microphone; Make default is offered while a role is missing; no microphone says so | `overlay::tests` (headless) | Passing |
 | `--dump-events` prints switch indices for playback devices only | `main.rs` tests | Passing |
+| An import gives no level to a live or remembered microphone or a device of unknown flow and never stores one as an output; a file whose only level is a microphone's is refused as empty, so a Replace erases nothing | `manager::tests`, `profile_transfer::tests` | Passing |
+| A present but unreadable version or schema number (too large, negative, fractional, text, a flag) is refused as an unknown format | `profile_transfer::tests`, `transfer::tests` | Passing |
+| A device found to record by any path loses its levels and locks; a device under both stored keys keeps its playback record | `manager::tests`, `store::tests` | Passing |
+| A restore mark expires, and a forget or a fresh seed drops it, so a later reading is recorded | `manager::tests` | Passing |
+| An expired session leaves the live view at once | `manager::tests` | Passing |
+| The tab mark and the device line name the same default input when only the communications role is switched | `messages::tests`, `overlay::tests` | Passing |
+| A remembered microphone does not count against the export limits | `profile_transfer::tests` | Passing |
 | Active microphones are listed at startup with the right default | `resonance-app --dump-events`, compared against Windows Sound settings › Input | *pending* |
 | Moving one application's level under Input moves the microphone (and every other application on it) together, as the panel says; Resonance never moves it on its own when an application starts | Manual, release build, two applications recording from one microphone | *pending* |
 | "Make default" on an input changes Windows' default recording device and default communication device (with the default roles); a device holding only one of them offers it again | Manual, release build, checked in Sound settings | *pending* |
