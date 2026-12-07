@@ -184,11 +184,16 @@ token-based theme module (`resonance-ui/src/theme.rs`):
   Appearance view. All of it lives in one shared `Appearance` read by the
   panel, the widget and the tray; the widget, being the one window that
   always exists, listens for `WM_SETTINGCHANGE` and refreshes it for the
-  panel too. The widget and tray threads register with `Appearance` and
-  are posted a thread message when the user changes the mode, preset or
-  accent, so they redraw at once. The tray icon is drawn from the active
-  preset's table for the taskbar's own `SystemUsesLightTheme`; the tray
-  thread hears that broadcast through a hidden window of its own.
+  panel too. The widget's window and the tray thread's hidden listener
+  window register with `Appearance` and are posted a window message when
+  the user changes the mode, preset or accent (a real change only), so they
+  redraw at once; a window message rather than a thread message, because a
+  modal menu loop drops the latter. The tray icon is drawn from the active
+  preset's table for the taskbar's own `SystemUsesLightTheme`; the same
+  listener window hears that broadcast and redraws it.
+- Every `Settings` field, and the settings object itself, is read from any
+  JSON value: `null`, a wrong type or an out-of-range number falls back to
+  the field's default rather than rejecting the stored profiles.
   The tray's process-wide event handlers hold only weak references, so the
   shortcut and the shared settings are released when the interface ends.
 - One font cut: Segoe UI Variable read from the Windows font folder when
