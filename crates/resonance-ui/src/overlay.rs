@@ -7,13 +7,15 @@
 //!
 //! # Shape of the thing
 //!
-//! One fixed-size pane with two views. The apps view carries a title bar, a
+//! One fixed-size pane with three views. The apps view carries a title bar, a
 //! row of device tabs, a line naming the selected device and whether it is
 //! the Windows default, one row per application playing on it, and a footer.
 //! The settings view replaces it behind a back arrow rather than stacking
-//! under the list. Every colour comes from the active [`Palette`] and every
-//! size from [`metrics`]; layout is done with explicit rectangles so the pane
-//! keeps the designed geometry whichever font ends up drawing it.
+//! under the list, and the appearance view (theme presets, accent, light or
+//! dark) replaces the settings view the same way. Every colour comes from
+//! the active [`Palette`] and every size from [`metrics`]; layout is done
+//! with explicit rectangles so the pane keeps the designed geometry whichever
+//! font ends up drawing it.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -32,7 +34,7 @@ use resonance_core::messages::{
 
 use crate::app_icon::IconLoader;
 use crate::hotkey::{self, HotkeyControl};
-use crate::theme::{self, metrics, Palette};
+use crate::theme::{self, metrics, AccentId, Palette, ThemeId, Variant};
 use crate::SharedSettings;
 
 /// Transparent border left around the panel in transparent mode, for its
@@ -71,11 +73,13 @@ pub(crate) fn window_size(opaque: bool) -> Vec2 {
     }
 }
 
-/// Which of the two views fills the panel.
+/// Which view fills the panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
     Apps,
     Settings,
+    /// The theme picker, reached from the settings view.
+    Appearance,
 }
 
 /// Presentation state that survives the overlay window being destroyed and
@@ -269,6 +273,19 @@ impl OverlayState {
     fn set_theme_mode(&self, mode: ThemeMode) {
         self.shared.appearance.set_mode(mode);
         self.send(UiCommand::SetThemeMode(mode));
+    }
+
+    /// Puts a preset into effect everywhere at once and asks the backend to
+    /// keep it.
+    fn set_theme(&self, theme: ThemeId) {
+        self.shared.appearance.set_theme(theme);
+        self.send(UiCommand::SetTheme(theme));
+    }
+
+    /// Replaces the preset's accent, or with `None` returns to it.
+    fn set_accent(&self, accent: Option<AccentId>) {
+        self.shared.appearance.set_accent(accent);
+        self.send(UiCommand::SetAccent(accent));
     }
 
     fn send(&self, command: UiCommand) {
@@ -468,10 +485,11 @@ pub(crate) fn draw(ui: &mut Ui, state: &mut OverlayState, icons: &mut IconLoader
     match state.view {
         View::Apps => draw_apps_view(ui, state, icons, &palette, panel),
         View::Settings => draw_settings_view(ui, state, &palette, panel),
+        View::Appearance => draw_appearance_view(ui, state, &palette, panel),
     }
 }
 
-/// Escape steps back: out of settings, then closed. While the recorder is
+/// Escape steps back: out of appearance, out of settings, then closed. While the recorder is
 /// listening, Escape belongs to it.
 fn handle_escape(ui: &Ui, state: &mut OverlayState) {
     if state.recording_hotkey || !ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -479,6 +497,7 @@ fn handle_escape(ui: &Ui, state: &mut OverlayState) {
     }
 
     match state.view {
+        View::Appearance => state.view = View::Settings,
         View::Settings => state.view = View::Apps,
         View::Apps => state.close_requested = true,
     }
@@ -659,6 +678,17 @@ fn paint_back(painter: &Painter, rect: Rect, color: Color32) {
             grid(rect, 12.5, 4.5),
             grid(rect, 7.0, 10.0),
             grid(rect, 12.5, 15.5),
+        ],
+        grid_stroke(rect, 1.6, color),
+    ));
+}
+
+fn paint_forward(painter: &Painter, rect: Rect, color: Color32) {
+    painter.add(Shape::line(
+        vec![
+            grid(rect, 7.5, 4.5),
+            grid(rect, 13.0, 10.0),
+            grid(rect, 7.5, 15.5),
         ],
         grid_stroke(rect, 1.6, color),
     ));
@@ -1006,7 +1036,16 @@ fn draw_apps_title(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, bar
     }
 }
 
-fn draw_settings_title(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, bar: Rect) {
+/// A title bar with a back arrow: the settings view's, which returns to the
+/// apps, and the appearance view's, which returns to the settings.
+fn draw_back_title(
+    ui: &mut Ui,
+    state: &mut OverlayState,
+    palette: &Palette,
+    bar: Rect,
+    title: &str,
+    back_to: View,
+) {
     title_drag_area(ui, bar);
 
     let back = Rect::from_min_size(
@@ -1016,17 +1055,15 @@ fn draw_settings_title(ui: &mut Ui, state: &mut OverlayState, palette: &Palette,
         ),
         Vec2::splat(metrics::ICON_BUTTON),
     );
-    if icon_button(ui, palette, back, "back", "Back to apps", paint_back).clicked() {
+    let label = match back_to {
+        View::Apps => "Back to apps",
+        View::Settings | View::Appearance => "Back to settings",
+    };
+    if icon_button(ui, palette, back, "back", label, paint_back).clicked() {
         state.cancel_recording_hotkey();
-        state.view = View::Apps;
+        state.view = back_to;
     }
-    let title = line(
-        ui,
-        "Settings",
-        metrics::TYPE_BODY,
-        palette.ink_primary,
-        200.0,
-    );
+    let title = line(ui, title, metrics::TYPE_BODY, palette.ink_primary, 200.0);
     draw_left(ui.painter(), title, back.right() + 6.0, bar.center().y);
 
     close_button(ui, state, palette, bar);
@@ -2014,7 +2051,7 @@ fn draw_footer(ui: &Ui, palette: &Palette, rect: Rect, left: &str, right: &str, 
 
 fn draw_settings_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, panel: Rect) {
     let bar = Rect::from_min_size(panel.min, vec2(panel.width(), metrics::TITLE_BAR));
-    draw_settings_title(ui, state, palette, bar);
+    draw_back_title(ui, state, palette, bar, "Settings", View::Apps);
 
     if state.recording_hotkey {
         read_recorded_hotkey(ui, state);
@@ -2064,7 +2101,10 @@ fn draw_settings_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, 
     let card = Rect::from_min_max(pos2(left, y), pos2(right, y + 120.0));
     paint_card(ui, palette, state, card, 3);
     let rows = card_rows(card, 3);
-    draw_theme_row(ui, state, palette, rows[0]);
+    if theme_nav_row(ui, state, palette, rows[0]) {
+        state.cancel_recording_hotkey();
+        state.view = View::Appearance;
+    }
     draw_opacity_row(ui, state, palette, rows[1]);
     let opaque = state.opaque_mode;
     if setting_switch(ui, palette, rows[2], "opaque", "Opaque mode", opaque) {
@@ -2269,19 +2309,57 @@ fn draw_shortcut_row(
     }
 }
 
-fn draw_theme_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, row: Rect) {
-    let y = row.center().y;
-    let label = line(ui, "Theme", metrics::TYPE_BODY, palette.ink_primary, 100.0);
-    draw_left(ui.painter(), label, row.left() + metrics::SPACE_CARD_PAD, y);
+/// The settings view's way into the appearance view: the active preset's
+/// name and its accent beside a forward arrow. Returns whether it was
+/// activated.
+fn theme_nav_row(ui: &mut Ui, state: &OverlayState, palette: &Palette, row: Rect) -> bool {
+    let theme = state.shared.appearance.theme();
+    let hit = row.shrink2(vec2(4.0, 3.0));
+    let response = ui.interact(hit, ui.id().with("theme-nav"), Sense::click());
+    let label = format!("Theme, {}", theme.name());
+    describe(&response, WidgetType::Button, &label);
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(hit, control_radius(), palette.fill_hover);
+    }
 
-    let options = [
-        (ThemeMode::System, "System"),
-        (ThemeMode::Light, "Light"),
-        (ThemeMode::Dark, "Dark"),
-    ];
+    let y = row.center().y;
+    let text = line(ui, "Theme", metrics::TYPE_BODY, palette.ink_primary, 100.0);
+    draw_left(ui.painter(), text, row.left() + metrics::SPACE_CARD_PAD, y);
+
+    let chevron = square(pos2(row.right() - metrics::SPACE_CARD_PAD - 6.0, y), 12.0);
+    paint_forward(ui.painter(), chevron, palette.ink_secondary);
+    let name = line(
+        ui,
+        theme.name(),
+        metrics::TYPE_LABEL,
+        palette.ink_secondary,
+        120.0,
+    );
+    let name = draw_right(ui.painter(), name, chevron.left() - 6.0, y);
+    ui.painter()
+        .circle_filled(pos2(name.left() - 9.0, y), 4.0, palette.accent);
+
+    focus_ring(ui, palette, &response, control_radius());
+    response.clicked()
+}
+
+/// A row of mutually exclusive text options on a quiet track, laid out
+/// leftwards from `right`. Returns the index of the option clicked, if one
+/// was. A disabled group still shows which option is in effect but cannot be
+/// focused or clicked.
+fn segmented(
+    ui: &mut Ui,
+    palette: &Palette,
+    right: f32,
+    center_y: f32,
+    id: &str,
+    options: &[(&str, bool)],
+    enabled: bool,
+) -> Option<usize> {
     let widths: Vec<f32> = options
         .iter()
-        .map(|(_, text)| {
+        .map(|(text, _)| {
             line(ui, text, metrics::TYPE_LABEL, palette.ink_primary, 80.0)
                 .size()
                 .x
@@ -2289,23 +2367,26 @@ fn draw_theme_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, row:
         })
         .collect();
     let total: f32 = widths.iter().sum::<f32>() + 4.0;
-    let group = Rect::from_min_size(
-        pos2(row.right() - metrics::SPACE_CARD_PAD - total, y - 13.0),
-        vec2(total, 26.0),
-    );
+    let group = Rect::from_min_size(pos2(right - total, center_y - 13.0), vec2(total, 26.0));
     ui.painter()
         .rect_filled(group, control_radius(), palette.fill_hover);
 
-    let current = state.shared.appearance.mode();
+    let mut clicked = None;
     let mut x = group.left() + 2.0;
-    for ((mode, text), width) in options.iter().zip(widths) {
+    for (index, ((text, selected), width)) in options.iter().zip(widths).enumerate() {
         let rect = Rect::from_min_size(pos2(x, group.top() + 2.0), vec2(width, 22.0));
         x = rect.right();
-        let selected = current == *mode;
-        let response = ui.interact(rect, ui.id().with(("theme", *text)), Sense::click());
-        response
-            .widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, selected, *text));
-        if selected {
+        let sense = if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let response = ui.interact(rect, ui.id().with((id, *text)), sense);
+        response.widget_info(|| {
+            WidgetInfo::selected(WidgetType::RadioButton, enabled, *selected, *text)
+        });
+        let hovered = enabled && response.hovered();
+        if *selected {
             ui.painter().rect(
                 rect,
                 CornerRadius::same(4),
@@ -2313,21 +2394,422 @@ fn draw_theme_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, row:
                 Stroke::new(1.0, palette.hairline),
                 StrokeKind::Inside,
             );
-        } else if response.hovered() {
+        } else if hovered {
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(4), palette.fill_hover);
         }
-        let ink = if selected || response.hovered() {
+        let ink = if !enabled {
+            palette.ink_disabled
+        } else if *selected || hovered {
             palette.ink_primary
         } else {
             palette.ink_secondary
         };
-        let text = line(ui, text, metrics::TYPE_LABEL, ink, 80.0);
-        draw_centered(ui.painter(), text, rect.center());
+        let galley = line(ui, text, metrics::TYPE_LABEL, ink, 80.0);
+        draw_centered(ui.painter(), galley, rect.center());
         focus_ring(ui, palette, &response, CornerRadius::same(4));
-        if response.clicked() && !selected {
-            state.set_theme_mode(*mode);
+        if enabled && response.clicked() && !*selected {
+            clicked = Some(index);
         }
+    }
+    clicked
+}
+
+// ------------------------------------------------------- appearance view
+
+/// Where the appearance view puts things, worked out from the panel alone so
+/// drawing and tests agree.
+struct AppearanceLayout {
+    theme_caption: f32,
+    /// Each preset's whole button, its preview on top and its name below, in
+    /// [`ThemeId::ALL`] order.
+    swatches: [Rect; 6],
+    accent_caption: f32,
+    /// "Theme default" first, then [`AccentId::ALL`] in order.
+    accents: [Rect; 8],
+    card: Rect,
+}
+
+/// The preview's height inside a swatch button; the name sits under it.
+const SWATCH_PREVIEW: f32 = 52.0;
+const SWATCH_HEIGHT: f32 = SWATCH_PREVIEW + 19.0;
+const SWATCH_GAP: f32 = 12.0;
+const ACCENT_DOT: f32 = 26.0;
+/// The "Follow Windows" row with its explanation, then the Light/Dark row.
+const FOLLOW_ROW: f32 = 50.0;
+const VARIANT_ROW: f32 = 38.0;
+
+fn appearance_layout(panel: Rect) -> AppearanceLayout {
+    let left = panel.left() + 12.0;
+    let right = panel.right() - 12.0;
+    let width = right - left;
+
+    let theme_caption = panel.top() + metrics::TITLE_BAR;
+    let grid_top = theme_caption + 22.0;
+    let column = (width - 2.0 * SWATCH_GAP) / 3.0;
+    let swatches = std::array::from_fn(|i| {
+        let (col, row) = ((i % 3) as f32, (i / 3) as f32);
+        Rect::from_min_size(
+            pos2(
+                left + col * (column + SWATCH_GAP),
+                grid_top + row * (SWATCH_HEIGHT + SWATCH_GAP),
+            ),
+            vec2(column, SWATCH_HEIGHT),
+        )
+    });
+    let grid_bottom = grid_top + 2.0 * SWATCH_HEIGHT + SWATCH_GAP;
+
+    let accent_caption = grid_bottom + 14.0;
+    let dots_top = accent_caption + 22.0;
+    let span = width - 4.0;
+    let step = (span - ACCENT_DOT) / 7.0;
+    let accents = std::array::from_fn(|i| {
+        Rect::from_min_size(
+            pos2(left + 2.0 + i as f32 * step, dots_top),
+            Vec2::splat(ACCENT_DOT),
+        )
+    });
+
+    let card_top = dots_top + ACCENT_DOT + 16.0;
+    let card = Rect::from_min_max(
+        pos2(left, card_top),
+        pos2(right, card_top + FOLLOW_ROW + VARIANT_ROW),
+    );
+
+    AppearanceLayout {
+        theme_caption,
+        swatches,
+        accent_caption,
+        accents,
+        card,
+    }
+}
+
+fn draw_appearance_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, panel: Rect) {
+    let bar = Rect::from_min_size(panel.min, vec2(panel.width(), metrics::TITLE_BAR));
+    draw_back_title(ui, state, palette, bar, "Appearance", View::Settings);
+
+    let layout = appearance_layout(panel);
+    let left = panel.left() + 12.0;
+    let right = panel.right() - 12.0;
+    let caption = |ui: &Ui, text: &str, x: f32, y: f32, align_right: bool| {
+        let galley = line(
+            ui,
+            text,
+            metrics::TYPE_CAPTION,
+            palette.ink_secondary,
+            200.0,
+        );
+        let center = y + galley.size().y / 2.0;
+        if align_right {
+            draw_right(ui.painter(), galley, x, center);
+        } else {
+            draw_left(ui.painter(), galley, x, center);
+        }
+    };
+
+    // Presets.
+    caption(ui, "Theme", left, layout.theme_caption, false);
+    let appearance = &state.shared.appearance;
+    let (current, variant) = (appearance.theme(), appearance.variant());
+    let mut picked_theme = None;
+    for (theme, rect) in ThemeId::ALL.into_iter().zip(layout.swatches) {
+        if theme_swatch(ui, palette, rect, theme, variant, theme == current) {
+            picked_theme = Some(theme);
+        }
+    }
+    if let Some(theme) = picked_theme {
+        state.set_theme(theme);
+    }
+
+    // Accent.
+    let accent = state.shared.appearance.accent();
+    caption(ui, "Accent", left, layout.accent_caption, false);
+    let chosen = accent_name(accent);
+    caption(ui, chosen, right, layout.accent_caption, true);
+    let choices = std::iter::once(None).chain(AccentId::ALL.map(Some));
+    let mut picked_accent = None;
+    for (choice, rect) in choices.zip(layout.accents) {
+        if accent_dot(ui, palette, rect, choice, variant, choice == accent) {
+            picked_accent = Some(choice);
+        }
+    }
+    if let Some(choice) = picked_accent {
+        state.set_accent(choice);
+    }
+
+    // Light or dark.
+    let card = layout.card;
+    paint_card(ui, palette, state, card, 0);
+    hline(
+        ui.painter(),
+        palette,
+        card.left() + 12.0,
+        card.right() - 12.0,
+        card.top() + FOLLOW_ROW - 0.5,
+    );
+    draw_variant_rows(ui, state, palette, card);
+
+    let footer = Rect::from_min_max(
+        pos2(panel.left(), panel.bottom() - metrics::FOOTER),
+        panel.max,
+    );
+    draw_footer(
+        ui,
+        palette,
+        footer,
+        "Applies at once; nothing restarts.",
+        "",
+        false,
+    );
+}
+
+/// One preset in the picker: a small panel drawn in its own colours, ringed
+/// in the accent while it is the active one, with its name underneath.
+/// Returns whether it was activated.
+fn theme_swatch(
+    ui: &mut Ui,
+    palette: &Palette,
+    rect: Rect,
+    theme: ThemeId,
+    variant: Variant,
+    active: bool,
+) -> bool {
+    let label = format!("{} theme", theme.name());
+    let response = ui.interact(
+        rect,
+        ui.id().with(("theme-swatch", theme.name())),
+        Sense::click(),
+    );
+    response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, active, &label));
+
+    // The preset's own table, without the accent override, so each swatch
+    // shows what sets it apart.
+    let own = theme::preset_palette(theme, variant);
+    let preview = Rect::from_min_size(rect.min, vec2(rect.width(), SWATCH_PREVIEW));
+    let radius = CornerRadius::same(metrics::RADIUS_CARD);
+    let painter = ui.painter();
+    painter.rect_filled(preview, radius, own.surface);
+    if active {
+        painter.rect_stroke(
+            preview.expand(3.0),
+            CornerRadius::same(metrics::RADIUS_CARD + 3),
+            Stroke::new(2.0, palette.accent),
+            StrokeKind::Middle,
+        );
+    } else {
+        let edge = if response.hovered() {
+            theme::with_alpha(palette.ink_secondary, 0.6)
+        } else {
+            palette.hairline
+        };
+        painter.rect_stroke(preview, radius, Stroke::new(1.0, edge), StrokeKind::Outside);
+    }
+
+    // A dot and a line of text, then a slider part filled: the accent's
+    // jobs in the real panel.
+    let inner = preview.shrink(8.0);
+    let top = inner.top() + 4.0;
+    painter.circle_filled(pos2(inner.left() + 4.0, top), 4.0, own.accent);
+    let text_bar = Rect::from_min_max(
+        pos2(inner.left() + 13.0, top - 2.0),
+        pos2(inner.right(), top + 2.0),
+    );
+    // Mixed down to a solid colour rather than drawn translucent, so the
+    // bar's anti-aliased edges cannot overlap into a darker seam.
+    painter.rect_filled(
+        text_bar,
+        CornerRadius::same(2),
+        own.surface.lerp_to_gamma(own.ink_secondary, 0.6),
+    );
+    let rail = Rect::from_min_max(
+        pos2(inner.left(), inner.bottom() - 4.0),
+        inner.right_bottom(),
+    );
+    painter.rect_filled(rail, CornerRadius::same(2), own.track);
+    let filled = Rect::from_min_max(
+        rail.min,
+        pos2(rail.left() + rail.width() * 0.6, rail.bottom()),
+    );
+    painter.rect_filled(filled, CornerRadius::same(2), own.accent);
+
+    let ink = if active || response.hovered() {
+        palette.ink_primary
+    } else {
+        palette.ink_secondary
+    };
+    let name = line(ui, theme.name(), metrics::TYPE_CAPTION, ink, rect.width());
+    draw_centered(
+        ui.painter(),
+        name,
+        pos2(rect.center().x, preview.bottom() + 5.0 + 7.0),
+    );
+
+    // Outside the active ring, and around the name too, so the two never
+    // read as one.
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(5.0),
+            CornerRadius::same(metrics::RADIUS_CARD + 5),
+            Stroke::new(1.5, palette.accent),
+            StrokeKind::Outside,
+        );
+    }
+
+    response.on_hover_text(label).clicked()
+}
+
+/// What the picker calls an accent choice.
+fn accent_name(choice: Option<AccentId>) -> &'static str {
+    choice.map_or("Theme default", |accent| theme::accent_choice(accent).name)
+}
+
+/// One accent choice: a dot in that accent, or for "Theme default" a dot
+/// quartered in four of them, ringed while it is the one in effect.
+/// Returns whether it was activated.
+fn accent_dot(
+    ui: &mut Ui,
+    palette: &Palette,
+    rect: Rect,
+    choice: Option<AccentId>,
+    variant: Variant,
+    active: bool,
+) -> bool {
+    let name = accent_name(choice);
+    let label = format!("{name} accent");
+    let response = ui.interact(rect, ui.id().with(("accent", name)), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, active, &label));
+
+    let center = rect.center();
+    let painter = ui.painter();
+    match choice {
+        Some(accent) => {
+            painter.circle_filled(center, 9.0, theme::accent_colour(accent, variant));
+        }
+        None => {
+            let quarters = [
+                AccentId::Violet,
+                AccentId::Cyan,
+                AccentId::Orange,
+                AccentId::Mint,
+            ];
+            let quarter = std::f32::consts::FRAC_PI_2;
+            for (i, accent) in quarters.into_iter().enumerate() {
+                let from = -quarter + i as f32 * quarter;
+                let mut points = vec![center];
+                points.extend(arc(center, 9.0, from, from + quarter));
+                painter.add(Shape::convex_polygon(
+                    points,
+                    theme::accent_colour(accent, variant),
+                    Stroke::NONE,
+                ));
+            }
+        }
+    }
+
+    if active {
+        painter.circle_stroke(center, 14.0, Stroke::new(2.0, palette.ink_primary));
+    } else if response.hovered() {
+        painter.circle_stroke(
+            center,
+            13.5,
+            Stroke::new(1.0, theme::with_alpha(palette.ink_secondary, 0.6)),
+        );
+    }
+    if response.has_focus() {
+        painter.circle_stroke(center, 17.0, Stroke::new(1.5, palette.accent));
+    }
+
+    response.on_hover_text(label).clicked()
+}
+
+/// "Follow Windows light/dark" and, under it, the variant to use when not
+/// following. The pair is the old System/Light/Dark choice split the way the
+/// design asks: turning the switch off keeps whichever variant is showing.
+fn draw_variant_rows(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, card: Rect) {
+    let follow = Rect::from_min_size(card.min, vec2(card.width(), FOLLOW_ROW));
+    let pad = metrics::SPACE_CARD_PAD;
+    let text_width = follow.width() - 2.0 * pad - metrics::SWITCH_WIDTH - 12.0;
+    let title = line(
+        ui,
+        "Follow Windows light/dark",
+        metrics::TYPE_BODY,
+        palette.ink_primary,
+        text_width,
+    );
+    let note = line(
+        ui,
+        "Picks the theme's light or dark table.",
+        metrics::TYPE_CAPTION,
+        palette.ink_secondary,
+        text_width,
+    );
+    let block = title.size().y + 2.0 + note.size().y;
+    let top = follow.center().y - block / 2.0;
+    let title_height = title.size().y;
+    ui.painter()
+        .galley(pos2(follow.left() + pad, top), title, Color32::PLACEHOLDER);
+    ui.painter().galley(
+        pos2(follow.left() + pad, top + title_height + 2.0),
+        note,
+        Color32::PLACEHOLDER,
+    );
+
+    let mode = state.shared.appearance.mode();
+    let following = mode == ThemeMode::System;
+    let rect = Rect::from_min_size(
+        pos2(
+            follow.right() - pad - metrics::SWITCH_WIDTH,
+            follow.center().y - metrics::SWITCH_HEIGHT / 2.0,
+        ),
+        vec2(metrics::SWITCH_WIDTH, metrics::SWITCH_HEIGHT),
+    );
+    if switch(
+        ui,
+        palette,
+        rect,
+        "follow-windows",
+        "Follow Windows light/dark",
+        following,
+    )
+    .clicked()
+    {
+        let mode = if following {
+            match state.shared.appearance.variant() {
+                Variant::Light => ThemeMode::Light,
+                Variant::Dark => ThemeMode::Dark,
+            }
+        } else {
+            ThemeMode::System
+        };
+        state.set_theme_mode(mode);
+    }
+
+    let row = Rect::from_min_max(pos2(card.left(), follow.bottom()), card.max);
+    let ink = if following {
+        palette.ink_disabled
+    } else {
+        palette.ink_primary
+    };
+    let label = line(ui, "Use", metrics::TYPE_BODY, ink, 100.0);
+    draw_left(ui.painter(), label, row.left() + pad, row.center().y);
+    let showing = state.shared.appearance.variant();
+    let options = [
+        ("Light", showing == Variant::Light),
+        ("Dark", showing == Variant::Dark),
+    ];
+    match segmented(
+        ui,
+        palette,
+        row.right() - pad,
+        row.center().y,
+        "variant",
+        &options,
+        !following,
+    ) {
+        Some(0) => state.set_theme_mode(ThemeMode::Light),
+        Some(_) => state.set_theme_mode(ThemeMode::Dark),
+        None => {}
     }
 }
 
