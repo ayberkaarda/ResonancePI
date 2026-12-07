@@ -663,8 +663,12 @@ pub struct ImportSummary {
     pub new_entries: usize,
     pub replaced_entries: usize,
     pub has_settings: bool,
-    /// Applications whose preferred output the import would change.
+    /// Applications that would play on another output (or be released to
+    /// the default) after a Merge.
     pub changed_routes: usize,
+    /// The same after a Replace, which also releases every preference the
+    /// file leaves out.
+    pub replace_routes: usize,
 }
 
 /// Why a document cannot be imported.
