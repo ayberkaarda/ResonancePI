@@ -31,15 +31,16 @@
 use crate::profile_transfer::{self, ImportError, ImportPreview, MergeMode};
 use crate::repository::{ProfileRepository, RepoError};
 use crate::rules::{LockGuard, Reapply, RuleNotice, LOCK_COOLDOWN, LOCK_TOLERANCE};
-use crate::store::{EndpointProfile, ProfileStore, SessionEntry, Settings};
+use crate::store::{EndpointProfile, ProfileStore, SessionEntry, Settings, SCHEMA_VERSION};
+use crossbeam_channel::Sender;
 use resonance_core::messages::{
     clamp_prune_days, has_stable_identity, AppRoute, AudioEvent, CoreCommand, DataFlow, EndpointId,
     EndpointState, EndpointView, HotkeyConfig, ImportMode, ImportOutcome, ImportProblem,
     ImportSummary, ImportedSettings, ProcessKey, Role, RoleDefaults, SavedEntryView,
     SessionInstanceId, SessionState, SessionView, ShortcutAction, Snapshot, UiCommand,
-    PRUNE_DAYS_OFF,
+    MAX_DOCUMENT_BYTES, PRUNE_DAYS_OFF,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -162,6 +163,32 @@ pub struct StateManager {
     /// The next persist request skips the debounce: an import or a cleanup
     /// is written at once rather than with the next burst of changes.
     persist_now: bool,
+    /// Writes that are due before anything else: the state an import is
+    /// about to replace, so the backup the import's own write rotates holds
+    /// every change made before it.
+    ready: VecDeque<PersistRequest>,
+    /// Persist requests handed out, and results received. The persistence
+    /// thread answers in order, so the n-th result is the n-th request's.
+    persist_sent: u64,
+    persist_acked: u64,
+    /// Imports waiting for their write to be confirmed before they are
+    /// answered.
+    import_replies: Vec<ImportReply>,
+    /// The store was written before entry times meant "last seen", and has
+    /// just been brought forward; nothing is pruned in this run.
+    upgraded: bool,
+    /// The settings the last import put into effect, and how many imports
+    /// have put settings into effect.
+    imported_settings: Option<Arc<ImportedSettings>>,
+    settings_sequence: u64,
+}
+
+/// An import whose answer waits for its write.
+struct ImportReply {
+    /// The persist request that carries the import, once it is handed out.
+    request: Option<u64>,
+    reply: Sender<Result<ImportOutcome, ImportProblem>>,
+    outcome: ImportOutcome,
 }
 
 /// One command sent for a process instance.
@@ -199,12 +226,29 @@ impl StateManager {
     /// hand-edited document can hold them — are dropped here, keeping the
     /// first of each, so nothing downstream ever sees two shortcuts competing
     /// for one combination.
+    ///
+    /// A store written before entry times meant "last seen" (an older schema
+    /// version) only knows when each level was last set. Every entry is
+    /// counted as seen now instead, and nothing is pruned in this run, so the
+    /// first start of this version never removes a level in daily use.
     pub fn from_store(mut store: ProfileStore) -> Self {
         let mut shortcuts = store.settings.shortcuts();
         if shortcuts.drop_conflicts() {
             store.settings.set_shortcuts(shortcuts);
         }
-        Self {
+        let upgraded = store.schema_version < SCHEMA_VERSION;
+        if upgraded {
+            let now = SystemTime::now();
+            for entry in store
+                .endpoints
+                .values_mut()
+                .flat_map(|profile| profile.sessions.values_mut())
+            {
+                entry.updated_at = now;
+            }
+            store.schema_version = SCHEMA_VERSION;
+        }
+        let mut manager = Self {
             store,
             default_endpoint: None,
             role_defaults: RoleDefaults::default(),
@@ -225,7 +269,18 @@ impl StateManager {
             last_request: 0,
             requests: HashMap::new(),
             persist_now: false,
+            ready: VecDeque::new(),
+            persist_sent: 0,
+            persist_acked: 0,
+            import_replies: Vec::new(),
+            upgraded,
+            imported_settings: None,
+            settings_sequence: 0,
+        };
+        if upgraded {
+            manager.mark_dirty();
         }
+        manager
     }
 
     /// Records whether the audio core can set an application's output. While
@@ -390,17 +445,24 @@ impl StateManager {
         routes.sort_by(|a, b| a.process.cmp(&b.process));
 
         // Every named entry on every device, present or not, for the cleanup
-        // to count against; the order carries no meaning.
+        // to count against; one it never removes counts as unknown. The order
+        // carries no meaning.
         let mut stored_entries = Vec::new();
         let mut stored_devices = 0;
-        for profile in self.store.endpoints.values() {
+        for (endpoint, profile) in &self.store.endpoints {
             let before = stored_entries.len();
             stored_entries.extend(
                 profile
                     .sessions
                     .iter()
                     .filter(|(process, _)| has_stable_identity(process))
-                    .map(|(_, entry)| unix_seconds(entry.updated_at)),
+                    .map(|(process, entry)| {
+                        if self.kept_by_cleanup(endpoint, process, entry) {
+                            0
+                        } else {
+                            unix_seconds(entry.updated_at)
+                        }
+                    }),
             );
             if stored_entries.len() > before {
                 stored_devices += 1;
@@ -423,6 +485,8 @@ impl StateManager {
             prune_after_days: self.store.settings.prune_after_days,
             stored_entries: stored_entries.into(),
             stored_devices,
+            imported_settings: self.imported_settings.clone(),
+            settings_sequence: self.settings_sequence,
             revision: self.revision,
         }
     }
@@ -955,6 +1019,8 @@ impl StateManager {
                 let _ = reply.send(self.export_profiles(include_settings, SystemTime::now()));
                 Vec::new()
             }
+            // Answered once the import's write is confirmed, or at once when
+            // the document is refused.
             UiCommand::PreviewImport { document, reply } => {
                 let _ = reply.send(self.preview_import(&document));
                 Vec::new()
@@ -967,7 +1033,16 @@ impl StateManager {
             } => {
                 let (outcome, dispatches) =
                     self.import_profiles(&document, mode, import_settings, SystemTime::now());
-                let _ = reply.send(outcome);
+                match outcome {
+                    Ok(outcome) => self.import_replies.push(ImportReply {
+                        request: None,
+                        reply,
+                        outcome,
+                    }),
+                    Err(problem) => {
+                        let _ = reply.send(Err(problem));
+                    }
+                }
                 dispatches
             }
             // Overlay lifetime and process exit belong to the UI/app layer.
@@ -1406,38 +1481,85 @@ impl StateManager {
         }
     }
 
-    /// Returns a persist request once the 300 ms window has elapsed.
+    /// Returns a persist request once the 300 ms window has elapsed, or at
+    /// once after an import or a cleanup. A write queued ahead of an import
+    /// comes first. Call it until it returns `None`.
     ///
     /// `now` is supplied by the caller (the manager's event loop, or a test)
     /// rather than read here, so this stays a pure function of its inputs.
     pub fn take_persist_request(&mut self, now: Instant) -> Option<PersistRequest> {
+        if let Some(request) = self.ready.pop_front() {
+            return Some(self.hand_out(request));
+        }
         let dirty_since = self.dirty_since?;
         if !self.persist_now && now.saturating_duration_since(dirty_since) < PERSIST_DEBOUNCE {
             return None;
         }
         self.dirty_since = None;
         self.persist_now = false;
-        Some(PersistRequest(Arc::new(self.store.clone())))
+        let request = PersistRequest(Arc::new(self.store.clone()));
+        Some(self.hand_out_store(request))
     }
 
-    /// Unconditional flush, ignoring the debounce — the shutdown path
-    /// `None` when there is nothing pending.
+    /// Unconditional flush, ignoring the debounce — the shutdown path. Call
+    /// it until it returns `None`: a write queued ahead of an import comes
+    /// first.
     pub fn flush_persist_request(&mut self) -> Option<PersistRequest> {
+        if let Some(request) = self.ready.pop_front() {
+            return Some(self.hand_out(request));
+        }
         self.dirty_since.take()?;
         self.persist_now = false;
-        Some(PersistRequest(Arc::new(self.store.clone())))
+        let request = PersistRequest(Arc::new(self.store.clone()));
+        Some(self.hand_out_store(request))
+    }
+
+    /// How many persist requests are handed out and not yet answered.
+    pub fn persist_in_flight(&self) -> u64 {
+        self.persist_sent - self.persist_acked
+    }
+
+    fn hand_out(&mut self, request: PersistRequest) -> PersistRequest {
+        self.persist_sent += 1;
+        request
+    }
+
+    /// Hands out a write of the current store, which carries every import
+    /// not yet written.
+    fn hand_out_store(&mut self, request: PersistRequest) -> PersistRequest {
+        let request = self.hand_out(request);
+        let sent = self.persist_sent;
+        for waiting in &mut self.import_replies {
+            waiting.request.get_or_insert(sent);
+        }
+        request
     }
 
     /// Feedback from the persistence thread. A failed save re-arms the
     /// debounce so the next window retries instead of silently losing the
-    /// change.
+    /// change. An import is answered once the write carrying it is: done
+    /// when it was saved, [`ImportProblem::NotSaved`] when it was not.
     pub fn on_persist_result(&mut self, result: PersistResult) {
+        self.persist_acked += 1;
+        let acked = self.persist_acked;
+        let saved = matches!(result, PersistResult::Saved);
         match result {
             PersistResult::Saved => self.persist_error = None,
             PersistResult::Failed(err) => {
                 self.persist_error = Some(err);
                 self.mark_dirty();
             }
+        }
+        let (answered, waiting) = std::mem::take(&mut self.import_replies)
+            .into_iter()
+            .partition(|waiting| waiting.request.is_some_and(|request| request <= acked));
+        self.import_replies = waiting;
+        for ImportReply { reply, outcome, .. } in answered {
+            let _ = reply.send(if saved {
+                Ok(outcome)
+            } else {
+                Err(ImportProblem::NotSaved)
+            });
         }
     }
 
@@ -1453,11 +1575,24 @@ impl StateManager {
     /// at once.
     pub fn prune(&mut self, now: SystemTime) -> usize {
         let days = self.store.settings.prune_after_days;
-        if days == PRUNE_DAYS_OFF {
+        if days == PRUNE_DAYS_OFF || self.upgraded {
             return 0;
         }
-        let (mut pruned, removed) =
+        let (mut pruned, mut removed) =
             profile_transfer::prune_stale(&self.store, unix_seconds(now), days);
+        // Put back what a cleanup never removes.
+        for (endpoint, profile) in &self.store.endpoints {
+            for (process, entry) in &profile.sessions {
+                if !self.kept_by_cleanup(endpoint, process, entry) {
+                    continue;
+                }
+                if let Some(target) = pruned.endpoints.get_mut(endpoint) {
+                    if target.sessions.insert(process.clone(), *entry).is_none() {
+                        removed -= 1;
+                    }
+                }
+            }
+        }
 
         let max_age = Duration::from_secs(u64::from(days) * SECONDS_PER_DAY);
         let bound: HashSet<&EndpointId> = self
@@ -1491,6 +1626,28 @@ impl StateManager {
         removed
     }
 
+    /// Whether a cleanup leaves this entry alone whatever its age: it is
+    /// locked, its application has rules (a preferred output, a release
+    /// pending), or it is playing on the device right now.
+    fn kept_by_cleanup(
+        &self,
+        endpoint: &EndpointId,
+        process: &ProcessKey,
+        entry: &SessionEntry,
+    ) -> bool {
+        entry.locked
+            || self
+                .store
+                .apps
+                .get(process)
+                .is_some_and(|rules| !rules.is_empty())
+            || self.live_sessions.values().any(|session| {
+                &session.endpoint == endpoint
+                    && &session.process == process
+                    && session.state != SessionState::Expired
+            })
+    }
+
     /// Stores a new cleanup age, brought into bounds, and applies it.
     fn set_prune_after_days(&mut self, days: u32, now: SystemTime) -> usize {
         let days = clamp_prune_days(days);
@@ -1505,18 +1662,30 @@ impl StateManager {
     // -------------------------------------------------------- import/export
 
     /// The saved profiles as an export document, with or without the
-    /// settings.
-    pub fn export_profiles(&self, include_settings: bool, now: SystemTime) -> String {
-        profile_transfer::export_document(&self.store, include_settings, unix_seconds(now))
+    /// settings. Refused when the document could not be imported again.
+    pub fn export_profiles(
+        &self,
+        include_settings: bool,
+        now: SystemTime,
+    ) -> Result<String, ImportProblem> {
+        if !profile_transfer::fits_import_limits(&self.store) {
+            return Err(ImportProblem::TooLarge);
+        }
+        let document =
+            profile_transfer::export_document(&self.store, include_settings, unix_seconds(now));
+        if document.len() > MAX_DOCUMENT_BYTES {
+            return Err(ImportProblem::TooLarge);
+        }
+        Ok(document)
     }
 
     /// What importing `document` would do to the profiles saved now. The
     /// counts do not depend on the mode.
     pub fn preview_import(&self, document: &str) -> Result<ImportSummary, ImportProblem> {
         let imported = profile_transfer::parse_import(document).map_err(problem)?;
-        let (_, preview) =
+        let (merged, preview) =
             profile_transfer::apply_import(&self.store, &imported, MergeMode::Merge, false);
-        Ok(summary(preview))
+        Ok(summary(preview, changed_routes(&self.store, &merged)))
     }
 
     /// Imports `document` and applies the result to what is playing: each
@@ -1547,8 +1716,16 @@ impl StateManager {
             ImportMode::Merge => MergeMode::Merge,
             ImportMode::Replace => MergeMode::Replace,
         };
+        // Changes still waiting for the debounce are written first, so the
+        // backup the import's own write rotates holds them.
+        if self.dirty_since.take().is_some() {
+            self.persist_now = false;
+            self.ready
+                .push_back(PersistRequest(Arc::new(self.store.clone())));
+        }
         let (mut result, preview) =
             profile_transfer::apply_import(&self.store, &imported, mode, import_settings);
+        let routes = changed_routes(&self.store, &result);
         let settings_applied = import_settings && preview.has_settings;
         if settings_applied {
             let mut shortcuts = result.settings.shortcuts();
@@ -1562,9 +1739,14 @@ impl StateManager {
         self.persist_now = true;
         self.revision += 1;
 
+        let settings = settings_applied.then(|| imported_settings(&self.store.settings));
+        if let Some(settings) = &settings {
+            self.imported_settings = Some(Arc::new(settings.clone()));
+            self.settings_sequence += 1;
+        }
         let outcome = ImportOutcome {
-            summary: summary(preview),
-            settings: settings_applied.then(|| imported_settings(&self.store.settings)),
+            summary: summary(preview, routes),
+            settings,
         };
         (Ok(outcome), self.apply_imported(&before))
     }
@@ -1580,28 +1762,36 @@ impl StateManager {
             if !has_stable_identity(&session.process) {
                 continue;
             }
-            let Some(entry) = self
-                .store
-                .endpoints
-                .get(&session.endpoint)
-                .and_then(|profile| profile.sessions.get(&session.process))
-            else {
+            let entry_in = |store: &ProfileStore| {
+                store
+                    .endpoints
+                    .get(&session.endpoint)
+                    .and_then(|profile| profile.sessions.get(&session.process))
+                    .copied()
+            };
+            let Some(entry) = entry_in(&self.store) else {
                 continue;
             };
-            let volume = clamp_volume(entry.volume);
-            if (session.volume - volume).abs() > f32::EPSILON || session.muted != entry.muted {
-                dispatches.push(Dispatch::new(
-                    generation,
-                    CoreCommand::ApplySessionVolume {
-                        instance: session.instance.clone(),
-                        volume,
-                        muted: entry.muted,
-                    },
-                ));
+            let unchanged = entry_in(before).is_some_and(|old| {
+                old.volume == entry.volume && old.muted == entry.muted && old.locked == entry.locked
+            });
+            if unchanged {
+                continue;
             }
+            // Sent whatever the live view says: a restore still in flight
+            // may yet move the session, and this command lands after it.
+            dispatches.push(Dispatch::new(
+                generation,
+                CoreCommand::ApplySessionVolume {
+                    instance: session.instance.clone(),
+                    volume: clamp_volume(entry.volume),
+                    muted: entry.muted,
+                },
+            ));
+            // A level or lock that changed starts the session's loop limit
+            // afresh; every other session keeps its own.
+            self.lock_guards.remove(&session.instance);
         }
-        // A lock that changed starts its sessions' loop limit afresh.
-        self.lock_guards.clear();
 
         let mut changed: Vec<ProcessKey> = self
             .store
@@ -1738,14 +1928,30 @@ fn unix_seconds(time: SystemTime) -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-fn summary(preview: ImportPreview) -> ImportSummary {
+fn summary(preview: ImportPreview, changed_routes: usize) -> ImportSummary {
     ImportSummary {
         endpoints: preview.endpoints,
         entries: preview.entries,
         new_entries: preview.new_entries,
         replaced_entries: preview.replaced_entries,
         has_settings: preview.has_settings,
+        changed_routes,
     }
+}
+
+/// How many applications play somewhere else in `after` than in `before`.
+fn changed_routes(before: &ProfileStore, after: &ProfileStore) -> usize {
+    let preferred = |store: &ProfileStore, process: &ProcessKey| {
+        store
+            .apps
+            .get(process)
+            .and_then(|rules| rules.preferred_endpoint.clone())
+    };
+    let processes: HashSet<&ProcessKey> = before.apps.keys().chain(after.apps.keys()).collect();
+    processes
+        .into_iter()
+        .filter(|process| preferred(before, process) != preferred(after, process))
+        .count()
 }
 
 fn problem(error: ImportError) -> ImportProblem {
@@ -1754,6 +1960,7 @@ fn problem(error: ImportError) -> ImportProblem {
         ImportError::WrongFormat => ImportProblem::WrongFormat,
         ImportError::UnsupportedVersion(version) => ImportProblem::UnsupportedVersion(version),
         ImportError::Empty => ImportProblem::Empty,
+        ImportError::TooLarge => ImportProblem::TooLarge,
     }
 }
 
@@ -2347,7 +2554,9 @@ mod tests {
     /// A manager whose store has just been written, so `is_dirty` reports
     /// only what the next command does.
     fn clean(mut m: StateManager) -> StateManager {
-        m.flush_persist_request();
+        while m.flush_persist_request().is_some() {
+            m.on_persist_result(PersistResult::Saved);
+        }
         m
     }
 
@@ -3768,6 +3977,14 @@ mod tests {
             import_settings,
             reply,
         });
+        // A refused document is answered at once; an import once its write
+        // is confirmed.
+        if let Ok(answer) = answer.try_recv() {
+            return (answer, out);
+        }
+        while let Some(_request) = m.take_persist_request(Instant::now()) {
+            m.on_persist_result(PersistResult::Saved);
+        }
         (answer.try_recv().expect("the reducer answers"), out)
     }
 
@@ -3780,6 +3997,7 @@ mod tests {
             reply,
         });
         let document = answer.try_recv().expect("the reducer answers");
+        let document = document.expect("the store fits a document");
         let parsed = profile_transfer::parse_import(&document).unwrap();
         assert_eq!(parsed.endpoints, m.store().endpoints);
         assert!(!document.contains("\"settings\""));
@@ -3803,6 +4021,7 @@ mod tests {
                 new_entries: 1,
                 replaced_entries: 1,
                 has_settings: true,
+                changed_routes: 0,
             })
         );
         assert_eq!(m.revision(), revision);
@@ -3830,10 +4049,7 @@ mod tests {
         // Imported entries count as seen now, not when they were exported.
         let seen = stored(&m, SPEAKERS, "firefox.exe").unwrap().updated_at;
         assert!(SystemTime::now().duration_since(seen).unwrap() < Duration::from_secs(60));
-        assert!(
-            m.take_persist_request(Instant::now()).is_some(),
-            "an import skips the debounce"
-        );
+        assert!(!m.is_dirty(), "the import was written at once");
         let snapshot = m.snapshot();
         assert_eq!(snapshot.stored_entries.len(), 3);
         assert_eq!(snapshot.stored_devices, 1);
@@ -4002,8 +4218,247 @@ mod tests {
             r#"{"endpoints":{"{speakers}":{"sessions":{"old.exe":{"volume":0.4}}}}}"#,
         )
         .unwrap();
+        let store = ProfileStore {
+            schema_version: SCHEMA_VERSION,
+            ..store
+        };
         let mut m = StateManager::from_store(store);
         m.handle_audio_event(endpoint_added(SPEAKERS, "Speakers"));
         assert_eq!(m.snapshot().saved[0].seen_at, None, "unknown time");
+    }
+
+    // ------------------------------------------------ review regressions
+
+    fn days_ago(days: u64) -> SystemTime {
+        SystemTime::now() - Duration::from_secs(days * SECONDS_PER_DAY)
+    }
+
+    /// A store written before entry times meant "last seen" only knows when
+    /// each level was set. Its first load counts every entry as seen and
+    /// prunes nothing, so a level set long ago but used daily survives.
+    #[test]
+    fn a_store_from_before_last_seen_is_brought_forward_and_not_pruned() {
+        let mut store = ProfileStore {
+            schema_version: 1,
+            ..ProfileStore::default()
+        };
+        store.settings.prune_after_days = 7;
+        store.endpoints.insert(
+            id(SPEAKERS),
+            profile(&[("daily.exe", entry_at(0.3, days_ago(200)))]),
+        );
+        let mut m = StateManager::from_store(store);
+
+        assert_eq!(m.store().schema_version, SCHEMA_VERSION);
+        assert!(m.is_dirty(), "the upgrade is written");
+        let seen = stored(&m, SPEAKERS, "daily.exe").unwrap().updated_at;
+        assert!(SystemTime::now().duration_since(seen).unwrap() < Duration::from_secs(60));
+        let later = SystemTime::now() + Duration::from_secs(30 * SECONDS_PER_DAY);
+        assert_eq!(m.prune(later), 0, "nothing is pruned in the upgrading run");
+        assert!(stored(&m, SPEAKERS, "daily.exe").is_some());
+
+        // A store of the current version is taken as it is.
+        let current = aged_manager(&[("old.exe", 200)]);
+        assert!(!current.is_dirty());
+    }
+
+    #[test]
+    fn locked_entries_and_apps_with_rules_are_never_pruned() {
+        let mut m = aged_manager(&[("locked.exe", 300), ("routed.exe", 300), ("plain.exe", 300)]);
+        m.store
+            .endpoints
+            .get_mut(&id(SPEAKERS))
+            .unwrap()
+            .sessions
+            .get_mut("locked.exe")
+            .unwrap()
+            .locked = true;
+        m.store.apps.insert(
+            ProcessKey::from("routed.exe"),
+            crate::store::AppRules {
+                preferred_endpoint: Some(id(HEADPHONES)),
+                clear_pending: false,
+            },
+        );
+        let counted = m
+            .snapshot()
+            .stored_entries
+            .iter()
+            .filter(|t| **t > 0)
+            .count();
+        assert_eq!(counted, 2, "plain.exe and the gone device's entry");
+
+        m.handle_ui_command(UiCommand::SetPruneAfterDays(7));
+
+        assert!(stored(&m, SPEAKERS, "locked.exe").is_some());
+        assert!(stored(&m, SPEAKERS, "routed.exe").is_some());
+        assert!(stored(&m, SPEAKERS, "plain.exe").is_none());
+    }
+
+    #[test]
+    fn a_playing_application_is_never_pruned() {
+        let mut m = aged_manager(&[("player.exe", 1)]);
+        m.handle_audio_event(endpoint_added(SPEAKERS, "Speakers"));
+        m.handle_audio_event(session_created(SPEAKERS, "player.exe", "s1", 0.5));
+        // Left running unchanged for a long time.
+        m.store
+            .endpoints
+            .get_mut(&id(SPEAKERS))
+            .unwrap()
+            .sessions
+            .get_mut("player.exe")
+            .unwrap()
+            .updated_at = days_ago(30);
+
+        m.handle_ui_command(UiCommand::SetPruneAfterDays(7));
+        assert!(stored(&m, SPEAKERS, "player.exe").is_some());
+
+        m.handle_audio_event(AudioEvent::SessionDisconnected {
+            instance: SessionInstanceId::from("s1"),
+            reason: DisconnectReason::SessionLogoff,
+        });
+        m.handle_ui_command(UiCommand::SetPruneAfterDays(7));
+        assert!(
+            stored(&m, SPEAKERS, "player.exe").is_none(),
+            "once it stops"
+        );
+    }
+
+    fn send_import(m: &mut StateManager, document: &str, mode: ImportMode) -> Receiver {
+        let (reply, answer) = crossbeam_channel::unbounded();
+        m.handle_ui_command(UiCommand::ImportProfiles {
+            document: Arc::from(document),
+            mode,
+            import_settings: false,
+            reply,
+        });
+        answer
+    }
+
+    type Receiver = crossbeam_channel::Receiver<Result<ImportOutcome, ImportProblem>>;
+
+    #[test]
+    fn an_import_is_answered_only_once_its_write_is_confirmed() {
+        let mut m = transfer_manager();
+        let answer = send_import(&mut m, &transfer_document(false), ImportMode::Merge);
+        assert!(answer.try_recv().is_err(), "not before the write");
+
+        let request = m.take_persist_request(Instant::now());
+        assert!(request.is_some(), "an import skips the debounce");
+        assert!(answer.try_recv().is_err(), "not while it is written");
+        assert_eq!(m.persist_in_flight(), 1);
+
+        m.on_persist_result(PersistResult::Saved);
+        assert!(answer.try_recv().unwrap().is_ok());
+        assert_eq!(m.persist_in_flight(), 0);
+    }
+
+    #[test]
+    fn an_import_that_cannot_be_written_says_so() {
+        let mut m = transfer_manager();
+        let answer = send_import(&mut m, &transfer_document(false), ImportMode::Merge);
+        m.take_persist_request(Instant::now()).unwrap();
+        m.on_persist_result(PersistResult::Failed(RepoError::Io("read-only".into())));
+
+        assert_eq!(answer.try_recv().unwrap(), Err(ImportProblem::NotSaved));
+        assert!(m.is_dirty(), "the write is retried");
+    }
+
+    /// A change still waiting for the debounce is written before a Replace,
+    /// so the backup the import's write rotates holds it.
+    #[test]
+    fn pending_edits_are_written_before_an_import() {
+        let mut m = transfer_manager();
+        m.handle_ui_command(lock(SPEAKERS, "discord.exe", true));
+        assert!(m.is_dirty());
+        let answer = send_import(&mut m, &transfer_document(false), ImportMode::Replace);
+
+        let first = m.take_persist_request(Instant::now()).unwrap();
+        assert!(first.0.endpoints[&id(SPEAKERS)].sessions["discord.exe"].locked);
+        let second = m.take_persist_request(Instant::now()).unwrap();
+        assert!(!second.0.endpoints[&id(SPEAKERS)]
+            .sessions
+            .contains_key("discord.exe"));
+        assert!(m.take_persist_request(Instant::now()).is_none());
+
+        m.on_persist_result(PersistResult::Saved);
+        assert!(
+            answer.try_recv().is_err(),
+            "the first write is not the import's"
+        );
+        m.on_persist_result(PersistResult::Saved);
+        assert!(answer.try_recv().unwrap().is_ok());
+    }
+
+    /// The live view may already show the imported level while an older
+    /// restore is still in flight; the level is sent anyway.
+    #[test]
+    fn an_import_applies_a_changed_level_whatever_the_live_view_says() {
+        let mut m = transfer_manager();
+        m.live_sessions
+            .get_mut(&SessionInstanceId::from("s1"))
+            .unwrap()
+            .volume = 0.9;
+        let (_, out) = import(&mut m, &transfer_document(false), ImportMode::Merge, false);
+        assert_eq!(applies(&out), vec![("s1".to_owned(), 0.9, false)]);
+
+        // An entry the import left as it was is not sent again.
+        let (_, out) = import(&mut m, &transfer_document(false), ImportMode::Merge, false);
+        assert!(applies(&out).is_empty());
+    }
+
+    #[test]
+    fn an_import_leaves_other_lock_cooldowns_alone() {
+        let mut m = transfer_manager();
+        m.handle_audio_event(session_created(SPEAKERS, "discord.exe", "s2", 0.7));
+        m.lock_guards
+            .insert(SessionInstanceId::from("s1"), LockGuard::default());
+        m.lock_guards
+            .insert(SessionInstanceId::from("s2"), LockGuard::default());
+
+        // Only Spotify's level changes.
+        let (outcome, _) = import(&mut m, &transfer_document(false), ImportMode::Merge, false);
+        assert!(outcome.is_ok());
+
+        assert!(!m.lock_guards.contains_key("s1"));
+        assert!(m.lock_guards.contains_key("s2"), "Discord's is untouched");
+    }
+
+    #[test]
+    fn a_preview_counts_the_outputs_it_would_change() {
+        let mut m = routing_manager();
+        let document = format!(
+            r#"{{ "apps": {{ "spotify.exe": {{ "preferred_endpoint": "{HEADPHONES}" }} }} }}"#
+        );
+        let (reply, answer) = crossbeam_channel::unbounded();
+        m.handle_ui_command(UiCommand::PreviewImport {
+            document: Arc::from(document),
+            reply,
+        });
+        let summary = answer.try_recv().unwrap().unwrap();
+        assert_eq!(summary.entries, 0);
+        assert_eq!(summary.changed_routes, 1);
+    }
+
+    #[test]
+    fn an_export_that_could_not_be_imported_again_is_refused() {
+        let now = SystemTime::now();
+        let entries: Vec<(String, SessionEntry)> = (0..=profile_transfer::MAX_IMPORT_ENTRIES)
+            .map(|i| (format!("app{i}.exe"), entry_at(0.5, now)))
+            .collect();
+        let mut store = ProfileStore::default();
+        store.endpoints.insert(
+            id(SPEAKERS),
+            EndpointProfile {
+                friendly_name: "Speakers".into(),
+                last_seen: now,
+                sessions: entries
+                    .into_iter()
+                    .map(|(process, entry)| (ProcessKey::from(process), entry))
+                    .collect(),
+            },
+        );
+        let m = StateManager::from_store(store);
+        assert_eq!(m.export_profiles(true, now), Err(ImportProblem::TooLarge));
     }
 }

@@ -41,10 +41,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::SystemTime;
 
+/// The schema version this build writes.
+///
+/// 2: a saved entry's `updated_at` is when its application was last seen
+/// playing on the device or its level last set. A store of version 1 only
+/// knew the latter; it is brought forward when it is loaded (see
+/// `StateManager::from_store`).
+pub const SCHEMA_VERSION: u32 = 2;
+
 /// Authoritative on-disk state, persisted as a whole on every write.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProfileStore {
-    /// Schema version; migrations are keyed off this. Current: 1.
+    /// Schema version; migrations are keyed off this. Current:
+    /// [`SCHEMA_VERSION`].
     pub schema_version: u32,
     pub endpoints: HashMap<EndpointId, EndpointProfile>,
     /// A settings object that is missing or not an object at all falls back
@@ -60,7 +69,7 @@ pub struct ProfileStore {
 impl Default for ProfileStore {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: SCHEMA_VERSION,
             endpoints: HashMap::new(),
             settings: Settings::default(),
             apps: HashMap::new(),
@@ -736,9 +745,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn profile_store_default_has_schema_version_1() {
+    fn profile_store_default_has_the_current_schema_version() {
         let store = ProfileStore::default();
-        assert_eq!(store.schema_version, 1);
+        assert_eq!(store.schema_version, SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 2);
         assert!(store.endpoints.is_empty());
         assert_eq!(store.settings, Settings::default());
     }
