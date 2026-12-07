@@ -187,10 +187,19 @@ needs the real dialogs or a real desktop is *pending*.
 | An app that loses its preferred output in an import is marked for release; an imported preference routes the playing application | `profile_transfer::tests`, `manager::tests` | Passing |
 | A new cleanup age is brought into 7..=365 (zero is off), prunes at once and is written at once; a stored age out of bounds is read into them | `manager::tests`, `store::tests`, `messages::tests` | Passing |
 | Seeing an application again refreshes its time, so a level in daily use is never removed; startup prunes after the bootstrap sessions | `manager::tests` | Passing |
+| A version 1 store counts every entry as seen on its first load and prunes nothing in that run; locked entries, entries of applications with rules and playing entries are never pruned | `manager::tests` | Passing |
+| A document is judged after lenient reading (only unusable records is "no usable profiles"); a damaged or null record is skipped, never a full-volume entry; documents past 8 MiB, 1,000 devices or device shortcuts, 10,000 entries or rules are refused | `profile_transfer::tests` | Passing |
+| An import is answered only once its write is confirmed, a failed write as not saved; pending debounced edits are written before it; shutdown waits for every write in flight and the writer finishes its queue after the reducer stops listening | `manager::tests`, `backend::tests` | Passing |
+| An import sends a changed level whatever the live view says, leaves other sessions' lock cooldowns alone, honours pending releases from the file and counts route changes in its preview | `manager::tests`, `profile_transfer::tests`, `overlay::tests` | Passing |
+| An export refuses the store's own files (canonical, case-insensitive) and a store too large to import again; it never truncates a sibling staging file; an import read is capped while reading | `transfer::tests`, `overlay::tests`, `manager::tests` | Passing |
+| Imported settings are applied once from the snapshot bridge, panel open or not | `tests` in `resonance-ui/src/lib.rs` | Passing |
+| Thousands of device shortcuts are checked for conflicts in well under a second | `messages::tests` | Passing |
 | Profiles view: reachable and left by keyboard; export path chosen, cancelled or the dialog failing; import preview, merge or replace, settings applied to theme, shortcuts, autostart and widget; refused and unreadable files; cleanup confirmation | `overlay::tests` (headless, dialogs stubbed) | Passing |
 | The Save dialog opens owned by the panel, above it, suggests `resonance-profiles-YYYY-MM-DD.json` for the local date, and writes the file | Manual, release build | *pending* |
 | The Open dialog opens owned by the panel, filters `*.json`, and a picked export shows its preview | Manual, release build | *pending* |
 | The panel keeps drawing while a dialog is open, and closing the panel by its shortcut with a dialog up leaves nothing stuck | Manual, release build | *pending* |
+| A dialog started just before the panel closes opens without an owner rather than attached to another window | Manual, release build | *pending* |
+| First start of this build on a real version 1 `profiles.json`: nothing is removed, the file is rewritten as version 2 | Manual, release build | *pending* |
 | An import with settings applies the theme, shortcuts, autostart (registry) and corner icon at once | Manual, release build, `HKCU\...\Run` checked | *pending* |
 | Startup cleanup on a real `profiles.json`: only levels of applications not seen for the chosen age are removed, and `profiles.json.bak` holds the document before it | Manual, release build | *pending* |
 

@@ -325,52 +325,88 @@ only thing that applies it, so the store keeps one owner.
 - **Export.** A worker thread shows the system Save dialog
   (`IFileSaveDialog`, owned by the overlay's window so it stays above the
   always-on-top panel, suggesting `resonance-profiles-YYYY-MM-DD.json` for
-  the local date), sends `UiCommand::ExportProfiles { include_settings,
-  reply }`, waits up to five seconds for the document and writes it next to
-  the target before moving it into place. The document is
+  the local date) and sends `UiCommand::ExportProfiles { include_settings,
+  reply }`. The reducer refuses a store whose document could not be
+  imported again (past the size limits below). The worker refuses a target
+  that is one of the store's own files (`profiles.json`, `.bak`, `.tmp`,
+  compared as canonical paths, without regard to case), writes to a staging
+  file of its own (a fresh, uniquely named file, created exclusively, so no
+  existing file is ever truncated) and moves it into place. The document is
   `{ "format": "resonance-profiles", "version": 1, "exported_at", "store" }`,
   where `store` has the repository's own shape (endpoints with their locks,
   the application rules, and the settings unless they are left out).
-- **Import.** A worker shows the Open dialog, reads the file (at most
-  8 MiB, a byte-order mark dropped) and sends `UiCommand::PreviewImport`;
-  the reducer parses it and counts it against the store (`ImportSummary`:
-  devices, entries, new, replaced, whether it holds settings) without
-  changing anything. The panel then shows the preview; the user picks Merge
-  or Replace and whether to take the file's settings, and confirms with
+- **Import.** A worker shows the Open dialog and reads the file through a
+  reader capped at `MAX_DOCUMENT_BYTES` (8 MiB, shared with the export), so
+  a file that grows while it is read cannot run away with memory; a
+  byte-order mark is dropped. It sends `UiCommand::PreviewImport`; the
+  reducer parses the document and counts it against the store
+  (`ImportSummary`: devices, entries, new, replaced, whether it holds
+  settings, how many applications would play on another output) without
+  changing anything. The parser refuses, before expanding anything, a
+  document over 8 MiB, 1,000 devices (or device shortcuts), 10,000 entries
+  or 10,000 application rules. A damaged record (an entry without a level
+  in range, a mute or lock that is not a flag, a device that is not an
+  object, settings that are not an object) is skipped, never read as a
+  default full-volume entry, and the document is judged after that: one
+  with no usable entry, rule or settings is refused as holding no usable
+  profiles. The panel then shows the preview; the user picks Merge or
+  Replace and whether to take the file's settings, and confirms with
   `UiCommand::ImportProfiles`. A bare copy of `profiles.json` is accepted
-  too. Every failure is named: not JSON, not a profile file, a newer format,
-  nothing in it, a file that cannot be read or is too large, a backend that
-  did not answer.
+  too. Every failure is named: not JSON, not a profile file, a newer
+  format, nothing usable, too large, a file that cannot be read, a backend
+  that did not answer, a write that failed.
 - **Applying an import.** Merge keeps the other entries and the metadata of
   known devices; replace keeps only the file's. Imported entries count as
   seen now, so the next cleanup does not undo the import. Application rules
-  follow the mode, a release still pending is never dropped, and an
-  application that loses its preferred output is marked for release.
-  Imported shortcuts that would share a combination keep the first, as on
-  load. The reducer then applies each playing application's saved level,
-  routes applications whose rules changed, and asks for an immediate write
-  (the debounce is skipped; the repository still rotates the previous
-  document into `.bak`). The reply carries the settings now in effect, which
-  the panel applies to what it holds itself (theme, shortcuts, autostart,
-  corner icon) without sending them back; the reducer thread applies an
-  autostart change to the registry like the toggle.
+  follow the mode; a pending release in the file is honoured unless the
+  application keeps a preference here, a release pending here is never
+  dropped, and an application that loses its preferred output is marked for
+  release. Imported shortcuts that would share a combination keep the
+  first, as on load (checked with sets, so thousands of bindings cost
+  nothing). Changes still waiting for the debounce are written first, so
+  the backup the import's own write rotates into `.bak` holds them. The
+  reducer then sends each playing application whose entry changed its
+  level (whatever the live view shows, since a restore may still be in
+  flight), restarts the lock's loop limit of those sessions only, and
+  routes applications whose rules changed. The import is written at once,
+  and answered only when the persistence thread confirms that write; a
+  failed write is answered as not saved (and retried as usual).
+- **Imported settings.** The reducer publishes the settings an import put
+  into effect in the snapshot (`imported_settings`, with a
+  `settings_sequence` that moves on each such import). The UI's snapshot
+  bridge — not the panel's drawing, so it happens even if the panel has
+  closed — applies them once to the theme, the shortcuts and autostart's
+  flag, and shows or hides the corner widget through the loop that owns
+  it; the reducer thread applies an autostart change to the registry like
+  the toggle.
 - **Cleanup.** `Settings.prune_after_days` (default 90) is read into
   `7..=365`, with zero meaning never; `UiCommand::SetPruneAfterDays` stores
   it the same way and prunes at once. `StateManager::prune` removes the
   entries whose time is strictly older than the age (an unknown time, the
   epoch, is kept) and forgets a device left with no entry once it has not
   been seen for as long, unless it is present, the default or bound to a
-  shortcut. An entry's time is when its level was last set or, at most a day
-  stale, when its application was last seen playing on the device, so a
-  level in daily use is never removed for being old. The reducer thread
+  shortcut. It never removes a locked entry, an entry of an application
+  with rules (a preferred output or a pending release), or one that is
+  playing. An entry's time is when its level was last set or, at most a
+  day stale, when its application was last seen playing on the device, so
+  a level in daily use is never removed for being old. The reducer thread
   prunes once at startup, after folding in the sessions the core hooked
-  during its bootstrap, and writes the result at once. The panel counts what
-  a cleanup would remove from the snapshot's `stored_entries` (every named
-  entry's time); stepping to an age that would remove entries, like "Clean
-  up now", waits for a confirmation.
+  during its bootstrap, and writes the result at once. The panel counts
+  what a cleanup would remove from the snapshot's `stored_entries` (every
+  named entry's time, zero for one a cleanup never removes); stepping to an
+  age that would remove entries, like "Clean up now", waits for a
+  confirmation.
+- **Upgrading.** Store schema version 2 marks that entry times mean "last
+  seen". A store of version 1 only knew when each level was last set: on
+  its first load every entry counts as seen now, the store is written as
+  version 2, and nothing is pruned for the rest of that run.
 - **Last seen.** A saved row of an application that is not playing shows
   that time as a caption ("Seen 3 days ago") when it is known.
 
+The dialog's owner is shared with the worker and read right before the
+dialog is shown; it is used only if it is still a window of this process,
+since the panel may have closed meanwhile. A worker that cannot enter its
+single-threaded apartment reports that instead of trying the dialog.
 The file dialogs sit behind the `FileDialogs` trait (`file_dialog.rs`), and
 the flow around them in `transfer.rs`; the tests replace the dialogs with a
 scripted stand-in and play the backend's part on the command channel, so no
@@ -575,7 +611,11 @@ cannot be read — or one under a `pid:` key — is dropped on its own.
 Saved levels not seen for `Settings.prune_after_days` are removed once at
 startup and whenever the age changes, and that write, like an import's, is
 handed to the persistence thread at once instead of after the debounce (see
-"Profiles: export, import and cleanup").
+"Profiles: export, import and cleanup"). The persistence thread writes every
+request it was given, in order, even once the reducer has stopped listening;
+on shutdown the reducer hands over every pending write and waits (at most
+five seconds) for the answers to all writes in flight, including ones sent
+before shutdown, so an import queued behind an earlier save is never lost.
 
 ## Hardening
 
