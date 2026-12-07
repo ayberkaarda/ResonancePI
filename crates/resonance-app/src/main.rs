@@ -591,37 +591,61 @@ fn print_session_list(sessions: &Arc<Mutex<Vec<SessionSnapshot>>>) {
 }
 
 fn print_startup(startup: &CoreStartup) {
-    println!("active render endpoints ({}):", startup.endpoints.len());
+    print!("{}", startup_report(startup));
+}
+
+/// What the diagnostic modes print about the bootstrap. Only playback
+/// devices carry the index `switch` takes; recording devices are listed
+/// with a dash, so an index printed beside a microphone can never switch
+/// the speakers.
+fn startup_report(startup: &CoreStartup) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "active render endpoints ({}), by the index `switch` takes:",
+        startup.endpoints.len()
+    );
     for (index, endpoint) in startup.endpoints.iter().enumerate() {
-        println!("  [{index}] {}", endpoint.friendly_name);
-        println!("       id    = {}", endpoint.id);
-        println!("       state = {:?}", endpoint.state);
+        let _ = writeln!(out, "  [{index}] {}", endpoint.friendly_name);
+        let _ = writeln!(out, "       id    = {}", endpoint.id);
+        let _ = writeln!(out, "       state = {:?}", endpoint.state);
     }
-    match &startup.default_render {
-        Some(id) => println!("default render endpoint (console role): {id}"),
-        None => println!("default render endpoint (console role): <none>"),
-    }
-    println!(
-        "active capture endpoints ({}):",
+    let _ = writeln!(
+        out,
+        "default render endpoint (console role): {}",
+        startup.default_render.as_deref().unwrap_or("<none>")
+    );
+    let _ = writeln!(
+        out,
+        "active capture endpoints ({}), not switchable from here:",
         startup.capture_endpoints.len()
     );
-    for (index, endpoint) in startup.capture_endpoints.iter().enumerate() {
-        println!("  [{index}] {}", endpoint.friendly_name);
-        println!("       id    = {}", endpoint.id);
-        println!("       state = {:?}", endpoint.state);
+    for endpoint in &startup.capture_endpoints {
+        let _ = writeln!(out, "  -   {}", endpoint.friendly_name);
+        let _ = writeln!(out, "       id    = {}", endpoint.id);
+        let _ = writeln!(out, "       state = {:?}", endpoint.state);
     }
-    match &startup.capture_defaults.console {
-        Some(id) => println!("default capture endpoint (console role): {id}"),
-        None => println!("default capture endpoint (console role): <none>"),
-    }
-    println!(
+    let _ = writeln!(
+        out,
+        "default capture endpoint (console role): {}",
+        startup
+            .capture_defaults
+            .console
+            .as_deref()
+            .unwrap_or("<none>")
+    );
+    let _ = writeln!(
+        out,
         "default endpoint switching available: {}",
         startup.switching_available
     );
-    println!(
+    let _ = writeln!(
+        out,
         "per-app output routing available: {}",
         startup.routing_available
     );
+    out
 }
 
 fn describe_event(event: &AudioEvent) -> String {
@@ -685,5 +709,48 @@ fn describe_error(err: &CoreError) -> String {
             format!("device enumeration failed: {message}")
         }
         CoreError::Other(message) => message.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use resonance_core::messages::{DataFlow, EndpointState, RoleDefaults};
+
+    fn view(id: &str, name: &str, flow: DataFlow) -> EndpointView {
+        EndpointView {
+            id: Arc::from(id),
+            friendly_name: Arc::from(name),
+            state: EndpointState::Active,
+            flow: Some(flow),
+        }
+    }
+
+    /// The indices printed are the ones `switch` takes, which are the
+    /// playback devices' alone: no microphone is printed with one.
+    #[test]
+    fn only_playback_devices_are_printed_with_a_switch_index() {
+        let startup = CoreStartup {
+            endpoints: vec![
+                view("a", "Speakers", DataFlow::Render),
+                view("b", "Headphones", DataFlow::Render),
+            ],
+            capture_endpoints: vec![view("m", "Microphone", DataFlow::Capture)],
+            default_render: Some(Arc::from("a")),
+            role_defaults: RoleDefaults::default(),
+            capture_defaults: RoleDefaults::default(),
+            switching_available: true,
+            routing_available: false,
+        };
+        let report = startup_report(&startup);
+        assert!(report.contains("  [0] Speakers"));
+        assert!(report.contains("  [1] Headphones"));
+        assert!(report.contains("  -   Microphone"));
+        assert!(!report.contains("] Microphone"), "{report}");
+        let indexed = report
+            .lines()
+            .filter(|line| line.starts_with("  ["))
+            .count();
+        assert_eq!(indexed, startup_endpoints_snapshot(&startup).len());
     }
 }
