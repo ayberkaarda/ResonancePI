@@ -700,7 +700,8 @@ mod lenient {
         read(d, read_id, || None)
     }
 
-    /// Anything but an object reads as no rules; inside it, an entry that
+    /// Anything but an object reads as no rules; inside it, an entry that is
+    /// not an object itself (serde would read a list positionally), one that
     /// cannot be read, one under a `pid:` key and one that says nothing are
     /// dropped on their own.
     pub fn apps<'de, D: Deserializer<'de>>(
@@ -710,7 +711,7 @@ mod lenient {
             let entries = HashMap::<ProcessKey, Value>::deserialize(value)?;
             Ok(entries
                 .into_iter()
-                .filter(|(process, _)| has_stable_identity(process))
+                .filter(|(process, rules)| has_stable_identity(process) && rules.is_object())
                 .filter_map(|(process, rules)| {
                     super::AppRules::deserialize(rules)
                         .ok()
@@ -1511,6 +1512,8 @@ mod tests {
                 "pid:4120": { "preferred_endpoint": "{headset}" },
                 "obs64.exe": "{headset}",
                 "steam.exe": [1, 2],
+                "player.exe": [null, true],
+                "game.exe": ["{headset}", false],
                 "mpv.exe": { "preferred_endpoint": "{speakers}", "clear_pending": null, "extra": 1 }
             }
         }"#;
