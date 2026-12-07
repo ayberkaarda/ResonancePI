@@ -270,22 +270,28 @@ impl OverlayState {
         self.send(UiCommand::SetWidgetVisible(visible));
     }
 
+    /// Picking the choice already in effect — the theme setters below too —
+    /// sends nothing, so it neither dirties the store nor wakes the widget
+    /// and the tray.
     fn set_theme_mode(&self, mode: ThemeMode) {
-        self.shared.appearance.set_mode(mode);
-        self.send(UiCommand::SetThemeMode(mode));
+        if self.shared.appearance.set_mode(mode) {
+            self.send(UiCommand::SetThemeMode(mode));
+        }
     }
 
     /// Puts a preset into effect everywhere at once and asks the backend to
     /// keep it.
     fn set_theme(&self, theme: ThemeId) {
-        self.shared.appearance.set_theme(theme);
-        self.send(UiCommand::SetTheme(theme));
+        if self.shared.appearance.set_theme(theme) {
+            self.send(UiCommand::SetTheme(theme));
+        }
     }
 
     /// Replaces the preset's accent, or with `None` returns to it.
     fn set_accent(&self, accent: Option<AccentId>) {
-        self.shared.appearance.set_accent(accent);
-        self.send(UiCommand::SetAccent(accent));
+        if self.shared.appearance.set_accent(accent) {
+            self.send(UiCommand::SetAccent(accent));
+        }
     }
 
     fn send(&self, command: UiCommand) {
@@ -3561,6 +3567,22 @@ mod tests {
         );
         assert_eq!(s.shared.appearance.theme(), ThemeId::Sakura);
         assert_eq!(s.view, View::Appearance, "the picker stays open");
+    }
+
+    /// Choosing what is already in effect sends nothing, so it neither
+    /// dirties the store nor wakes the widget and the tray.
+    #[test]
+    fn picking_the_active_preset_or_accent_again_sends_nothing() {
+        let (mut s, rx) = appearance_state();
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        let layout = appearance_layout(headless_panel());
+
+        // Violet and "Theme default" are the ones in effect.
+        ui.click(&mut s, layout.swatches[0].center());
+        ui.click(&mut s, layout.accents[0].center());
+        s.set_theme_mode(ThemeMode::Dark);
+        assert_eq!(rx.try_iter().count(), 0);
     }
 
     #[test]

@@ -375,27 +375,37 @@ impl Appearance {
         decode_mode(self.mode.load(Ordering::Relaxed))
     }
 
-    pub(crate) fn set_mode(&self, mode: ThemeMode) {
-        self.mode.store(encode_mode(mode), Ordering::Relaxed);
-        self.notify();
+    /// Returns whether the mode changed; picking the one in effect is a
+    /// no-op that tells nobody.
+    pub(crate) fn set_mode(&self, mode: ThemeMode) -> bool {
+        self.store(&self.mode, encode_mode(mode))
     }
 
     pub(crate) fn theme(&self) -> ThemeId {
         decode_theme(self.theme.load(Ordering::Relaxed))
     }
 
-    pub(crate) fn set_theme(&self, theme: ThemeId) {
-        self.theme.store(encode_theme(theme), Ordering::Relaxed);
-        self.notify();
+    /// Returns whether the preset changed, as [`Appearance::set_mode`] does.
+    pub(crate) fn set_theme(&self, theme: ThemeId) -> bool {
+        self.store(&self.theme, encode_theme(theme))
     }
 
     pub(crate) fn accent(&self) -> Option<AccentId> {
         decode_accent(self.accent.load(Ordering::Relaxed))
     }
 
-    pub(crate) fn set_accent(&self, accent: Option<AccentId>) {
-        self.accent.store(encode_accent(accent), Ordering::Relaxed);
-        self.notify();
+    /// Returns whether the accent changed, as [`Appearance::set_mode`] does.
+    pub(crate) fn set_accent(&self, accent: Option<AccentId>) -> bool {
+        self.store(&self.accent, encode_accent(accent))
+    }
+
+    /// Stores one encoded choice and tells the watchers if it changed.
+    fn store(&self, slot: &AtomicU8, value: u8) -> bool {
+        let changed = slot.swap(value, Ordering::Relaxed) != value;
+        if changed {
+            self.notify();
+        }
+        changed
     }
 
     /// Asks for [`WM_THEME_CHANGED`] to be posted to `window` whenever the
@@ -931,6 +941,17 @@ mod tests {
         assert_eq!(decode_theme(200), ThemeId::Violet);
         assert_eq!(decode_accent(0), None);
         assert_eq!(decode_accent(200), None);
+    }
+
+    #[test]
+    fn picking_what_is_already_in_effect_changes_nothing() {
+        let appearance = Appearance::new(ThemeMode::Dark, ThemeId::Ember, Some(AccentId::Sky));
+        assert!(!appearance.set_mode(ThemeMode::Dark));
+        assert!(!appearance.set_theme(ThemeId::Ember));
+        assert!(!appearance.set_accent(Some(AccentId::Sky)));
+        assert!(appearance.set_theme(ThemeId::Forest));
+        assert!(appearance.set_accent(None));
+        assert!(!appearance.set_accent(None));
     }
 
     #[test]
