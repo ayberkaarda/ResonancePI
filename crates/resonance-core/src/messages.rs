@@ -60,6 +60,91 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// One of the interface's colour presets.
+///
+/// Each preset is a light and a dark table of the same colour tokens, so
+/// switching changes colour only; [`ThemeMode`] picks which of the two
+/// tables is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeId {
+    #[default]
+    Violet,
+    Midnight,
+    Graphite,
+    Sakura,
+    Ember,
+    Forest,
+}
+
+impl ThemeId {
+    /// Every preset, in the order a picker lists them.
+    pub const ALL: [ThemeId; 6] = [
+        ThemeId::Violet,
+        ThemeId::Midnight,
+        ThemeId::Graphite,
+        ThemeId::Sakura,
+        ThemeId::Ember,
+        ThemeId::Forest,
+    ];
+
+    /// The name shown to the user.
+    pub fn name(self) -> &'static str {
+        match self {
+            ThemeId::Violet => "Violet",
+            ThemeId::Midnight => "Midnight",
+            ThemeId::Graphite => "Graphite",
+            ThemeId::Sakura => "Sakura",
+            ThemeId::Ember => "Ember",
+            ThemeId::Forest => "Forest",
+        }
+    }
+}
+
+/// An accent colour that replaces the active theme's own.
+///
+/// Stored as `Option<AccentId>`: `None` keeps the theme's accent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccentId {
+    Violet,
+    Cyan,
+    Mint,
+    Orange,
+    Rose,
+    Gold,
+    Sky,
+}
+
+impl AccentId {
+    /// Every accent, in the order a picker lists them.
+    pub const ALL: [AccentId; 7] = [
+        AccentId::Violet,
+        AccentId::Cyan,
+        AccentId::Mint,
+        AccentId::Orange,
+        AccentId::Rose,
+        AccentId::Gold,
+        AccentId::Sky,
+    ];
+
+    /// The name shown to the user.
+    pub fn name(self) -> &'static str {
+        match self {
+            AccentId::Violet => "Violet",
+            AccentId::Cyan => "Cyan",
+            AccentId::Mint => "Mint",
+            AccentId::Orange => "Orange",
+            AccentId::Rose => "Rose",
+            AccentId::Gold => "Gold",
+            AccentId::Sky => "Sky",
+        }
+    }
+
+    /// Position in [`AccentId::ALL`].
+    pub fn index(self) -> usize {
+        self as usize
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RoleSet {
     pub console: bool,
