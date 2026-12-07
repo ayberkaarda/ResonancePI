@@ -3,8 +3,8 @@
 [English](README.md) | [Türkçe](README.tr.md)
 
 A lightweight Windows background tool that remembers each application's
-volume and mute state per audio output device, and restores it
-automatically whenever the default device changes.
+volume and mute state per audio device — outputs and microphones alike —
+and restores it automatically whenever the default device changes.
 
 WASAPI keeps a running application's session volume attached to whichever
 physical output it was created on; Windows itself does nothing to restore
@@ -41,6 +41,15 @@ overlay is open and comes back once it's closed:
 
 <img src="docs/screenshots/panel.png" alt="The full overlay panel, showing device tabs and a per-application volume slider" width="320">
 
+The **Output / Input** switch in the panel's title bar turns the same view
+to the recording devices: a tab per microphone, the level and mute of each
+application recording from it, and "Make default" to make it the default
+input. An application's microphone level is saved apart from its output
+level, so changing one never moves the other. The volume lock works on
+microphone levels too; choosing where an application plays ("Play on")
+belongs to its output rows. The corner widget, the tray and the device
+shortcuts stay on the outputs.
+
 Press and hold the icon to drag it anywhere on screen; it stays there
 across restarts. Right-click it and choose "Hide icon" to hide it; bring it
 back from the tray menu's "Show corner icon" item or the panel's settings.
@@ -58,10 +67,12 @@ refreshed.
 
 Settings › Profiles keeps the saved levels safe and tidy:
 
-- **Export…** saves every saved level, lock and preferred output to a JSON
-  file (`resonance-profiles-YYYY-MM-DD.json` by default), with your
-  settings too unless "Include settings" is off.
-- **Import…** opens such a file (or a copy of `profiles.json`) and shows
+- **Export…** saves every saved level (output and microphone), lock and
+  preferred output to a JSON file (`resonance-profiles-YYYY-MM-DD.json` by
+  default), with your settings too unless "Include settings" is off.
+- **Import…** opens such a file (or a copy of `profiles.json`; files
+  exported by earlier versions are read too, with every device in them an
+  output) and shows
   what it holds before anything changes: devices, entries, how many are new
   and how many replace a saved one. Choose **Merge** to add them to what is
   saved, or **Replace** to keep only the file's, and whether to take its
@@ -97,6 +108,10 @@ of the normal user workflow.
   if it is missing, the "Play on" choice in an application's rules is shown
   disabled and everything else keeps working. A stream that is already
   playing may need to restart before Windows moves it.
+- **Microphone levels are the per-application capture levels Windows
+  keeps**, which its own volume mixer does not show. An application with
+  automatic gain control may set its level again on its own; lock the level
+  to hold it.
 - **One profile entry per executable, not per session.** An application
   that opens more than one simultaneous audio session (rare, but it
   happens) shares a single saved volume/mute entry across all of them —

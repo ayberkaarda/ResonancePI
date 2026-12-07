@@ -2,9 +2,10 @@
 
 Kept current as the implementation progresses. See ADR-0001 (language),
 ADR-0002 (the undocumented `IPolicyConfig` API), ADR-0003 (UI framework),
-ADR-0004 (the overlay memory budget), ADR-0005 (the corner widget) and
-ADR-0006 (per-app routing through the undocumented `AudioPolicyConfig`) for
-the reasoning behind the choices below.
+ADR-0004 (the overlay memory budget), ADR-0005 (the corner widget),
+ADR-0006 (per-app routing through the undocumented `AudioPolicyConfig`) and
+ADR-0007 (recording devices and how their levels are stored) for the
+reasoning behind the choices below.
 
 ## Problem
 
@@ -18,7 +19,9 @@ endpoint, and re-applies the right profile whenever the default endpoint
 changes or a new session appears — surfaced through a small always-on-top
 overlay, a tray icon, and configurable global keyboard shortcuts: one that
 shows the overlay, one that moves to the next output device, and one per
-device.
+device. Recording devices are handled the same way: each application's
+microphone level is kept per recording device, apart from its output
+levels (see "Recording devices" below).
 
 ## Component diagram
 
@@ -210,7 +213,9 @@ A device shortcut resolves its device against the newest snapshot. Only
 playback endpoints count: endpoint events and views carry their flow, read
 from the device on the core thread (a flow the device will not report stays
 unknown, and such an endpoint is never switched or cycled to), and the
-reducer drops recording devices. Removals reach the reducer through the
+reducer lists recording devices apart (`Snapshot.capture_endpoints`), so
+they never reach the shortcuts, the cycle or the widget; a device shortcut
+for a recording device is refused. Removals reach the reducer through the
 core thread too, after any state change reported before them, and the
 reducer ignores state changes for an endpoint it saw removed until it is
 added again. A device that is not present is left alone; the cycle goes to the
@@ -314,6 +319,44 @@ choice reads "Unavailable", since Windows may still hold an earlier
 override. The card's controls are reached by Tab with the usual focus ring;
 Escape closes the list of outputs, then the card, then the panel.
 
+## Recording devices
+
+The panel's title bar carries an Output/Input switch (the segmented control
+of the design system). On Input the device tabs, the device line and the
+application rows show the recording devices instead; each side keeps its
+own selected device.
+
+- **Core.** The bootstrap lists the active capture endpoints beside the
+  render ones and hooks the sessions of each with the same
+  `IAudioSessionManager2` machinery; a recording device added or enabled
+  later is hooked too. A capture list that cannot be read is logged and
+  skipped, so playback is managed either way. `CoreStartup` carries the
+  capture endpoints and the capture default of each role.
+- **Reducer.** Recording devices are kept in the live view with their flow
+  and published apart (`capture_endpoints`, `capture_default`, the
+  multimedia role's default input). Their sessions are restored on creation
+  and recorded on change exactly like output sessions, under their own
+  endpoint. A new default input resyncs and restores its sessions without
+  starting a new switch generation, so nothing in flight for playback is
+  superseded. `SwitchEndpoint` takes a present recording device too and
+  sends the configured roles (`Settings.switch_roles`); `IPolicyConfig`
+  takes any endpoint id, and an id names one flow, so the same call makes a
+  microphone the default input.
+- **Storage.** Levels stay keyed by endpoint id and process. Windows never
+  gives a playback and a recording device the same id, even for one
+  headset, so an application's microphone level and its output level are
+  two entries that cannot overwrite each other. Each stored device records
+  its flow (`EndpointProfile.flow`, store schema 3) so a remembered device
+  that is not present can still be told apart; see ADR-0007.
+- **Rules.** The volume lock belongs to an entry and works on microphone
+  levels unchanged. Per-app output stays a playback rule: a session on a
+  recording device is never routed, a recording device is never a
+  preferred output, and an input row's rules card holds the lock alone.
+- **What stays on the outputs.** The corner widget, the tray, the device
+  shortcuts and the "next device" shortcut read the playback list only.
+- An input row mutes with a microphone glyph; the empty state says
+  "Nothing recording from …" and a machine with no recording device says so.
+
 ## Profiles: export, import and cleanup
 
 Settings › Profiles exports the saved levels to a file, imports one, and
@@ -334,9 +377,14 @@ only thing that applies it, so the store keeps one owner.
   compared as canonical paths, without regard to case), writes to a staging
   file of its own (a fresh, uniquely named file, created exclusively, so no
   existing file is ever truncated) and moves it into place. The document is
-  `{ "format": "resonance-profiles", "version": 1, "exported_at", "store" }`,
-  where `store` has the repository's own shape (endpoints with their locks,
-  the application rules, and the settings unless they are left out).
+  `{ "format": "resonance-profiles", "version": 2, "exported_at", "store" }`,
+  where `store` has the repository's own shape (endpoints with their flow
+  and locks, the application rules, and the settings unless they are left
+  out). Version 1 documents (written before recording devices) are still
+  read, every device in them as a playback device; so is a backup of a
+  store older than schema 3. A build that only knows version 1 refuses a
+  version 2 file as a newer format instead of taking its microphones for
+  outputs.
 - **Import.** A worker shows the Open dialog and reads the file through a
   reader capped at `MAX_DOCUMENT_BYTES` (8 MiB, shared with the export), so
   a file that grows while it is read cannot run away with memory; a
@@ -408,10 +456,13 @@ only thing that applies it, so the store keeps one owner.
   confirmation.
 - **Upgrading.** Store schema version 2 marks that entry times mean "last
   seen". A store of version 1 only knew when each level was last set: on
-  its first load every entry counts as seen now, the store is written as
-  version 2, and the startup cleanup is skipped in that run
-  (`StateManager::prune_at_startup`); a cleanup the user confirms later in
-  the same run goes ahead.
+  its first load every entry counts as seen now and the startup cleanup is
+  skipped in that run (`StateManager::prune_at_startup`); a cleanup the
+  user confirms later in the same run goes ahead. Schema version 3 adds
+  each device's flow; a store of version 2 or older only held playback
+  devices, so each of its devices is marked as one. Either upgrade is
+  written back at once at the current version, and the repository's usual
+  rotation leaves the old document in `.bak`.
 - **Last seen.** A saved row of an application that is not playing shows
   that time as a caption ("Seen 3 days ago") when it is known.
 
@@ -497,7 +548,8 @@ resonance/
     ├── ADR-0003-ui-framework.md
     ├── ADR-0004-overlay-memory-budget.md
     ├── ADR-0005-corner-widget.md
-    └── ADR-0006-per-app-routing.md
+    ├── ADR-0006-per-app-routing.md
+    └── ADR-0007-recording-devices.md
 ```
 
 `resonance-state` must compile and test on any OS, with no dependency on
@@ -542,8 +594,10 @@ Single source of truth: `crates/resonance-core/src/messages.rs`.
   the overlay, quit).
 - `Snapshot` — an owned, cheaply-cloneable read model published by the
   reducer after each step; the only thing the UI thread ever sees of the
-  rest of the system. Besides endpoints and live sessions (each with its
-  process id, for the icon lookup) it carries every endpoint the store
+  rest of the system. Besides the playback endpoints, the recording ones
+  (`capture_endpoints`, with `capture_default`) and live sessions on both
+  (each with its process id, for the icon lookup) it carries every playback
+  endpoint the store
   remembers (so a shortcut can name a device that is unplugged), the saved
   entries for the endpoints present (each with its lock) and whether switching is available — reported by the
   audio core at startup, false in a build without the `switching`
