@@ -230,6 +230,11 @@ impl StateManager {
                 profile
                     .sessions
                     .iter()
+                    // A `pid:` key is never saved by this build, but a profile
+                    // written by an older one may hold such an entry. Its pid
+                    // may belong to another program by now, so it is never
+                    // shown as a saved application.
+                    .filter(|(process, _)| !process.starts_with("pid:"))
                     .map(move |(process, entry)| SavedEntryView {
                         endpoint: endpoint.clone(),
                         process: process.clone(),
@@ -1484,6 +1489,40 @@ mod tests {
         assert_eq!(saved, vec![(HEADPHONES, "spotify.exe")]);
         assert!((snapshot.saved[0].volume - 0.40).abs() < 1e-6);
         assert_eq!(snapshot.live_sessions[0].pid, 4242);
+    }
+
+    #[test]
+    fn a_legacy_pid_entry_loaded_from_disk_is_not_listed_as_saved() {
+        let mut store = ProfileStore::default();
+        let mut sessions = HashMap::new();
+        for process in ["pid:4242", "spotify.exe"] {
+            sessions.insert(
+                ProcessKey::from(process),
+                SessionEntry {
+                    volume: 0.5,
+                    muted: false,
+                    updated_at: SystemTime::now(),
+                },
+            );
+        }
+        store.endpoints.insert(
+            id(HEADPHONES),
+            EndpointProfile {
+                friendly_name: "Headphones".to_owned(),
+                last_seen: SystemTime::now(),
+                sessions,
+            },
+        );
+        let mut m = StateManager::from_store(store);
+        m.handle_audio_event(endpoint_added(HEADPHONES, "Headphones"));
+
+        let saved: Vec<String> = m
+            .snapshot()
+            .saved
+            .iter()
+            .map(|e| e.process.to_string())
+            .collect();
+        assert_eq!(saved, vec!["spotify.exe".to_owned()]);
     }
 
     #[test]
