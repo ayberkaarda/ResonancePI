@@ -1,4 +1,4 @@
-//! Overlay widget and notification-area icon for Resonance.
+//! Overlay panel, corner widget and notification-area icon for Resonance.
 //!
 //! This crate is self-contained: it is handed a command sender and a snapshot
 //! receiver and drives the whole interface from those two channels. It holds no
@@ -33,11 +33,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::{Receiver, Sender};
-use resonance_core::messages::{HotkeyConfig, Snapshot, UiCommand};
+use resonance_core::messages::{HotkeyConfig, Snapshot, ThemeMode, UiCommand};
 
 use app::{lock, ResonanceApp};
 use hotkey::HotkeyControl;
 use overlay::{overlay_viewport, OverlayState};
+use theme::Appearance;
 
 /// Something that asks the interface to change, raised from the tray icon or
 /// the keyboard shortcut rather than from the interface itself.
@@ -46,9 +47,50 @@ pub(crate) enum UiSignal {
     ToggleOverlay,
     /// Put the corner widget back on screen, raised from the tray menu.
     ShowWidget,
-    /// Take the corner widget off screen, raised from its own menu.
+    /// Take the corner widget off screen, raised from its own menu or the
+    /// tray menu.
     HideWidget,
+    /// Turn "start with Windows" on or off, raised from the tray menu.
+    SetAutostart(bool),
     Quit,
+}
+
+/// The settings saved by the backend that the interface needs before the
+/// first snapshot arrives.
+#[derive(Debug, Clone, Copy)]
+pub struct InitialSettings {
+    /// The shortcut to register at startup.
+    pub hotkey: HotkeyConfig,
+    /// Whether "start with Windows" is on.
+    pub autostart: bool,
+    /// Whether the corner widget is on screen.
+    pub widget_visible: bool,
+    /// Where the corner widget was last dragged to, or `None` to dock it to
+    /// its default corner.
+    pub widget_position: Option<(f32, f32)>,
+    /// Light, dark, or following Windows.
+    pub theme_mode: ThemeMode,
+}
+
+/// Settings that more than one of the interface's threads reads and changes:
+/// the overlay's settings view, the tray menu and the corner widget.
+///
+/// Each value is the interface's own record of what is in effect; every
+/// change is also sent to the backend as a `UiCommand` to be stored.
+pub(crate) struct SharedSettings {
+    pub(crate) appearance: Appearance,
+    pub(crate) autostart: AtomicBool,
+    pub(crate) widget_visible: AtomicBool,
+}
+
+impl SharedSettings {
+    pub(crate) fn new(autostart: bool, widget_visible: bool, theme_mode: ThemeMode) -> Self {
+        Self {
+            appearance: Appearance::new(theme_mode),
+            autostart: AtomicBool::new(autostart),
+            widget_visible: AtomicBool::new(widget_visible),
+        }
+    }
 }
 
 /// A way to nudge the overlay, when there is one.
@@ -86,40 +128,22 @@ impl ExitFlags {
 
 /// Runs the interface until the user quits.
 ///
-/// Sets up the notification-area icon and the system-wide keyboard shortcut,
-/// then waits. The overlay window and everything behind it are created the
-/// first time the user toggles it and destroyed again each time it is
-/// dismissed.
+/// Sets up the notification-area icon, the corner widget and the system-wide
+/// keyboard shortcut, then waits. The overlay window and everything behind it
+/// are created the first time the user toggles it and destroyed again each
+/// time it is dismissed.
 ///
 /// `ui_cmd_tx` carries everything the user does to the backend. `snapshot_rx`
 /// delivers the state to display; only the newest snapshot is ever rendered,
 /// and older ones are discarded without being drawn.
 ///
-/// `initial_hotkey` is the shortcut to register at startup, which the backend
-/// reads from the saved settings. The user can record a different one from the
-/// settings panel; that change is registered here and sent back over
-/// `ui_cmd_tx` for the backend to store.
-///
-/// `initial_autostart` is the "start with Windows" setting read from the
-/// saved settings at startup. The user can toggle it from the settings panel;
-/// that change is sent back over `ui_cmd_tx` for the backend to store.
-///
-/// `initial_widget_visible` is whether the corner widget is on screen, read
-/// from the saved settings at startup. The user can hide it from the widget's
-/// own menu and bring it back from the tray menu; either change is applied
-/// here and sent back over `ui_cmd_tx` for the backend to store.
-///
-/// `initial_widget_position` is where the corner widget was last dragged to,
-/// or `None` to let it dock to its default corner. The widget sends its own
-/// `UiCommand::SetWidgetPosition` when a drag ends, so this is only ever read
-/// at startup.
+/// `initial` holds the saved settings the interface needs before any snapshot
+/// has arrived. Every later change to them is applied here first and then
+/// sent back over `ui_cmd_tx` for the backend to store.
 pub fn run(
     ui_cmd_tx: Sender<UiCommand>,
     snapshot_rx: Receiver<Snapshot>,
-    initial_hotkey: HotkeyConfig,
-    initial_autostart: bool,
-    initial_widget_visible: bool,
-    initial_widget_position: Option<(f32, f32)>,
+    initial: InitialSettings,
 ) -> eframe::Result {
     let (signal_tx, signal_rx) = crossbeam_channel::unbounded::<UiSignal>();
     let (bridge_shutdown_tx, bridge_shutdown_rx) = crossbeam_channel::bounded::<()>(0);
@@ -127,6 +151,11 @@ pub fn run(
     let waker: Waker = Arc::new(Mutex::new(None));
     let latest_snapshot: Arc<Mutex<Option<Snapshot>>> = Arc::new(Mutex::new(None));
     let exit_flags = ExitFlags::default();
+    let shared = Arc::new(SharedSettings::new(
+        initial.autostart,
+        initial.widget_visible,
+        initial.theme_mode,
+    ));
 
     spawn_snapshot_bridge(
         snapshot_rx,
@@ -135,9 +164,31 @@ pub fn run(
         waker.clone(),
     );
 
+    // The shortcut is shared with the settings view, which re-registers it
+    // when the user records a new combination, and with the tray menu, which
+    // names it. It is released once everything holding it has let go.
+    let hotkey = {
+        let signal_tx = signal_tx.clone();
+        let waker = waker.clone();
+        HotkeyControl::new(initial.hotkey, move || {
+            if signal_tx.send(UiSignal::ToggleOverlay).is_ok() {
+                wake(&waker);
+            }
+        })
+    };
+
+    if !hotkey.apply(initial.hotkey) {
+        tracing::info!("the overlay shortcut is unavailable; use the tray icon instead");
+    }
+
     // Held for its side effect: the icon disappears when it is dropped, at the
     // end of this function.
-    let _tray = match tray::spawn(signal_tx.clone(), waker.clone()) {
+    let _tray = match tray::spawn(
+        signal_tx.clone(),
+        waker.clone(),
+        Arc::clone(&shared),
+        Arc::clone(&hotkey),
+    ) {
         Ok(tray) => Some(tray),
         Err(err) => {
             tracing::error!(error = %err, "could not create the tray icon");
@@ -154,14 +205,15 @@ pub fn run(
     // the endpoints it lists come from — and sends the two commands it owns
     // (switching an endpoint, recording where it was dragged to) straight to
     // the backend, since neither needs anything from this thread.
-    let widget = match widget::spawn(
-        signal_tx.clone(),
-        ui_cmd_tx.clone(),
-        waker.clone(),
-        Arc::clone(&latest_snapshot),
-        initial_widget_visible,
-        initial_widget_position,
-    ) {
+    let widget = match widget::spawn(widget::WidgetContext {
+        signal_tx: signal_tx.clone(),
+        ui_cmd_tx: ui_cmd_tx.clone(),
+        waker: waker.clone(),
+        snapshot: Arc::clone(&latest_snapshot),
+        shared: Arc::clone(&shared),
+        hotkey: Arc::clone(&hotkey),
+        position: initial.widget_position,
+    }) {
         Ok(widget) => Some(widget),
         Err(err) => {
             tracing::error!(error = %err, "could not create the corner widget");
@@ -169,27 +221,10 @@ pub fn run(
         }
     };
 
-    // The shortcut is shared with the settings panel, which re-registers it
-    // when the user records a new combination. It is released once both this
-    // function and the panel have let go of it.
-    let hotkey = {
-        let signal_tx = signal_tx.clone();
-        let waker = waker.clone();
-        HotkeyControl::new(initial_hotkey, move || {
-            if signal_tx.send(UiSignal::ToggleOverlay).is_ok() {
-                wake(&waker);
-            }
-        })
-    };
-
-    if !hotkey.apply(initial_hotkey) {
-        tracing::info!("the overlay shortcut is unavailable; use the tray icon instead");
-    }
-
     let state = Arc::new(Mutex::new(OverlayState::new(
         ui_cmd_tx.clone(),
         Arc::clone(&hotkey),
-        initial_autostart,
+        Arc::clone(&shared),
     )));
 
     let result = main_loop(MainLoopContext {
@@ -200,7 +235,7 @@ pub fn run(
         waker: &waker,
         exit_flags: &exit_flags,
         widget: widget.as_ref(),
-        initial_widget_visible,
+        shared: &shared,
     });
 
     // Stops the bridge thread before the channels it holds go away.
@@ -219,12 +254,11 @@ struct MainLoopContext<'a> {
     waker: &'a Waker,
     exit_flags: &'a ExitFlags,
     widget: Option<&'a widget::Widget>,
-    /// Whether the corner widget is currently meant to be on screen — the
-    /// same thing `Settings.widget_visible` records, kept here too so the
-    /// panel's open/close handling below can tell whether the widget was
-    /// showing before it hid it for the panel, without that temporary hide
-    /// ever touching the saved setting.
-    initial_widget_visible: bool,
+    /// Holds whether the corner widget is meant to be on screen — the same
+    /// thing `Settings.widget_visible` records — so the panel's open/close
+    /// handling below can put it back after hiding it for the panel, without
+    /// that temporary hide ever touching the saved setting.
+    shared: &'a Arc<SharedSettings>,
 }
 
 /// Sleeps until something asks for the overlay, shows it, and sleeps again.
@@ -237,9 +271,8 @@ fn main_loop(ctx: MainLoopContext<'_>) -> eframe::Result {
         waker,
         exit_flags,
         widget,
-        initial_widget_visible,
+        shared,
     } = ctx;
-    let mut widget_visible = initial_widget_visible;
 
     loop {
         match signal_rx.recv() {
@@ -249,13 +282,13 @@ fn main_loop(ctx: MainLoopContext<'_>) -> eframe::Result {
             // afterwards, in that order: the visible state is what the user
             // asked for, and storing it is bookkeeping that must not decide
             // whether the widget moves.
-            Ok(UiSignal::ShowWidget) => {
-                widget_visible = true;
-                set_widget_visible(ui_cmd_tx, widget, true);
-            }
-            Ok(UiSignal::HideWidget) => {
-                widget_visible = false;
-                set_widget_visible(ui_cmd_tx, widget, false);
+            Ok(UiSignal::ShowWidget) => set_widget_visible(ui_cmd_tx, shared, widget, true),
+            Ok(UiSignal::HideWidget) => set_widget_visible(ui_cmd_tx, shared, widget, false),
+            Ok(UiSignal::SetAutostart(enabled)) => {
+                shared.autostart.store(enabled, Ordering::Relaxed);
+                if ui_cmd_tx.send(UiCommand::SetAutostart(enabled)).is_err() {
+                    tracing::warn!("the backend had already stopped when autostart was toggled");
+                }
             }
             Ok(UiSignal::Quit) => {
                 if ui_cmd_tx.send(UiCommand::Quit).is_err() {
@@ -268,13 +301,11 @@ fn main_loop(ctx: MainLoopContext<'_>) -> eframe::Result {
                 // once is visual clutter the panel already makes redundant —
                 // it opens from the same click/shortcut/menu the widget
                 // offers. Hidden here only for the panel's lifetime, not
-                // recorded as a setting: a widget the user explicitly hid
-                // stays hidden through this too, since `widget_visible` is
-                // `false` in that case and neither call below runs.
-                if widget_visible {
-                    if let Some(widget) = widget {
-                        widget.hide();
-                    }
+                // recorded as a setting. Afterwards it comes back only if
+                // the setting still says so: the settings view and the tray
+                // menu can both change it while the panel is up.
+                if let Some(widget) = widget {
+                    widget.hide();
                 }
 
                 show_overlay_until_closed(
@@ -286,7 +317,7 @@ fn main_loop(ctx: MainLoopContext<'_>) -> eframe::Result {
                     exit_flags,
                 )?;
 
-                if widget_visible {
+                if shared.widget_visible.load(Ordering::Relaxed) {
                     if let Some(widget) = widget {
                         widget.show();
                     }
@@ -301,7 +332,13 @@ fn main_loop(ctx: MainLoopContext<'_>) -> eframe::Result {
 }
 
 /// Moves the corner widget on or off screen and records the new setting.
-fn set_widget_visible(ui_cmd_tx: &Sender<UiCommand>, widget: Option<&widget::Widget>, show: bool) {
+fn set_widget_visible(
+    ui_cmd_tx: &Sender<UiCommand>,
+    shared: &SharedSettings,
+    widget: Option<&widget::Widget>,
+    show: bool,
+) {
+    shared.widget_visible.store(show, Ordering::Relaxed);
     if let Some(widget) = widget {
         if show {
             widget.show();

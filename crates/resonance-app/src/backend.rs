@@ -21,7 +21,8 @@ use tracing::{debug, info, warn};
 
 use resonance_core::core::{self, CoreStartup, CoreThread};
 use resonance_core::messages::{
-    AudioEvent, CoreCommand, CoreError, DataFlow, HotkeyConfig, Role, Snapshot, UiCommand,
+    AudioEvent, CoreCommand, CoreError, DataFlow, HotkeyConfig, Role, Snapshot, ThemeMode,
+    UiCommand,
 };
 use resonance_state::{
     Dispatch, JsonFileRepository, PersistRequest, PersistResult, ProfileRepository, RepoError,
@@ -113,6 +114,9 @@ pub struct BackendHandles {
     /// Read here for the same reason as `initial_hotkey`: a UI needs it to
     /// place the corner widget before any `Snapshot` has arrived.
     pub initial_widget_position: Option<(f32, f32)>,
+    /// The theme mode as loaded from the profile store, so the tray menu,
+    /// the corner widget and the overlay draw in it from their first frame.
+    pub initial_theme_mode: ThemeMode,
 
     core: CoreThread,
     reducer: JoinHandle<()>,
@@ -219,6 +223,7 @@ pub fn spawn_backend() -> Result<BackendHandles, BackendError> {
     let initial_autostart = state_manager.settings().autostart;
     let initial_widget_visible = state_manager.settings().widget_visible;
     let initial_widget_position = state_manager.settings().widget_position;
+    let initial_theme_mode = state_manager.settings().theme_mode;
     let save_repo = JsonFileRepository::new(store_path);
 
     let (cmd_tx, cmd_rx) = unbounded::<CoreCommand>();
@@ -264,6 +269,7 @@ pub fn spawn_backend() -> Result<BackendHandles, BackendError> {
         initial_autostart,
         initial_widget_visible,
         initial_widget_position,
+        initial_theme_mode,
         core,
         reducer,
         persistence,
