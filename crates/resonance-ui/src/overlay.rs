@@ -71,6 +71,9 @@ const NOTHING_RECEIVED: &str = "Nothing came through. Another app may own that c
 /// Shown when the shortcut thread could not be reached.
 const SHORTCUTS_UNREACHABLE: &str = "Could not update the shortcuts. Try again.";
 
+/// Shown under "Play on" when per-app output cannot be set from here.
+const ROUTING_UNAVAILABLE: &str = "Not available on this version of Windows.";
+
 /// How long the recorder listens before it gives up and takes the shortcuts
 /// back.
 const RECORDING_TIMEOUT: Duration = Duration::from_secs(10);
@@ -136,6 +139,11 @@ pub(crate) struct OverlayState {
     focus_theme_row: bool,
     /// The same, for the shortcuts view and its row.
     focus_shortcuts_row: bool,
+    /// The application row whose rules are open, by device and process. One
+    /// at a time.
+    rules_open: Option<(EndpointId, ProcessKey)>,
+    /// Whether the open rules show the list of outputs to play on.
+    output_list_open: bool,
 }
 
 impl OverlayState {
@@ -161,6 +169,8 @@ impl OverlayState {
             restart_requested: false,
             focus_theme_row: false,
             focus_shortcuts_row: false,
+            rules_open: None,
+            output_list_open: false,
         }
     }
 
@@ -441,6 +451,22 @@ impl OverlayState {
         }
     }
 
+    /// Opens one row's rules, or closes them if they are the ones open.
+    fn toggle_rules(&mut self, endpoint: &EndpointId, process: &ProcessKey) {
+        let open = self
+            .rules_open
+            .as_ref()
+            .is_some_and(|(e, p)| e == endpoint && p == process);
+        self.rules_open = (!open).then(|| (endpoint.clone(), process.clone()));
+        self.output_list_open = false;
+    }
+
+    fn rules_are_open(&self, endpoint: &EndpointId, process: &ProcessKey) -> bool {
+        self.rules_open
+            .as_ref()
+            .is_some_and(|(e, p)| e == endpoint && p == process)
+    }
+
     fn send(&self, command: UiCommand) {
         if self.tx.send(command).is_err() {
             tracing::warn!("the backend is no longer accepting commands");
@@ -672,6 +698,10 @@ fn handle_escape(ui: &Ui, state: &mut OverlayState) {
             state.focus_shortcuts_row = true;
         }
         View::Settings => state.view = View::Apps,
+        // Escape closes the innermost thing open: the list of outputs, then
+        // the row's rules, then the panel.
+        View::Apps if state.output_list_open => state.output_list_open = false,
+        View::Apps if state.rules_open.is_some() => state.rules_open = None,
         View::Apps => state.close_requested = true,
     }
 }
@@ -933,6 +963,63 @@ fn paint_trash(painter: &Painter, rect: Rect, color: Color32) {
             grid(rect, 13.8, 6.0),
         ],
         stroke,
+    ));
+}
+
+/// Two rails with a knob each: an application's rules.
+fn paint_rules(painter: &Painter, rect: Rect, color: Color32) {
+    let stroke = grid_stroke(rect, 1.5, color);
+    let scale = rect.width() / 20.0;
+    for (y, knob) in [(6.5, 12.5), (13.5, 7.5)] {
+        painter.line_segment([grid(rect, 3.0, y), grid(rect, knob - 2.3, y)], stroke);
+        painter.line_segment([grid(rect, knob + 2.3, y), grid(rect, 17.0, y)], stroke);
+        painter.circle_stroke(grid(rect, knob, y), 2.3 * scale, stroke);
+    }
+}
+
+/// A padlock: a level that is held.
+fn paint_lock(painter: &Painter, rect: Rect, color: Color32) {
+    let scale = rect.width() / 20.0;
+    let stroke = grid_stroke(rect, 1.7, color);
+    painter.add(Shape::line(
+        arc(
+            grid(rect, 10.0, 8.5),
+            4.0 * scale,
+            std::f32::consts::PI,
+            std::f32::consts::TAU,
+        ),
+        stroke,
+    ));
+    painter.line_segment([grid(rect, 6.0, 8.5), grid(rect, 6.0, 9.5)], stroke);
+    painter.line_segment([grid(rect, 14.0, 8.5), grid(rect, 14.0, 9.5)], stroke);
+    painter.rect_filled(
+        Rect::from_min_max(grid(rect, 4.0, 9.5), grid(rect, 16.0, 18.0)),
+        CornerRadius::same((2.0 * scale).round() as u8),
+        color,
+    );
+}
+
+/// A chevron pointing down, for a control that opens a list.
+fn paint_chevron_down(painter: &Painter, rect: Rect, color: Color32) {
+    painter.add(Shape::line(
+        vec![
+            grid(rect, 5.0, 7.5),
+            grid(rect, 10.0, 12.5),
+            grid(rect, 15.0, 7.5),
+        ],
+        grid_stroke(rect, 1.6, color),
+    ));
+}
+
+/// A tick, for the chosen entry of a list.
+fn paint_check(painter: &Painter, rect: Rect, color: Color32) {
+    painter.add(Shape::line(
+        vec![
+            grid(rect, 4.0, 10.5),
+            grid(rect, 8.0, 14.5),
+            grid(rect, 16.0, 6.0),
+        ],
+        grid_stroke(rect, 1.8, color),
     ));
 }
 
@@ -1727,7 +1814,11 @@ fn draw_session_list(
                 ui.spacing_mut().item_spacing.y = 4.0;
                 for session in rows.sessions {
                     let saved = is_saved(rows.snapshot, rows.endpoint, &session.process);
-                    draw_session_row(ui, state, icons, palette, rows.endpoint, session, saved);
+                    let row = RowContext {
+                        snapshot: rows.snapshot,
+                        endpoint: rows.endpoint,
+                    };
+                    draw_session_row(ui, state, icons, palette, &row, session, saved);
                 }
 
                 if !rows.offline.is_empty() {
@@ -1818,27 +1909,48 @@ fn paint_app_icon(
     draw_centered(ui.painter(), letter, rect.center());
 }
 
-/// One application: icon, name, saved mark, level, forget and mute on the
-/// first line; the level slider on the second.
+/// What a session row is read against.
+struct RowContext<'a> {
+    snapshot: &'a Snapshot,
+    endpoint: &'a EndpointId,
+}
+
+/// One application: icon, name, saved mark, lock and output, level, forget,
+/// rules and mute on the first line; the level slider on the second; and,
+/// while they are open, its rules on a card below.
 fn draw_session_row(
     ui: &mut Ui,
     state: &mut OverlayState,
     icons: &mut IconLoader,
     palette: &Palette,
-    endpoint: &EndpointId,
+    row: &RowContext<'_>,
     session: &SessionView,
     saved: bool,
 ) {
-    let (rect, _) =
-        ui.allocate_exact_size(vec2(ui.available_width(), metrics::APP_ROW), Sense::hover());
-    if !ui.is_rect_visible(rect) {
+    let endpoint = row.endpoint;
+    let mark = saved_mark(&session.process, saved);
+    // Only a named program gets rules: a pid is not an identity.
+    let has_rules = mark != SavedMark::NoStableName;
+    let rules_open = has_rules && state.rules_are_open(endpoint, &session.process);
+    let card_height = if rules_open {
+        rules_card_height(row.snapshot, state.output_list_open) + RULES_CARD_GAP
+    } else {
+        0.0
+    };
+
+    let (full, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), metrics::APP_ROW + card_height),
+        Sense::hover(),
+    );
+    if !ui.is_rect_visible(full) {
         return;
     }
+    let rect = Rect::from_min_size(full.min, vec2(full.width(), metrics::APP_ROW));
 
-    let hovered = ui.rect_contains_pointer(rect);
-    if hovered {
+    let hovered = ui.rect_contains_pointer(full);
+    if hovered || rules_open {
         ui.painter().rect_filled(
-            rect,
+            full,
             CornerRadius::same(metrics::RADIUS_CARD),
             palette.fill_hover,
         );
@@ -1846,7 +1958,12 @@ fn draw_session_row(
 
     let id = ("session", session.instance.as_ref());
     let name = display_name(&session.process);
-    let mark = saved_mark(&session.process, saved);
+    let locked = has_rules && row.snapshot.is_locked(endpoint, &session.process);
+    let route = row
+        .snapshot
+        .route_for(&session.process)
+        .and_then(|target| row.snapshot.endpoints.iter().find(|e| &e.id == target))
+        .map(|target| tab_label(target, &row.snapshot.endpoints));
     let line_y = rect.top() + 8.0 + 12.0;
 
     // Icon.
@@ -1882,6 +1999,15 @@ fn draw_session_row(
         });
     }
 
+    if has_rules {
+        let rules_rect = button(right);
+        right = rules_rect.left() - metrics::SPACE_ICON_GAP;
+        let label = format!("Rules for {name}");
+        if rules_button(ui, palette, rules_rect, (id, "rules"), &label, rules_open).clicked() {
+            state.toggle_rules(endpoint, &session.process);
+        }
+    }
+
     if mark == SavedMark::Saved {
         // Registered on every saved row, so the keyboard can reach it; shown
         // under the pointer, as the design asks, or while it has focus. It is
@@ -1915,11 +2041,46 @@ fn draw_session_row(
     } else {
         palette.ink_primary
     };
-    let name_max = (readout_rect.left() - 8.0 - 7.0 - 8.0 - name_left).max(20.0);
+    // The output caption takes what the name leaves, but never squeezes the
+    // name below a readable width.
+    let route_text = route.as_ref().map(|label| format!("on {label}"));
+    let route_galley = route_text.as_ref().map(|text| {
+        line(
+            ui,
+            text,
+            metrics::TYPE_CAPTION,
+            palette.ink_secondary,
+            ROUTE_CAPTION_MAX,
+        )
+    });
+    let reserve = 8.0
+        + 7.0
+        + if locked { LOCK_GLYPH + 6.0 } else { 0.0 }
+        + route_galley
+            .as_ref()
+            .map_or(0.0, |galley| galley.size().x + 8.0);
+    let name_max = (readout_rect.left() - 8.0 - reserve - name_left).max(NAME_MIN_WIDTH);
     let text = line(ui, &name, metrics::TYPE_BODY, name_ink, name_max);
     let name_rect = draw_left(ui.painter(), text, name_left, line_y);
     let mark_center = pos2(name_rect.right() + 8.0 + 3.5, line_y);
     paint_saved_mark(ui.painter(), palette, mark_center, mark);
+    let mut after = mark_center.x + 3.5;
+    if locked {
+        let glyph = square(pos2(after + 6.0 + LOCK_GLYPH / 2.0, line_y), LOCK_GLYPH);
+        paint_lock(ui.painter(), glyph, palette.ink_secondary);
+        ui.interact(glyph, ui.id().with((id, "locked")), Sense::hover())
+            .on_hover_text("Level locked: changes from other apps are undone");
+        after = glyph.right();
+    }
+    if let Some(text) = &route_text {
+        let room = readout_rect.left() - 8.0 - (after + 8.0);
+        if room >= 24.0 {
+            let galley = line(ui, text, metrics::TYPE_CAPTION, palette.ink_secondary, room);
+            let caption = draw_left(ui.painter(), galley, after + 8.0, line_y + 0.5);
+            ui.interact(caption, ui.id().with((id, "route")), Sense::hover())
+                .on_hover_text("Plays on this device whichever device is the default");
+        }
+    }
 
     let mark_text = match mark {
         SavedMark::Saved => "Saved for this device",
@@ -1963,6 +2124,350 @@ fn draw_session_row(
             volume,
         });
     }
+
+    if rules_open {
+        let card = Rect::from_min_max(
+            pos2(name_left - 8.0, rect.bottom()),
+            pos2(rect.right() - 8.0, full.bottom() - RULES_CARD_GAP),
+        );
+        let rules = RulesCard {
+            snapshot: row.snapshot,
+            endpoint,
+            process: &session.process,
+            locked,
+        };
+        draw_rules_card(ui, state, palette, &rules, card);
+    }
+}
+
+/// Space between the open rules card and the bottom of its row.
+const RULES_CARD_GAP: f32 = 8.0;
+/// Height of one line of the rules card.
+const RULES_LINE: f32 = 34.0;
+/// Height of one entry in the list of outputs.
+const OUTPUT_ENTRY: f32 = 28.0;
+/// Height of the line explaining that outputs cannot be chosen.
+const RULES_NOTE: f32 = 22.0;
+/// Side of the lock glyph after an application's name.
+const LOCK_GLYPH: f32 = 11.0;
+/// Widest the "on <device>" caption after a name may get.
+const ROUTE_CAPTION_MAX: f32 = 96.0;
+/// Narrowest a name is squeezed to make room for its marks.
+const NAME_MIN_WIDTH: f32 = 48.0;
+
+/// The outputs an application can be sent to: the present playback devices,
+/// in tab order, by their tab labels.
+fn output_choices(snapshot: &Snapshot) -> Vec<(EndpointId, String)> {
+    snapshot
+        .endpoints
+        .iter()
+        .filter(|endpoint| endpoint.can_play())
+        .map(|endpoint| {
+            (
+                endpoint.id.clone(),
+                tab_label(endpoint, &snapshot.endpoints),
+            )
+        })
+        .collect()
+}
+
+/// Height of the open rules card: the lock line and the output line, the
+/// note when outputs cannot be chosen, or the list when it is open.
+fn rules_card_height(snapshot: &Snapshot, list_open: bool) -> f32 {
+    let lines = 2.0 * RULES_LINE + 1.0;
+    let extra = if !snapshot.routing_available {
+        RULES_NOTE + 4.0
+    } else if list_open {
+        1.0 + 4.0 + OUTPUT_ENTRY * (1 + output_choices(snapshot).len()) as f32 + 4.0
+    } else {
+        0.0
+    };
+    lines + extra
+}
+
+/// What the rules card is about.
+struct RulesCard<'a> {
+    snapshot: &'a Snapshot,
+    endpoint: &'a EndpointId,
+    process: &'a ProcessKey,
+    locked: bool,
+}
+
+/// The rules of one application on one device: "Lock volume", and "Play on"
+/// with the device it plays on, opening a list of the present outputs.
+fn draw_rules_card(
+    ui: &mut Ui,
+    state: &mut OverlayState,
+    palette: &Palette,
+    rules: &RulesCard<'_>,
+    card: Rect,
+) {
+    let painter = ui.painter();
+    painter.rect(
+        card,
+        CornerRadius::same(metrics::RADIUS_CARD),
+        palette.surface_raised,
+        Stroke::new(1.0, palette.hairline),
+        StrokeKind::Inside,
+    );
+    let left = card.left() + metrics::SPACE_CARD_PAD;
+    let right = card.right() - 10.0;
+    let id = ("rules", rules.endpoint.as_ref(), rules.process.as_ref());
+
+    // Lock volume.
+    let lock_y = card.top() + RULES_LINE / 2.0;
+    let label = line(
+        ui,
+        "Lock volume",
+        metrics::TYPE_LABEL,
+        palette.ink_primary,
+        right - left - metrics::SWITCH_WIDTH - 8.0,
+    );
+    draw_left(ui.painter(), label, left, lock_y);
+    let switch_rect = Rect::from_min_size(
+        pos2(
+            right - metrics::SWITCH_WIDTH,
+            lock_y - metrics::SWITCH_HEIGHT / 2.0,
+        ),
+        vec2(metrics::SWITCH_WIDTH, metrics::SWITCH_HEIGHT),
+    );
+    if switch(
+        ui,
+        palette,
+        switch_rect,
+        (id, "lock"),
+        "Lock volume",
+        rules.locked,
+    )
+    .on_hover_text("Undo changes other apps make to this level")
+    .clicked()
+    {
+        state.send(UiCommand::SetVolumeLock {
+            endpoint: rules.endpoint.clone(),
+            process: rules.process.clone(),
+            locked: !rules.locked,
+        });
+    }
+    let rule_y = card.top() + RULES_LINE + 0.5;
+    hline(ui.painter(), palette, left, card.right() - 10.0, rule_y);
+
+    // Play on.
+    let available = rules.snapshot.routing_available;
+    let play_y = card.top() + RULES_LINE + 1.0 + RULES_LINE / 2.0;
+    let current = rules.snapshot.route_for(rules.process).cloned();
+    let choices = output_choices(rules.snapshot);
+    let current_label = current
+        .as_ref()
+        .and_then(|id| choices.iter().find(|(choice, _)| choice == id))
+        .map_or("Default", |(_, label)| label.as_str());
+    let shown = if available { current_label } else { "Default" };
+    let label_ink = if available {
+        palette.ink_primary
+    } else {
+        palette.ink_secondary
+    };
+    let label = line(ui, "Play on", metrics::TYPE_LABEL, label_ink, 80.0);
+    let label_rect = draw_left(ui.painter(), label, left, play_y);
+    let picker = DropdownSpec {
+        text: shown,
+        name: "Play on",
+        enabled: available,
+        open: state.output_list_open,
+        max_width: right - label_rect.right() - 12.0,
+    };
+    let response = dropdown(ui, palette, (right, play_y), (id, "play-on"), picker);
+    if !available {
+        response.on_hover_text(ROUTING_UNAVAILABLE);
+        let note = line(
+            ui,
+            ROUTING_UNAVAILABLE,
+            metrics::TYPE_CAPTION,
+            palette.ink_secondary,
+            right - left,
+        );
+        let note_y = card.top() + 2.0 * RULES_LINE + 1.0 + RULES_NOTE / 2.0;
+        draw_left(ui.painter(), note, left, note_y);
+        return;
+    }
+    if response.clicked() {
+        state.output_list_open = !state.output_list_open;
+    }
+    if !state.output_list_open {
+        return;
+    }
+
+    // The outputs: following the default first, then every present device.
+    let list_top = card.top() + 2.0 * RULES_LINE + 1.0;
+    hline(
+        ui.painter(),
+        palette,
+        left,
+        card.right() - 10.0,
+        list_top + 0.5,
+    );
+    let entries = std::iter::once((None, "Default".to_owned()))
+        .chain(choices.into_iter().map(|(id, label)| (Some(id), label)));
+    for (index, (target, label)) in entries.enumerate() {
+        let top = list_top + 1.0 + 4.0 + index as f32 * OUTPUT_ENTRY;
+        let entry = Rect::from_min_max(
+            pos2(card.left() + 4.0, top),
+            pos2(card.right() - 4.0, top + OUTPUT_ENTRY),
+        );
+        let chosen = target == current;
+        if output_entry(ui, palette, entry, (id, "output", index), &label, chosen).clicked() {
+            state.output_list_open = false;
+            if !chosen {
+                state.send(UiCommand::SetPreferredEndpoint {
+                    process: rules.process.clone(),
+                    endpoint: target,
+                });
+            }
+        }
+    }
+}
+
+/// What a dropdown shows.
+struct DropdownSpec<'a> {
+    text: &'a str,
+    /// What a screen reader announces before the value.
+    name: &'a str,
+    enabled: bool,
+    open: bool,
+    max_width: f32,
+}
+
+/// A quiet face with the current value and a chevron, laid out leftwards from
+/// `right`. Disabled, it is drawn in the disabled ink and cannot be focused.
+fn dropdown(
+    ui: &mut Ui,
+    palette: &Palette,
+    (right, center_y): (f32, f32),
+    id: impl std::hash::Hash + std::fmt::Debug,
+    spec: DropdownSpec<'_>,
+) -> Response {
+    let ink = if spec.enabled {
+        palette.ink_primary
+    } else {
+        palette.ink_disabled
+    };
+    let galley = line(
+        ui,
+        spec.text,
+        metrics::TYPE_LABEL,
+        ink,
+        (spec.max_width - 34.0).max(30.0),
+    );
+    let size = vec2(galley.size().x + 10.0 + 14.0 + 10.0, 26.0);
+    let rect = Rect::from_min_size(pos2(right - size.x, center_y - size.y / 2.0), size);
+    let sense = if spec.enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(rect, ui.id().with(id), sense);
+    let label = format!("{}, {}", spec.name, spec.text);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::ComboBox, spec.enabled, &label));
+
+    let fill = if !spec.enabled {
+        Color32::TRANSPARENT
+    } else if spec.open || response.is_pointer_button_down_on() || response.hovered() {
+        palette.fill_pressed
+    } else {
+        palette.fill_hover
+    };
+    let stroke = if spec.enabled {
+        Stroke::NONE
+    } else {
+        Stroke::new(1.0, palette.hairline)
+    };
+    ui.painter()
+        .rect(rect, control_radius(), fill, stroke, StrokeKind::Inside);
+    draw_left(ui.painter(), galley, rect.left() + 10.0, center_y);
+    let chevron = square(pos2(rect.right() - 10.0 - 6.0, center_y), 12.0);
+    paint_chevron_down(
+        ui.painter(),
+        chevron,
+        if spec.enabled {
+            palette.ink_secondary
+        } else {
+            palette.ink_disabled
+        },
+    );
+    focus_ring(ui, palette, &response, control_radius());
+    response
+}
+
+/// One entry of the list of outputs: the chosen one carries a tick in the
+/// accent.
+fn output_entry(
+    ui: &mut Ui,
+    palette: &Palette,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    chosen: bool,
+) -> Response {
+    let response = ui.interact(rect, ui.id().with(id), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, chosen, label));
+    if response.is_pointer_button_down_on() {
+        ui.painter()
+            .rect_filled(rect, control_radius(), palette.fill_pressed);
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, control_radius(), palette.fill_hover);
+    }
+    let y = rect.center().y;
+    if chosen {
+        paint_check(
+            ui.painter(),
+            square(pos2(rect.left() + 8.0 + 6.0, y), 12.0),
+            palette.accent,
+        );
+    }
+    let ink = if chosen {
+        palette.ink_primary
+    } else {
+        palette.ink_secondary
+    };
+    let text = line(ui, label, metrics::TYPE_LABEL, ink, rect.width() - 40.0);
+    draw_left(ui.painter(), text, rect.left() + 8.0 + 12.0 + 8.0, y);
+    focus_ring(ui, palette, &response, control_radius());
+    response
+}
+
+/// The button that opens and closes a row's rules. Open, it sits on the
+/// accent tint with the accent ink, like a selected control.
+fn rules_button(
+    ui: &mut Ui,
+    palette: &Palette,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    open: bool,
+) -> Response {
+    let response = ui.interact(rect, ui.id().with(id), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, open, label));
+
+    let fill = if open {
+        palette.accent_tint
+    } else if response.is_pointer_button_down_on() {
+        palette.fill_pressed
+    } else if response.hovered() {
+        palette.fill_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, control_radius(), fill);
+    let ink = if open {
+        palette.accent
+    } else if response.hovered() {
+        palette.ink_primary
+    } else {
+        palette.ink_secondary
+    };
+    paint_rules(ui.painter(), square(rect.center(), 14.0), ink);
+    focus_ring(ui, palette, &response, control_radius());
+    response.on_hover_text("Rules: lock the level, choose the output")
 }
 
 /// "64%", or "Muted" in the muted colour.
@@ -2179,7 +2684,21 @@ fn draw_saved_row(
     }
 
     let readout = level_readout(ui, palette, entry.volume, entry.muted);
-    let readout_rect = draw_right(ui.painter(), readout, forget.left() - 8.0, y);
+    let mut readout_rect = draw_right(ui.painter(), readout, forget.left() - 8.0, y);
+    if entry.locked {
+        let glyph = square(
+            pos2(readout_rect.left() - 6.0 - LOCK_GLYPH / 2.0, y),
+            LOCK_GLYPH,
+        );
+        paint_lock(ui.painter(), glyph, palette.ink_secondary);
+        ui.interact(
+            glyph,
+            ui.id().with(("saved-locked", entry.process.as_ref())),
+            Sense::hover(),
+        )
+        .on_hover_text("Level locked: changes from other apps are undone");
+        readout_rect = readout_rect.union(glyph);
+    }
 
     let name_left = tile.right() + 8.0;
     let text = line(
@@ -4877,6 +5396,266 @@ mod tests {
                 &dir.join(format!("shortcuts-taken-{theme_name}.bmp")),
             );
             s.cancel_recording();
+        }
+    }
+
+    /// Three devices; Spotify locked and sent to the headphones, Discord
+    /// saved, Firefox playing unsaved and one process without a name.
+    fn rules_snapshot(routing: bool) -> Snapshot {
+        let mut snap = snapshot(
+            vec![
+                endpoint("a", "Speakers (Realtek(R) Audio)"),
+                endpoint("b", "Headphones (WH-1000XM4)"),
+                endpoint("c", "LG HDR 4K (NVIDIA High Definition Audio)"),
+            ],
+            Some("a"),
+            vec![
+                SessionView {
+                    volume: 0.42,
+                    pid: 100,
+                    ..session("s1", "spotify.exe", "a")
+                },
+                SessionView {
+                    volume: 0.8,
+                    pid: 200,
+                    ..session("s2", "discord.exe", "a")
+                },
+                SessionView {
+                    volume: 0.65,
+                    pid: 300,
+                    ..session("s3", "firefox.exe", "a")
+                },
+                SessionView {
+                    pid: 4120,
+                    ..session("s4", "pid:4120", "a")
+                },
+            ],
+        );
+        let saved = |process: &str, volume: f32, locked: bool| SavedEntryView {
+            endpoint: Arc::from("a"),
+            process: Arc::from(process),
+            volume,
+            muted: false,
+            locked,
+        };
+        snap.saved = Arc::from(vec![
+            saved("discord.exe", 0.8, false),
+            saved("spotify.exe", 0.42, true),
+        ]);
+        snap.routing_available = routing;
+        if routing {
+            snap.routes = Arc::from(vec![resonance_core::messages::AppRoute {
+                process: Arc::from("spotify.exe"),
+                endpoint: Arc::from("b"),
+            }]);
+        }
+        snap
+    }
+
+    fn rules_state(routing: bool) -> (OverlayState, crossbeam_channel::Receiver<UiCommand>) {
+        let (mut s, rx) = state_with_channel();
+        s.set_snapshot(rules_snapshot(routing));
+        (s, rx)
+    }
+
+    /// Whether Tab ever lands on a widget whose label starts with `prefix`.
+    fn tab_reaches(ui: &mut Headless, state: &mut OverlayState, prefix: &str) -> bool {
+        (0..40).any(|_| {
+            ui.press(state, egui::Key::Tab)
+                .iter()
+                .any(|label| label.starts_with(prefix))
+        })
+    }
+
+    #[test]
+    fn a_rows_rules_open_and_lock_from_the_keyboard() {
+        let (mut s, rx) = rules_state(true);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        assert!(ui.tab_to(&mut s, "Rules for Discord"));
+        ui.press(&mut s, egui::Key::Enter);
+        let (endpoint, process) = s.rules_open.clone().expect("the rules opened");
+        assert_eq!((&*endpoint, &*process), ("a", "discord.exe"));
+
+        assert!(ui.tab_to(&mut s, "Lock volume"));
+        ui.press(&mut s, egui::Key::Enter);
+        assert!(rx.try_iter().any(|command| matches!(
+            command,
+            UiCommand::SetVolumeLock { ref endpoint, ref process, locked: true }
+                if &**endpoint == "a" && &**process == "discord.exe"
+        )));
+
+        // Escape closes the rules, and only then the panel.
+        ui.press(&mut s, egui::Key::Escape);
+        assert!(s.rules_open.is_none());
+        assert!(!s.take_close_request());
+        ui.press(&mut s, egui::Key::Escape);
+        assert!(s.take_close_request());
+    }
+
+    #[test]
+    fn an_output_is_chosen_from_the_list_with_the_keyboard() {
+        let (mut s, rx) = rules_state(true);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        assert!(ui.tab_to(&mut s, "Rules for Discord"));
+        ui.press(&mut s, egui::Key::Enter);
+
+        assert!(ui.tab_to(&mut s, "Play on, Default"));
+        ui.press(&mut s, egui::Key::Enter);
+        assert!(s.output_list_open);
+        assert!(ui.tab_to(&mut s, "Headphones"));
+        ui.press(&mut s, egui::Key::Enter);
+        assert!(rx.try_iter().any(|command| matches!(
+            command,
+            UiCommand::SetPreferredEndpoint { ref process, endpoint: Some(ref endpoint) }
+                if &**process == "discord.exe" && &**endpoint == "b"
+        )));
+        assert!(!s.output_list_open, "choosing closes the list");
+
+        // Escape closes the list before the rules.
+        s.output_list_open = true;
+        ui.press(&mut s, egui::Key::Escape);
+        assert!(!s.output_list_open);
+        assert!(s.rules_open.is_some());
+    }
+
+    #[test]
+    fn following_the_default_again_clears_the_preference() {
+        let (mut s, rx) = rules_state(true);
+        let mut ui = Headless::new();
+        s.toggle_rules(&Arc::from("a"), &Arc::from("spotify.exe"));
+        s.output_list_open = true;
+        ui.frame(&mut s, Vec::new());
+        assert!(ui.tab_to(&mut s, "Default"));
+        ui.press(&mut s, egui::Key::Enter);
+        assert!(rx.try_iter().any(|command| matches!(
+            command,
+            UiCommand::SetPreferredEndpoint { ref process, endpoint: None }
+                if &**process == "spotify.exe"
+        )));
+    }
+
+    /// Without routing the choice is shown disabled, says why, and cannot be
+    /// reached or used; the lock still works.
+    #[test]
+    fn without_routing_the_output_is_disabled_and_explained() {
+        let (mut s, rx) = rules_state(false);
+        let mut ui = Headless::new();
+        s.toggle_rules(&Arc::from("a"), &Arc::from("discord.exe"));
+        ui.frame(&mut s, Vec::new());
+
+        let texts = drawn_texts(&mut ui, &mut s);
+        assert!(texts.iter().any(|text| text == ROUTING_UNAVAILABLE));
+        assert!(
+            !texts.iter().any(|text| text.starts_with("on ")),
+            "no route shown"
+        );
+        assert!(!tab_reaches(&mut ui, &mut s, "Play on"));
+        assert!(ui.tab_to(&mut s, "Lock volume"));
+        ui.press(&mut s, egui::Key::Enter);
+        let commands: Vec<UiCommand> = rx.try_iter().collect();
+        assert!(commands
+            .iter()
+            .any(|command| matches!(command, UiCommand::SetVolumeLock { .. })));
+        assert!(!commands
+            .iter()
+            .any(|command| matches!(command, UiCommand::SetPreferredEndpoint { .. })));
+    }
+
+    #[test]
+    fn locked_and_routed_rows_say_so_and_unnamed_processes_get_no_rules() {
+        let (mut s, _rx) = rules_state(true);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        let texts = drawn_texts(&mut ui, &mut s);
+        assert!(texts.iter().any(|text| text == "on Headphones"));
+        assert_eq!(
+            texts.iter().filter(|text| text.starts_with("on ")).count(),
+            1
+        );
+
+        assert!(tab_reaches(&mut ui, &mut s, "Rules for Firefox"));
+        assert!(!tab_reaches(&mut ui, &mut s, "Rules for Process"));
+
+        let snap = rules_snapshot(true);
+        assert!(snap.is_locked(&Arc::from("a"), "spotify.exe"));
+        assert!(!snap.is_locked(&Arc::from("a"), "discord.exe"));
+    }
+
+    #[test]
+    fn one_rules_card_is_open_at_a_time() {
+        let mut s = state();
+        let a: EndpointId = Arc::from("a");
+        let spotify: ProcessKey = Arc::from("spotify.exe");
+        let discord: ProcessKey = Arc::from("discord.exe");
+        s.toggle_rules(&a, &spotify);
+        s.output_list_open = true;
+        s.toggle_rules(&a, &discord);
+        assert!(s.rules_are_open(&a, &discord));
+        assert!(!s.rules_are_open(&a, &spotify));
+        assert!(!s.output_list_open);
+        s.toggle_rules(&a, &discord);
+        assert!(s.rules_open.is_none());
+    }
+
+    /// The open card fits its contents: the lock and output lines, the note
+    /// when routing is unavailable, one entry per output plus "Default".
+    #[test]
+    fn the_rules_card_grows_with_what_it_shows() {
+        let closed = rules_card_height(&rules_snapshot(true), false);
+        let listed = rules_card_height(&rules_snapshot(true), true);
+        let unavailable = rules_card_height(&rules_snapshot(false), true);
+        assert_eq!(closed, 2.0 * RULES_LINE + 1.0);
+        assert_eq!(listed - closed, 1.0 + 8.0 + 4.0 * OUTPUT_ENTRY);
+        assert_eq!(unavailable - closed, RULES_NOTE + 4.0);
+    }
+
+    /// Renders the apps view with the rules closed, open, with the list of
+    /// outputs open, and with routing unavailable, for a person to look at.
+    /// Off by default; run with
+    /// `RESONANCE_PREVIEW_DIR=<dir> cargo test -p resonance-ui rules_previews -- --ignored`.
+    #[test]
+    #[ignore = "writes preview images; run by hand"]
+    fn rules_previews() {
+        let Some(dir) = std::env::var_os("RESONANCE_PREVIEW_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("preview directory");
+        let backdrop = Color32::from_rgb(0x5A, 0x6B, 0x7C);
+
+        for (theme_name, mode, theme_id, accent) in [
+            ("violet-dark", ThemeMode::Dark, ThemeId::Violet, None),
+            (
+                "forest-gold-light",
+                ThemeMode::Light,
+                ThemeId::Forest,
+                Some(AccentId::Gold),
+            ),
+        ] {
+            let (mut s, _rx) = state_with_channel();
+            s.shared.appearance.set_mode(mode);
+            s.shared.appearance.set_theme(theme_id);
+            s.shared.appearance.set_accent(accent);
+            s.set_snapshot(rules_snapshot(true));
+            let mut preview = Preview::new(&s);
+            let spotify: ProcessKey = Arc::from("spotify.exe");
+            let discord: ProcessKey = Arc::from("discord.exe");
+            let a: EndpointId = Arc::from("a");
+
+            let shot = |s: &mut OverlayState, preview: &mut Preview, name: &str| {
+                preview.write(s, backdrop, &dir.join(format!("{name}-{theme_name}.bmp")));
+            };
+            shot(&mut s, &mut preview, "rules-closed");
+            s.toggle_rules(&a, &spotify);
+            shot(&mut s, &mut preview, "rules-open");
+            s.output_list_open = true;
+            shot(&mut s, &mut preview, "rules-outputs");
+            s.toggle_rules(&a, &discord);
+            s.set_snapshot(rules_snapshot(false));
+            shot(&mut s, &mut preview, "rules-unavailable");
         }
     }
 
