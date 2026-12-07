@@ -2541,15 +2541,24 @@ fn draw_appearance_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette
     // Accent.
     let accent = state.shared.appearance.accent();
     caption(ui, "Accent", left, layout.accent_caption, false);
-    let chosen = accent_name(accent);
-    caption(ui, chosen, right, layout.accent_caption, true);
     let choices = std::iter::once(None).chain(AccentId::ALL.map(Some));
-    let mut picked_accent = None;
+    let (mut picked_accent, mut focused, mut hovered) = (None, None, None);
     for (choice, rect) in choices.zip(layout.accents) {
-        if accent_dot(ui, palette, rect, choice, variant, choice == accent) {
+        let response = accent_dot(ui, palette, rect, choice, variant, choice == accent);
+        if response.clicked() {
             picked_accent = Some(choice);
         }
+        if response.has_focus() {
+            focused = Some(choice);
+        } else if response.hovered() {
+            hovered = Some(choice);
+        }
     }
+    // The caption names the dot the keyboard or the pointer is on, so a
+    // colour can be identified before it is applied; otherwise the one in
+    // effect.
+    let named = focused.or(hovered).unwrap_or(accent);
+    caption(ui, accent_name(named), right, layout.accent_caption, true);
     if let Some(choice) = picked_accent {
         state.set_accent(choice);
     }
@@ -2682,7 +2691,6 @@ fn accent_name(choice: Option<AccentId>) -> &'static str {
 
 /// One accent choice: a dot in that accent, or for "Theme default" a dot
 /// quartered in four of them, ringed while it is the one in effect.
-/// Returns whether it was activated.
 fn accent_dot(
     ui: &mut Ui,
     palette: &Palette,
@@ -2690,7 +2698,7 @@ fn accent_dot(
     choice: Option<AccentId>,
     variant: Variant,
     active: bool,
-) -> bool {
+) -> Response {
     let name = accent_name(choice);
     let label = format!("{name} accent");
     let response = ui.interact(rect, ui.id().with(("accent", name)), Sense::click());
@@ -2736,7 +2744,7 @@ fn accent_dot(
         painter.circle_stroke(center, 17.0, Stroke::new(1.5, palette.accent));
     }
 
-    response.on_hover_text(label).clicked()
+    response.on_hover_text(label)
 }
 
 /// "Follow Windows light/dark" and, under it, the variant to use when not
@@ -3577,6 +3585,47 @@ mod tests {
         );
         assert_eq!(s.shared.appearance.theme(), ThemeId::Sakura);
         assert_eq!(s.view, View::Appearance, "the picker stays open");
+    }
+
+    /// Text drawn in one frame.
+    fn drawn_texts(ui: &mut Headless, state: &mut OverlayState) -> Vec<String> {
+        fn collect(shape: &Shape, out: &mut Vec<String>) {
+            match shape {
+                Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window_size(false))),
+            ..Default::default()
+        };
+        let icons = &mut ui.icons;
+        let output = ui.ctx.run_ui(raw, |egui_ui| draw(egui_ui, state, icons));
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn the_accent_caption_names_the_focused_dot() {
+        let (mut s, rx) = appearance_state();
+        s.set_accent(Some(AccentId::Rose));
+        let _ = rx.try_iter().count();
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        assert!(drawn_texts(&mut ui, &mut s).iter().any(|t| t == "Rose"));
+
+        assert!(ui.tab_to(&mut s, "Gold accent"));
+        let texts = drawn_texts(&mut ui, &mut s);
+        assert!(
+            texts.iter().any(|t| t == "Gold"),
+            "the focused accent is named"
+        );
+        assert!(!texts.iter().any(|t| t == "Rose"));
+        assert_eq!(rx.try_iter().count(), 0, "naming it applies nothing");
     }
 
     #[test]
