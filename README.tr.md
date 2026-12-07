@@ -2,9 +2,10 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-Her uygulamanın ses seviyesini ve sessize alma durumunu her ses çıkış
-cihazına göre ayrı ayrı hatırlayan ve varsayılan cihaz her değiştiğinde
-bunu otomatik olarak geri yükleyen hafif bir Windows arka plan aracı.
+Her uygulamanın ses seviyesini ve sessize alma durumunu her ses cihazına
+göre — çıkışlar ve mikrofonlar için ayrı ayrı — hatırlayan ve varsayılan
+cihaz her değiştiğinde bunu otomatik olarak geri yükleyen hafif bir Windows
+arka plan aracı.
 
 WASAPI, çalışan bir uygulamanın oturum ses seviyesini oluşturulduğu fiziksel
 çıkışa bağlı tutar; siz kulaklıktan hoparlöre geçtiğinizde Windows'un
@@ -44,6 +45,15 @@ geri gelir:
 
 <img src="docs/screenshots/panel.png" alt="Cihaz sekmelerini ve uygulama başına ses kaydırıcısını gösteren tam overlay paneli" width="320">
 
+Panelin başlık çubuğundaki **Output / Input** anahtarı aynı görünümü kayıt
+cihazlarına çevirir: her mikrofon için bir sekme, ondan kayıt yapan her
+uygulamanın seviyesi ve sessize alma durumu, ve mikrofonu varsayılan giriş
+yapan "Make default". Bir uygulamanın mikrofon seviyesi çıkış seviyesinden
+ayrı kaydedilir; biri değişince diğeri kıpırdamaz. Ses kilidi mikrofon
+seviyelerinde de çalışır; uygulamanın nerede çalacağını seçmek ("Play on")
+çıkış satırlarına aittir. Köşe widget'ı, tepsi ve cihaz kısayolları
+çıkışlarda kalır.
+
 İkonu basılı tutup ekranda istediğiniz yere sürükleyebilirsiniz; bu konum
 yeniden başlatmalar arasında hatırlanır. Sağ tıklayıp "Hide icon" seçerek
 gizleyebilir, tepsi menüsündeki "Show corner icon" öğesinden ya da panelin
@@ -61,10 +71,12 @@ yenilenecektir.
 
 Ayarlar › Profiles kayıtlı seviyeleri güvende ve düzenli tutar:
 
-- **Export…** her kayıtlı seviyeyi, kilidi ve tercih edilen çıkışı bir JSON
-  dosyasına kaydeder (varsayılan ad `resonance-profiles-YYYY-MM-DD.json`);
+- **Export…** her kayıtlı seviyeyi (çıkış ve mikrofon), kilidi ve tercih
+  edilen çıkışı bir JSON dosyasına kaydeder (varsayılan ad `resonance-profiles-YYYY-MM-DD.json`);
   "Include settings" kapalı değilse ayarlarınız da dosyaya girer.
-- **Import…** böyle bir dosyayı (ya da `profiles.json` kopyasını) açar ve
+- **Import…** böyle bir dosyayı (ya da `profiles.json` kopyasını; önceki
+  sürümlerin dışa aktardığı dosyalar da okunur, içlerindeki her cihaz bir
+  çıkış sayılır) açar ve
   hiçbir şeyi değiştirmeden önce içeriğini gösterir: cihazlar, girdiler,
   kaçının yeni olduğu ve kaçının kayıtlı birinin yerini alacağı. Kayıtlı
   olanlara eklemek için **Merge**, yalnızca dosyadakileri tutmak için
@@ -102,6 +114,10 @@ normal kullanıcı akışının parçası değildir.
   seçimi devre dışı gösterilir ve geri kalan her şey çalışmaya devam eder.
   Zaten çalan bir akışın, Windows onu taşımadan önce yeniden başlaması
   gerekebilir.
+- **Mikrofon seviyeleri, Windows'un uygulama başına tuttuğu kayıt
+  seviyeleridir**; Windows'un kendi ses karıştırıcısı bunları göstermez.
+  Otomatik kazanç kontrolü olan bir uygulama seviyesini kendisi yeniden
+  ayarlayabilir; seviyeyi tutmak için kilitleyin.
 - **Oturum başına değil, çalıştırılabilir dosya başına tek profil girdisi.**
   Aynı anda birden fazla ses oturumu açan bir uygulama (nadir ama olur) bunların
   hepsi için tek bir kayıtlı ses/sessize alma girdisini paylaşır — Resonance

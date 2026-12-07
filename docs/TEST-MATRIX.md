@@ -205,6 +205,37 @@ needs the real dialogs or a real desktop is *pending*.
 | An import with settings applies the theme, shortcuts, autostart (registry) and corner icon at once | Manual, release build, `HKCU\...\Run` checked | *pending* |
 | Startup cleanup on a real `profiles.json`: only levels of applications not seen for the chosen age are removed, and `profiles.json.bak` holds the document before it | Manual, release build | *pending* |
 
+## Recording devices (microphone support)
+
+Rows marked *passing* are covered by the automated suites. The core's COM
+side (listing capture endpoints, hooking their sessions, switching the
+default input) needs real devices, so it is *pending* until run on a desktop.
+
+| Test | Method | Result |
+|---|---|---|
+| Recording devices are listed apart from playback ones, with their own default; a device of unknown flow is neither | `messages::tests`, `manager::tests` | Passing |
+| An application's microphone level and its output level are separate entries: changing, restoring or locking one never moves the other | `manager::tests` | Passing |
+| A new default input resyncs and restores its sessions without a new switch generation; console and communications changes are ignored | `manager::tests` | Passing |
+| A present recording device can be made the default input with the configured roles; an unplugged one cannot | `manager::tests` | Passing |
+| A recording session is never routed, a microphone is never a preferred output, a device shortcut is refused for a microphone, and a remembered microphone is not offered for one | `manager::tests` | Passing |
+| The default input is kept by a cleanup like the default output | `manager::tests` | Passing |
+| A schema 2 `profiles.json` on disk loads as playback devices with its entries, locks, rules and settings intact, is written back as schema 3, and `.bak` holds the old file; a schema 1 file goes through both steps in one load | `json_repository::tests`, `manager::tests` | Passing |
+| A device's flow round-trips through the store; a missing, unknown or damaged flow reads as playback and keeps the device's entries | `store::tests` | Passing |
+| An export (version 2) carries each device's flow and reads back the same; a version 1 export and a backup older than schema 3 read as playback devices; a merge keeps the flow of a known device | `profile_transfer::tests` | Passing |
+| The Output/Input switch is reached by Tab, moves tabs, device line and rows to the inputs, keeps a selection per side, and "Make default" sends the microphone; an input row's rules hold the lock alone; no microphone says so | `overlay::tests` (headless) | Passing |
+| Active microphones are listed at startup with the right default | `resonance-app --dump-events`, compared against Windows Sound settings › Input | *pending* |
+| Per-app microphone levels: Discord, Teams or OBS recording show under Input with their level; moving the slider changes what the application records; the level comes back after the application restarts | Manual, release build, real USB and built-in microphones | *pending* |
+| An application's microphone level and its output level on one headset stay independent across a reconnect of the headset | Manual, release build, a USB or Bluetooth headset | *pending* |
+| "Make default" on an input changes Windows' default recording device and default communication device (with the default roles) | Manual, release build, checked in Sound settings | *pending* |
+| A microphone plugged in while running appears under Input, its sessions are hooked; unplugged, it leaves the list | Manual, release build | *pending* |
+| An application with automatic gain control moving its own level: recorded when unlocked, put back when locked | Manual, release build | *pending* |
+| First start of this build on a real schema 2 `profiles.json`: every saved output level is kept and restored, the file is rewritten as schema 3 with `"flow": "render"`, `.bak` holds the old file | Manual, release build, a copy of a real `profiles.json` | *pending* |
+| An export from this build imported into the previous release is refused as a newer format; an export from the previous release imports here | Manual, both release builds | *pending* |
+| The Output/Input switch, the input rows and the empty states render and respond at 100% DPI | Manual, release build | *pending* |
+| The same at 125% DPI | Manual, release build, display scale changed in Windows Settings | *pending* |
+| The same at 150% DPI | Manual, release build, display scale changed in Windows Settings | *pending* |
+| Idle working set with microphones hooked stays within the ADR-0004 budget | `Get-Process` on `--overlay`, panel closed and open | *pending* |
+
 ## Known limitations carried into the release
 
 See `README.md`'s "Known limitations" section: `IPolicyConfig` dependency
