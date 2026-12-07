@@ -29,11 +29,12 @@
 //!   information needed to make it.
 
 use crate::repository::{ProfileRepository, RepoError};
+use crate::rules::{LockGuard, Reapply, RuleNotice, LOCK_COOLDOWN, LOCK_TOLERANCE};
 use crate::store::{EndpointProfile, ProfileStore, SessionEntry, Settings};
 use resonance_core::messages::{
-    AudioEvent, CoreCommand, DataFlow, EndpointId, EndpointState, EndpointView, HotkeyConfig,
-    ProcessKey, Role, RoleDefaults, SavedEntryView, SessionInstanceId, SessionState, SessionView,
-    ShortcutAction, Snapshot, UiCommand,
+    has_stable_identity, AudioEvent, CoreCommand, DataFlow, EndpointId, EndpointState,
+    EndpointView, HotkeyConfig, ProcessKey, Role, RoleDefaults, SavedEntryView, SessionInstanceId,
+    SessionState, SessionView, ShortcutAction, Snapshot, UiCommand,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -127,6 +128,12 @@ pub struct StateManager {
     /// the running machine and build, reported once at startup; not
     /// persisted.
     switching_available: bool,
+    /// Counts the re-applies of each live session's locked level, so an
+    /// application that keeps moving it cannot make the two fight in a
+    /// tight loop.
+    lock_guards: HashMap<SessionInstanceId, LockGuard>,
+    /// What the wiring layer should log; see [`StateManager::take_notices`].
+    notices: Vec<RuleNotice>,
 }
 
 impl StateManager {
@@ -172,6 +179,8 @@ impl StateManager {
             load_error: None,
             persist_error: None,
             switching_available: false,
+            lock_guards: HashMap::new(),
+            notices: Vec::new(),
         }
     }
 
@@ -229,6 +238,12 @@ impl StateManager {
         self.dirty_since.is_some()
     }
 
+    /// Takes what happened to the rules since the last call, for the wiring
+    /// layer to log.
+    pub fn take_notices(&mut self) -> Vec<RuleNotice> {
+        std::mem::take(&mut self.notices)
+    }
+
     /// Current UI read model.
     ///
     /// Both lists are sorted so that repeated snapshots of unchanged state are
@@ -262,7 +277,7 @@ impl StateManager {
                         process: process.clone(),
                         volume: clamp_volume(entry.volume),
                         muted: entry.muted,
-                        locked: false,
+                        locked: entry.locked,
                     })
             })
             .collect();
@@ -322,6 +337,12 @@ impl StateManager {
     /// Folds one `AudioEvent` into the state and returns the commands the core
     /// must execute, in order.
     pub fn handle_audio_event(&mut self, event: AudioEvent) -> Vec<Dispatch> {
+        self.handle_audio_event_at(event, Instant::now())
+    }
+
+    /// [`StateManager::handle_audio_event`] with the time supplied by the
+    /// caller, which the volume lock's loop limit is counted against.
+    pub fn handle_audio_event_at(&mut self, event: AudioEvent, now: Instant) -> Vec<Dispatch> {
         match event {
             AudioEvent::DefaultEndpointChanged { flow, role, id } => {
                 self.on_default_endpoint_changed(flow, role, id)
@@ -374,10 +395,10 @@ impl StateManager {
                 volume,
                 muted,
                 own_change,
-            } => {
-                self.on_session_volume_changed(&instance, volume, muted, own_change);
-                Vec::new()
-            }
+            } => self
+                .on_session_volume_changed(&instance, volume, muted, own_change, now)
+                .into_iter()
+                .collect(),
             AudioEvent::SessionStateChanged { instance, state } => {
                 if let Some(session) = self.live_sessions.get_mut(&instance) {
                     session.state = state;
@@ -386,6 +407,7 @@ impl StateManager {
                 Vec::new()
             }
             AudioEvent::SessionDisconnected { instance, .. } => {
+                self.lock_guards.remove(&instance);
                 if self.live_sessions.remove(&instance).is_some() {
                     self.revision += 1;
                 }
@@ -498,16 +520,19 @@ impl StateManager {
         }
     }
 
+    /// A session's level changed. Our own write is only reflected in the
+    /// live view. Another application's change is recorded — unless the
+    /// entry is locked, in which case the saved level is put back instead,
+    /// within the loop limit of [`LockGuard`].
     fn on_session_volume_changed(
         &mut self,
         instance: &SessionInstanceId,
         volume: f32,
         muted: bool,
         own_change: bool,
-    ) {
-        let Some(session) = self.live_sessions.get_mut(instance) else {
-            return;
-        };
+        now: Instant,
+    ) -> Option<Dispatch> {
+        let session = self.live_sessions.get_mut(instance)?;
         session.volume = clamp_volume(volume);
         session.muted = muted;
         let endpoint = session.endpoint.clone();
@@ -517,8 +542,50 @@ impl StateManager {
         // Echo of our own write: the live view is up to date either way, but
         // recording it would overwrite the profile with the value we just
         // restored from it.
-        if !own_change {
+        if own_change {
+            return None;
+        }
+
+        let held = self
+            .store
+            .endpoints
+            .get(&endpoint)
+            .and_then(|profile| profile.sessions.get(&process))
+            .filter(|entry| entry.locked)
+            .copied();
+        let Some(held) = held else {
             self.record_entry(&endpoint, &process, volume, muted);
+            return None;
+        };
+
+        let drifted = (clamp_volume(volume) - clamp_volume(held.volume)).abs() > LOCK_TOLERANCE
+            || muted != held.muted;
+        if !drifted {
+            return None;
+        }
+        let guard = self
+            .lock_guards
+            .entry(instance.clone())
+            .or_insert_with(|| LockGuard::new(now));
+        match guard.check(now) {
+            Reapply::Allowed => Some(Dispatch::new(
+                self.switch_generation,
+                CoreCommand::ApplySessionVolume {
+                    instance: instance.clone(),
+                    volume: clamp_volume(held.volume),
+                    muted: held.muted,
+                },
+            )),
+            Reapply::GiveUp => {
+                self.notices.push(RuleNotice::LockPaused {
+                    endpoint,
+                    process,
+                    instance: instance.clone(),
+                    cooldown: LOCK_COOLDOWN,
+                });
+                None
+            }
+            Reapply::Paused => None,
         }
     }
 
@@ -562,6 +629,9 @@ impl StateManager {
         // snapshot from briefly showing sessions on a device that is gone.
         let before = self.live_sessions.len();
         self.live_sessions.retain(|_, s| &s.endpoint != id);
+        let live = &self.live_sessions;
+        self.lock_guards
+            .retain(|instance, _| live.contains_key(instance));
         changed |= self.live_sessions.len() != before;
         if changed {
             self.revision += 1;
@@ -708,10 +778,60 @@ impl StateManager {
                 self.mark_dirty();
                 Vec::new()
             }
-            UiCommand::SetVolumeLock { .. } | UiCommand::SetPreferredEndpoint { .. } => Vec::new(),
+            UiCommand::SetVolumeLock {
+                endpoint,
+                process,
+                locked,
+            } => {
+                self.set_volume_lock(&endpoint, &process, locked);
+                Vec::new()
+            }
+            UiCommand::SetPreferredEndpoint { .. } => Vec::new(),
             // Overlay lifetime and process exit belong to the UI/app layer.
             UiCommand::ToggleOverlay | UiCommand::Quit => Vec::new(),
         }
+    }
+
+    /// Locks or unlocks an application's level on a device. Locking an
+    /// application with no saved level first saves the one it has now; a
+    /// process without a stable name gets no rule. A lock that changes
+    /// starts the session's loop limit afresh.
+    fn set_volume_lock(&mut self, endpoint: &EndpointId, process: &ProcessKey, locked: bool) {
+        if !has_stable_identity(process) {
+            return;
+        }
+        let saved = self
+            .store
+            .endpoints
+            .get(endpoint)
+            .is_some_and(|profile| profile.sessions.contains_key(process));
+        if !saved {
+            if !locked {
+                return;
+            }
+            let (volume, muted) = self.resolve_entry(endpoint, process);
+            self.record_entry(endpoint, process, volume, muted);
+        }
+        let Some(entry) = self
+            .store
+            .endpoints
+            .get_mut(endpoint)
+            .and_then(|profile| profile.sessions.get_mut(process))
+        else {
+            return;
+        };
+        if entry.locked == locked {
+            return;
+        }
+        entry.locked = locked;
+        self.mark_dirty();
+        // The saved set, which carries the lock, is part of the snapshot.
+        self.revision += 1;
+        let live = &self.live_sessions;
+        self.lock_guards.retain(|instance, _| {
+            live.get(instance)
+                .is_none_or(|s| &s.endpoint != endpoint || &s.process != process)
+        });
     }
 
     /// Binds or unbinds one shortcut. A combination another shortcut already
@@ -2162,5 +2282,195 @@ mod tests {
         assert!(out.is_empty());
         assert!(m.default_endpoint().is_none());
         assert_eq!(m.current_switch_generation(), 2);
+    }
+
+    // ------------------------------------------------------------ volume lock
+
+    fn external(instance: &str, volume: f32, muted: bool) -> AudioEvent {
+        AudioEvent::SessionVolumeChanged {
+            instance: SessionInstanceId::from(instance),
+            volume,
+            muted,
+            own_change: false,
+        }
+    }
+
+    fn lock(endpoint: &str, process: &str, locked: bool) -> UiCommand {
+        UiCommand::SetVolumeLock {
+            endpoint: id(endpoint),
+            process: ProcessKey::from(process),
+            locked,
+        }
+    }
+
+    /// Spotify playing on the speakers at 0.4, its level locked.
+    fn locked_spotify() -> StateManager {
+        let mut m = manager();
+        m.handle_audio_event(endpoint_added(SPEAKERS, "Speakers"));
+        m.handle_audio_event(session_created(SPEAKERS, "spotify.exe", "s1", 0.4));
+        assert!(m
+            .handle_ui_command(lock(SPEAKERS, "spotify.exe", true))
+            .is_empty());
+        m
+    }
+
+    #[test]
+    fn a_locked_level_moved_from_outside_is_put_back() {
+        let mut m = locked_spotify();
+        let now = Instant::now();
+
+        let out = m.handle_audio_event_at(external("s1", 0.9, false), now);
+        assert_eq!(applies(&out), vec![("s1".to_owned(), 0.4, false)]);
+        // The saved level is untouched; the live view shows what happened.
+        let entry = stored(&m, SPEAKERS, "spotify.exe").expect("saved");
+        assert!(entry.locked);
+        assert_eq!(entry.volume, 0.4);
+        assert_eq!(
+            m.live_session(&SessionInstanceId::from("s1"))
+                .map(|s| s.volume),
+            Some(0.9)
+        );
+
+        // A mute from outside is put back as well.
+        let out = m.handle_audio_event_at(external("s1", 0.4, true), now);
+        assert_eq!(applies(&out), vec![("s1".to_owned(), 0.4, false)]);
+    }
+
+    #[test]
+    fn a_locked_level_is_not_fought_over_rounding_or_our_own_echo() {
+        let mut m = locked_spotify();
+        let now = Instant::now();
+        assert!(m
+            .handle_audio_event_at(external("s1", 0.402, false), now)
+            .is_empty());
+        let echo = AudioEvent::SessionVolumeChanged {
+            instance: SessionInstanceId::from("s1"),
+            volume: 0.9,
+            muted: false,
+            own_change: true,
+        };
+        assert!(m.handle_audio_event_at(echo, now).is_empty());
+        assert!(m.take_notices().is_empty());
+    }
+
+    /// The panel still sets a locked level: a lock holds the level the user
+    /// chose here, it does not freeze it.
+    #[test]
+    fn the_panel_moves_a_locked_level_and_the_lock_holds_the_new_one() {
+        let mut m = locked_spotify();
+        m.handle_ui_command(UiCommand::SetSessionVolume {
+            endpoint: id(SPEAKERS),
+            process: ProcessKey::from("spotify.exe"),
+            volume: 0.7,
+        });
+        let entry = stored(&m, SPEAKERS, "spotify.exe").expect("saved");
+        assert_eq!((entry.volume, entry.locked), (0.7, true));
+
+        let out = m.handle_audio_event_at(external("s1", 0.2, false), Instant::now());
+        assert_eq!(applies(&out), vec![("s1".to_owned(), 0.7, false)]);
+    }
+
+    #[test]
+    fn an_unlocked_level_moved_from_outside_is_recorded() {
+        let mut m = locked_spotify();
+        m.handle_ui_command(lock(SPEAKERS, "spotify.exe", false));
+        let out = m.handle_audio_event_at(external("s1", 0.9, false), Instant::now());
+        assert!(out.is_empty());
+        let entry = stored(&m, SPEAKERS, "spotify.exe").expect("saved");
+        assert_eq!((entry.volume, entry.locked), (0.9, false));
+    }
+
+    /// An application that fights the lock gets at most the limit of
+    /// re-applies per window, then the lock stands aside for the cooldown,
+    /// says so once, and holds again after it.
+    #[test]
+    fn a_fighting_application_cannot_loop_the_lock() {
+        use crate::rules::{LOCK_COOLDOWN, LOCK_REAPPLY_LIMIT};
+        let mut m = locked_spotify();
+        let start = Instant::now();
+
+        let mut reapplied = 0;
+        for step in 0..50u32 {
+            let now = start + Duration::from_millis(u64::from(step) * 5);
+            let volume = if step % 2 == 0 { 0.9 } else { 0.8 };
+            reapplied +=
+                applies(&m.handle_audio_event_at(external("s1", volume, false), now)).len();
+        }
+        assert_eq!(reapplied, LOCK_REAPPLY_LIMIT as usize);
+        let notices = m.take_notices();
+        assert_eq!(
+            notices,
+            vec![RuleNotice::LockPaused {
+                endpoint: id(SPEAKERS),
+                process: ProcessKey::from("spotify.exe"),
+                instance: SessionInstanceId::from("s1"),
+                cooldown: LOCK_COOLDOWN,
+            }]
+        );
+        // The saved level never moved while it was standing aside.
+        assert_eq!(
+            stored(&m, SPEAKERS, "spotify.exe").map(|e| e.volume),
+            Some(0.4)
+        );
+
+        let later = start + LOCK_COOLDOWN + Duration::from_secs(1);
+        let out = m.handle_audio_event_at(external("s1", 0.9, false), later);
+        assert_eq!(applies(&out), vec![("s1".to_owned(), 0.4, false)]);
+        assert!(m.take_notices().is_empty());
+    }
+
+    /// Each session has its own allowance: one fighting tab does not use up
+    /// another's.
+    #[test]
+    fn the_loop_limit_is_counted_per_session() {
+        use crate::rules::LOCK_REAPPLY_LIMIT;
+        let mut m = locked_spotify();
+        m.handle_audio_event(session_created(SPEAKERS, "spotify.exe", "s2", 0.4));
+        let now = Instant::now();
+        for _ in 0..=LOCK_REAPPLY_LIMIT {
+            m.handle_audio_event_at(external("s1", 0.9, false), now);
+        }
+        let out = m.handle_audio_event_at(external("s2", 0.9, false), now);
+        assert_eq!(applies(&out), vec![("s2".to_owned(), 0.4, false)]);
+    }
+
+    #[test]
+    fn locking_saves_the_current_level_and_a_pid_key_gets_no_lock() {
+        let mut m = manager();
+        m.handle_audio_event(endpoint_added(SPEAKERS, "Speakers"));
+        m.handle_audio_event(session_created(SPEAKERS, "pid:77", "p1", 0.3));
+        m.handle_ui_command(lock(SPEAKERS, "pid:77", true));
+        assert!(stored(&m, SPEAKERS, "pid:77").is_none());
+        let out = m.handle_audio_event_at(external("p1", 0.9, false), Instant::now());
+        assert!(out.is_empty());
+
+        // An application with no saved level yet is saved at the level it
+        // has, and locked there.
+        let mut m = manager();
+        m.handle_audio_event(endpoint_added(SPEAKERS, "Speakers"));
+        m.handle_audio_event(session_created(SPEAKERS, "vlc.exe", "v1", 0.6));
+        m.handle_ui_command(forget(SPEAKERS, "vlc.exe"));
+        assert!(stored(&m, SPEAKERS, "vlc.exe").is_none());
+        let before = m.revision();
+        m.handle_ui_command(lock(SPEAKERS, "vlc.exe", true));
+        let entry = stored(&m, SPEAKERS, "vlc.exe").expect("saved by the lock");
+        assert_eq!((entry.volume, entry.locked), (0.6, true));
+        assert!(m.revision() > before);
+        assert!(m
+            .snapshot()
+            .saved
+            .iter()
+            .any(|e| &*e.process == "vlc.exe" && e.locked));
+
+        // Unlocking something that was never saved saves nothing.
+        m.handle_ui_command(lock(HEADPHONES, "vlc.exe", false));
+        assert!(stored(&m, HEADPHONES, "vlc.exe").is_none());
+    }
+
+    fn forget(endpoint: &str, process: &str) -> UiCommand {
+        UiCommand::ForgetProfileEntry {
+            endpoint: id(endpoint),
+            process: ProcessKey::from(process),
+        }
     }
 }
