@@ -309,8 +309,8 @@ pub fn spawn_backend() -> Result<BackendHandles, BackendError> {
 /// Folds the audio core's bootstrap snapshot into a freshly-built
 /// `StateManager`, before it is handed to the reducer thread.
 ///
-/// The core enumerates the render endpoints and reads the current default
-/// device once, during its own bootstrap, and reports the result through
+/// The core enumerates the render and capture endpoints and reads the current
+/// defaults once, during its own bootstrap, and reports the result through
 /// `CoreStartup`. It does *not* replay that enumeration as events: the
 /// `AudioEvent` stream only carries what changes after the core is armed. So
 /// without this step the state manager's live view starts empty and stays
@@ -339,8 +339,9 @@ fn seed_startup_state(
 
     // Endpoints first: the default handler below records the endpoint's
     // display name into its stored profile by reading the live view, so the
-    // endpoint has to be live before the default is applied.
-    for endpoint in &startup.endpoints {
+    // endpoint has to be live before the default is applied. Recording
+    // devices are seeded the same way; their flow keeps them apart.
+    for endpoint in startup.endpoints.iter().chain(&startup.capture_endpoints) {
         let dispatches = state.handle_audio_event(AudioEvent::EndpointAdded {
             id: endpoint.id.clone(),
             friendly_name: endpoint.friendly_name.clone(),
@@ -354,24 +355,29 @@ fn seed_startup_state(
     // roles Windows reports separately. A role Windows would not report
     // stays unknown: another role's device is never put in its place, which
     // would make a switch look done before it is.
-    let defaults = &startup.role_defaults;
-    for (role, id) in [
-        (Role::Console, defaults.console.clone()),
-        (Role::Communications, defaults.communications.clone()),
-        (Role::Multimedia, defaults.multimedia.clone()),
+    for (flow, defaults) in [
+        (DataFlow::Render, &startup.role_defaults),
+        (DataFlow::Capture, &startup.capture_defaults),
     ] {
-        if let Some(id) = id {
-            let dispatches = state.handle_audio_event(AudioEvent::DefaultEndpointChanged {
-                flow: DataFlow::Render,
-                role,
-                id: Some(id),
-            });
-            apply_dispatches(state, dispatches, cmd_tx);
+        for (role, id) in [
+            (Role::Console, defaults.console.clone()),
+            (Role::Communications, defaults.communications.clone()),
+            (Role::Multimedia, defaults.multimedia.clone()),
+        ] {
+            if let Some(id) = id {
+                let dispatches = state.handle_audio_event(AudioEvent::DefaultEndpointChanged {
+                    flow,
+                    role,
+                    id: Some(id),
+                });
+                apply_dispatches(state, dispatches, cmd_tx);
+            }
         }
     }
 
     debug!(
         endpoints = startup.endpoints.len(),
+        capture_endpoints = startup.capture_endpoints.len(),
         default = startup.default_render.as_deref().unwrap_or("<none>"),
         "seeded the state manager from the audio core's bootstrap snapshot"
     );
