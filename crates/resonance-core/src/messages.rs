@@ -472,6 +472,24 @@ pub enum AudioEvent {
         muted: bool,
         own_change: bool,
     },
+    /// A session's level as read back by a resync (`ResyncEndpoint`), not a
+    /// change anyone just made. A locked level is not put back on it: the
+    /// restore queued with the resync already does that.
+    SessionVolumeRead {
+        instance: SessionInstanceId,
+        volume: f32,
+        muted: bool,
+    },
+    /// The outcome of `SetProcessEndpoint` (`endpoint` is `Some`) or
+    /// `ClearProcessEndpoint` (`None`). `applied` only when Windows took the
+    /// write for both roles; a command refused because the pid no longer
+    /// holds a live session of `process` is reported as not applied.
+    ProcessRouteResult {
+        pid: u32,
+        process: ProcessKey,
+        endpoint: Option<EndpointId>,
+        applied: bool,
+    },
     SessionStateChanged {
         instance: SessionInstanceId,
         state: SessionState,
@@ -497,13 +515,20 @@ pub enum CoreCommand {
     /// Ask Windows to play this process on `endpoint` (per-app routing,
     /// behind the `app-routing` feature). Dropped when routing is
     /// unavailable.
+    ///
+    /// `process` is what the pid is expected to run: the core writes nothing
+    /// unless the pid still holds a live session of it, so a pid reused by
+    /// another program is never routed.
     SetProcessEndpoint {
         pid: u32,
+        process: ProcessKey,
         endpoint: EndpointId,
     },
     /// Remove this process's per-app output, so it follows the default again.
+    /// Checked against `process` the same way.
     ClearProcessEndpoint {
         pid: u32,
+        process: ProcessKey,
     },
     Shutdown,
 }

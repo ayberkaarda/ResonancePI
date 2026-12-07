@@ -6,6 +6,7 @@
 //! read and tested on their own.
 
 use resonance_core::messages::{EndpointId, ProcessKey, SessionInstanceId};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// How far a locked level may drift before it is put back: half a percent,
@@ -49,23 +50,17 @@ pub(crate) enum Reapply {
     Paused,
 }
 
-/// Counts the re-applies of one session's locked level.
-#[derive(Debug, Clone)]
+/// Counts the re-applies of one session's locked level over a sliding
+/// window: at most [`LOCK_REAPPLY_LIMIT`] within any [`LOCK_WINDOW`], however
+/// they fall against a clock tick.
+#[derive(Debug, Clone, Default)]
 pub(crate) struct LockGuard {
-    window_start: Instant,
-    count: u32,
+    /// When each re-apply still inside the window happened, oldest first.
+    recent: VecDeque<Instant>,
     paused_until: Option<Instant>,
 }
 
 impl LockGuard {
-    pub(crate) fn new(now: Instant) -> Self {
-        Self {
-            window_start: now,
-            count: 0,
-            paused_until: None,
-        }
-    }
-
     /// Decides whether a drift seen at `now` may be put back.
     pub(crate) fn check(&mut self, now: Instant) -> Reapply {
         if let Some(until) = self.paused_until {
@@ -74,18 +69,21 @@ impl LockGuard {
             }
             // The cooldown is over: start counting afresh.
             self.paused_until = None;
-            self.window_start = now;
-            self.count = 0;
+            self.recent.clear();
         }
-        if now.saturating_duration_since(self.window_start) >= LOCK_WINDOW {
-            self.window_start = now;
-            self.count = 0;
+        while self
+            .recent
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= LOCK_WINDOW)
+        {
+            self.recent.pop_front();
         }
-        if self.count >= LOCK_REAPPLY_LIMIT {
+        if self.recent.len() >= LOCK_REAPPLY_LIMIT as usize {
+            self.recent.clear();
             self.paused_until = Some(now + LOCK_COOLDOWN);
             return Reapply::GiveUp;
         }
-        self.count += 1;
+        self.recent.push_back(now);
         Reapply::Allowed
     }
 }
@@ -97,7 +95,7 @@ mod tests {
     #[test]
     fn the_guard_allows_the_limit_per_window_then_stands_aside() {
         let start = Instant::now();
-        let mut guard = LockGuard::new(start);
+        let mut guard = LockGuard::default();
         for _ in 0..LOCK_REAPPLY_LIMIT {
             assert_eq!(guard.check(start), Reapply::Allowed);
         }
@@ -113,7 +111,7 @@ mod tests {
     #[test]
     fn a_new_window_starts_a_new_count() {
         let start = Instant::now();
-        let mut guard = LockGuard::new(start);
+        let mut guard = LockGuard::default();
         for _ in 0..LOCK_REAPPLY_LIMIT {
             assert_eq!(guard.check(start), Reapply::Allowed);
         }
@@ -121,6 +119,27 @@ mod tests {
         for second in 1..10 {
             let now = start + LOCK_WINDOW * second;
             assert_eq!(guard.check(now), Reapply::Allowed);
+        }
+    }
+
+    /// The case the review found: a fixed window let one write at 0 ms,
+    /// three at 990 ms and four at 1001 ms through, seven in 11 ms. A
+    /// sliding window allows no more than the limit within any second.
+    #[test]
+    fn no_second_ever_holds_more_than_the_limit() {
+        let start = Instant::now();
+        let mut guard = LockGuard::default();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut allowed = Vec::new();
+        for ms in [0, 990, 990, 990, 1001, 1001, 1001, 1001] {
+            if guard.check(at(ms)) == Reapply::Allowed {
+                allowed.push(ms);
+            }
+        }
+        assert_eq!(allowed, vec![0, 990, 990, 990, 1001]);
+        for (i, first) in allowed.iter().enumerate() {
+            let within = allowed[i..].iter().filter(|ms| **ms < first + 1000).count();
+            assert!(within <= LOCK_REAPPLY_LIMIT as usize);
         }
     }
 }

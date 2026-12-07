@@ -371,6 +371,11 @@ fn update_sessions(sessions: &Arc<Mutex<Vec<SessionSnapshot>>>, event: &AudioEve
             volume,
             muted,
             ..
+        }
+        | AudioEvent::SessionVolumeRead {
+            instance,
+            volume,
+            muted,
         } => {
             if let Some(snapshot) = sessions.iter_mut().find(|s| &s.instance == instance) {
                 snapshot.volume = *volume;
@@ -634,6 +639,20 @@ fn describe_event(event: &AudioEvent) -> String {
         } => format!(
             "SessionVolumeChanged   instance={instance} volume={volume:.3} muted={muted} own_change={own_change}"
         ),
+        AudioEvent::SessionVolumeRead {
+            instance,
+            volume,
+            muted,
+        } => format!("SessionVolumeRead      instance={instance} volume={volume:.3} muted={muted}"),
+        AudioEvent::ProcessRouteResult {
+            pid,
+            process,
+            endpoint,
+            applied,
+        } => {
+            let endpoint = endpoint.as_deref().unwrap_or("<default>");
+            format!("ProcessRouteResult     pid={pid} process={process} endpoint={endpoint} applied={applied}")
+        }
         AudioEvent::SessionStateChanged { instance, state } => {
             format!("SessionStateChanged    instance={instance} state={state:?}")
         }
