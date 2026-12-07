@@ -573,6 +573,18 @@ fn describe(response: &Response, kind: WidgetType, label: &str) {
     response.widget_info(|| WidgetInfo::labeled(kind, enabled, label));
 }
 
+/// The keyboard focus ring around a painted control.
+fn focus_ring(ui: &Ui, palette: &Palette, response: &Response, radius: CornerRadius) {
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect.expand(1.0),
+            radius,
+            Stroke::new(1.5, palette.accent),
+            StrokeKind::Outside,
+        );
+    }
+}
+
 fn control_radius() -> CornerRadius {
     CornerRadius::same(metrics::RADIUS_CONTROL)
 }
@@ -766,6 +778,7 @@ fn icon_button(
         palette.ink_secondary
     };
     paint(ui.painter(), square(rect.center(), 14.0), color);
+    focus_ring(ui, palette, &response, control_radius());
 
     response.on_hover_text(label)
 }
@@ -792,6 +805,7 @@ fn text_button(
     };
     ui.painter().rect_filled(rect, control_radius(), fill);
     draw_centered(ui.painter(), galley, rect.center());
+    focus_ring(ui, palette, &response, control_radius());
     response
 }
 
@@ -822,6 +836,7 @@ fn switch(
     let center = pos2(egui::lerp(travel, how_on), rect.center().y);
     let face = theme::KNOB.lerp_to_gamma(palette.on_accent, how_on);
     ui.painter().circle_filled(center, knob, face);
+    focus_ring(ui, palette, &response, radius);
 
     response
 }
@@ -874,11 +889,22 @@ fn slider(
         }
 
         if response.has_focus() {
+            // Left and Right belong to the slider while it has focus; Up,
+            // Down and Tab keep moving focus between controls, so a key meant
+            // to leave the slider never changes another application's level.
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    response.id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
             let step = ui.ctx().input(|i| {
                 let size = if i.modifiers.shift { 0.1 } else { 0.01 };
-                let up = i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowUp);
-                let down =
-                    i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowDown);
+                let up = i.key_pressed(egui::Key::ArrowRight);
+                let down = i.key_pressed(egui::Key::ArrowLeft);
                 (f32::from(u8::from(up)) - f32::from(u8::from(down))) * size
             });
             if step != 0.0 {
@@ -911,13 +937,14 @@ fn slider(
         knob + 0.5,
         Color32::from_black_alpha(36),
     );
-    let ring = if response.hovered() || response.dragged() || response.has_focus() {
-        Color32::from_black_alpha(70)
+    let ring = if response.has_focus() {
+        Stroke::new(2.0, palette.accent)
+    } else if response.hovered() || response.dragged() {
+        Stroke::new(1.0, Color32::from_black_alpha(70))
     } else {
-        Color32::from_black_alpha(46)
+        Stroke::new(1.0, Color32::from_black_alpha(46))
     };
-    ui.painter()
-        .circle(knob_center, knob, theme::KNOB, Stroke::new(1.0, ring));
+    ui.painter().circle(knob_center, knob, theme::KNOB, ring);
 
     changed.filter(|new| (new - value).abs() > f32::EPSILON)
 }
@@ -1087,10 +1114,12 @@ fn draw_apps_view(
     if sessions.is_empty() {
         draw_empty_state(ui, state, palette, list, &label, &saved_here);
     } else {
+        let offline = offline_saved(&snapshot, &selected, &sessions);
         let rows = SessionRows {
             snapshot: &snapshot,
             endpoint: &selected,
             sessions: &sessions,
+            offline: &offline,
         };
         draw_session_list(ui, state, icons, palette, &rows, list);
     }
@@ -1288,6 +1317,7 @@ fn draw_device_tabs(
         }
         let text = line(ui, &labels[index], metrics::TYPE_LABEL, ink, MAX_LABEL);
         draw_left(ui.painter(), text, text_left, rect.center().y);
+        focus_ring(ui, palette, &response, control_radius());
 
         let hint = if is_default(endpoint) {
             format!("{} (default)", endpoint.friendly_name)
@@ -1326,19 +1356,25 @@ fn draw_device_tabs(
     draw_centered(ui.painter(), more, rect.center());
 
     egui::Popup::menu(&response).width(220.0).show(|ui| {
-        for index in hidden {
-            let endpoint = &snapshot.endpoints[index];
-            let text = if is_default(endpoint) {
-                format!("{} (default)", endpoint.friendly_name)
-            } else {
-                endpoint.friendly_name.to_string()
-            };
-            let button =
-                egui::Button::new(egui::RichText::new(text).size(metrics::TYPE_LABEL)).frame(false);
-            if ui.add(button).clicked() {
-                state.selected_endpoint = Some(endpoint.id.clone());
-            }
-        }
+        // The panel is a fixed size; a long list scrolls inside it.
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            .show(ui, |ui| {
+                for index in hidden {
+                    let endpoint = &snapshot.endpoints[index];
+                    let text = if is_default(endpoint) {
+                        format!("{} (default)", endpoint.friendly_name)
+                    } else {
+                        endpoint.friendly_name.to_string()
+                    };
+                    let button =
+                        egui::Button::new(egui::RichText::new(text).size(metrics::TYPE_LABEL))
+                            .frame(false);
+                    if ui.add(button).clicked() {
+                        state.selected_endpoint = Some(endpoint.id.clone());
+                    }
+                }
+            });
     });
 }
 
@@ -1401,6 +1437,7 @@ fn draw_device_line(
         };
         ui.painter().rect_filled(button, control_radius(), fill);
         draw_centered(ui.painter(), text, button.center());
+        focus_ring(ui, palette, &response, control_radius());
         if response
             .on_hover_text("Make this the default playback device")
             .clicked()
@@ -1435,6 +1472,23 @@ struct SessionRows<'a> {
     snapshot: &'a Snapshot,
     endpoint: &'a EndpointId,
     sessions: &'a [&'a SessionView],
+    /// Saved levels on this device for applications not playing now.
+    offline: &'a [&'a SavedEntryView],
+}
+
+/// Saved levels on `endpoint` for applications with no live session there,
+/// so they can still be read and forgotten while other applications play.
+fn offline_saved<'a>(
+    snapshot: &'a Snapshot,
+    endpoint: &EndpointId,
+    sessions: &[&SessionView],
+) -> Vec<&'a SavedEntryView> {
+    snapshot
+        .saved
+        .iter()
+        .filter(|entry| &entry.endpoint == endpoint)
+        .filter(|entry| !sessions.iter().any(|s| s.process == entry.process))
+        .collect()
 }
 
 fn draw_session_list(
@@ -1454,6 +1508,24 @@ fn draw_session_list(
                 for session in rows.sessions {
                     let saved = is_saved(rows.snapshot, rows.endpoint, &session.process);
                     draw_session_row(ui, state, icons, palette, rows.endpoint, session, saved);
+                }
+
+                if !rows.offline.is_empty() {
+                    ui.add_space(6.0);
+                    let (rect, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+                    let heading = line(
+                        ui,
+                        "Saved, not playing",
+                        metrics::TYPE_CAPTION,
+                        palette.ink_secondary,
+                        rect.width() - 20.0,
+                    );
+                    draw_left(ui.painter(), heading, rect.left() + 14.0, rect.center().y);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for entry in rows.offline {
+                        draw_saved_row(ui, state, palette, entry);
+                    }
                 }
             });
     });
@@ -1590,10 +1662,21 @@ fn draw_session_row(
         });
     }
 
-    if hovered && mark == SavedMark::Saved {
+    if mark == SavedMark::Saved {
+        // Registered on every saved row, so the keyboard can reach it; shown
+        // under the pointer, as the design asks, or while it has focus. It is
+        // only ever under the pointer when the row is too, so it is never an
+        // invisible target.
         let forget_rect = button(right);
-        right = forget_rect.left() - metrics::SPACE_ICON_GAP;
-        if forget_button(ui, palette, forget_rect, (id, "forget"), true).clicked() {
+        let response = forget_interact(ui, forget_rect, (id, "forget"));
+        if hovered || response.has_focus() {
+            right = forget_rect.left() - metrics::SPACE_ICON_GAP;
+            paint_forget(ui, palette, &response, true);
+        }
+        if response
+            .on_hover_text("Forget the saved level for this device")
+            .clicked()
+        {
             state.send(UiCommand::ForgetProfileEntry {
                 endpoint: endpoint.clone(),
                 process: session.process.clone(),
@@ -1707,6 +1790,7 @@ fn mute_button(
         palette.ink_secondary
     };
     paint_speaker(ui.painter(), square(rect.center(), 14.0), ink, muted);
+    focus_ring(ui, palette, &response, control_radius());
     response.on_hover_text(label)
 }
 
@@ -1719,8 +1803,25 @@ fn forget_button(
     id: impl std::hash::Hash + std::fmt::Debug,
     raised: bool,
 ) -> Response {
+    let response = forget_interact(ui, rect, id);
+    paint_forget(ui, palette, &response, raised);
+    response.on_hover_text("Forget the saved level for this device")
+}
+
+fn forget_interact(
+    ui: &mut Ui,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+) -> Response {
     let response = ui.interact(rect, ui.id().with(id), Sense::click());
     describe(&response, WidgetType::Button, "Forget saved level");
+    response
+}
+
+/// Paints the control that drops a saved level. `raised` gives it a face at
+/// rest, for rows where it only appears under the pointer anyway.
+fn paint_forget(ui: &Ui, palette: &Palette, response: &Response, raised: bool) {
+    let rect = response.rect;
     let (fill, ink) = if response.hovered() {
         (palette.danger_tint(), palette.danger)
     } else if raised {
@@ -1730,7 +1831,7 @@ fn forget_button(
     };
     ui.painter().rect_filled(rect, control_radius(), fill);
     paint_trash(ui.painter(), square(rect.center(), 13.0), ink);
-    response.on_hover_text("Forget the saved level for this device")
+    focus_ring(ui, palette, response, control_radius());
 }
 
 /// Nothing is playing on the device: say so, and list the saved levels that
@@ -2218,6 +2319,7 @@ fn draw_theme_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, row:
         };
         let text = line(ui, text, metrics::TYPE_LABEL, ink, 80.0);
         draw_centered(ui.painter(), text, rect.center());
+        focus_ring(ui, palette, &response, CornerRadius::same(4));
         if response.clicked() && !selected {
             state.set_theme_mode(*mode);
         }
@@ -2678,6 +2780,175 @@ mod tests {
             rx.try_recv(),
             Ok(UiCommand::SetWidgetVisible(false))
         ));
+    }
+
+    // ----------------------------------------------- headless interaction
+
+    /// Runs the overlay without a window: egui laid out and driven by
+    /// synthetic input, the embedded font, a fixed screen.
+    struct Headless {
+        ctx: egui::Context,
+        icons: IconLoader,
+    }
+
+    impl Headless {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            crate::app::install_embedded_font(&ctx);
+            let palette = theme::ThemeId::Violet.palette(theme::Variant::Dark);
+            theme::apply_style(&ctx, palette, theme::Variant::Dark);
+            Self {
+                ctx,
+                icons: IconLoader::new(Arc::new(std::sync::Mutex::new(None))),
+            }
+        }
+
+        /// One frame with `events`; returns the labels of widgets that gained
+        /// keyboard focus during it.
+        fn frame(&mut self, state: &mut OverlayState, events: Vec<egui::Event>) -> Vec<String> {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window_size(false))),
+                events,
+                ..Default::default()
+            };
+            let icons = &mut self.icons;
+            let mut output = self.ctx.run_ui(raw, |ui| draw(ui, state, icons));
+            output.textures_delta.clear();
+            output
+                .platform_output
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::output::OutputEvent::FocusGained(info) => info.label.clone(),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn press(&mut self, state: &mut OverlayState, key: egui::Key) -> Vec<String> {
+            let event = |pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let mut gained = self.frame(state, vec![event(true), event(false)]);
+            gained.extend(self.frame(state, Vec::new()));
+            gained
+        }
+
+        /// Tabs until a widget with `label` has focus, or gives up.
+        fn tab_to(&mut self, state: &mut OverlayState, label: &str) -> bool {
+            for _ in 0..40 {
+                if self.press(state, egui::Key::Tab).iter().any(|l| l == label) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    fn playing(saved: bool) -> (OverlayState, crossbeam_channel::Receiver<UiCommand>) {
+        let (mut s, rx) = state_with_channel();
+        let mut snap = snapshot(
+            vec![endpoint("a", "Speakers")],
+            Some("a"),
+            vec![
+                session("s1", "spotify.exe", "a"),
+                session("s2", "discord.exe", "a"),
+            ],
+        );
+        if saved {
+            snap.saved = Arc::from(vec![SavedEntryView {
+                endpoint: Arc::from("a"),
+                process: Arc::from("spotify.exe"),
+                volume: 0.5,
+                muted: false,
+            }]);
+        }
+        s.set_snapshot(snap);
+        (s, rx)
+    }
+
+    #[test]
+    fn forget_on_a_live_row_is_reachable_from_the_keyboard() {
+        let (mut s, rx) = playing(true);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        assert!(ui.tab_to(&mut s, "Forget saved level"));
+        ui.press(&mut s, egui::Key::Enter);
+
+        let forgot = rx.try_iter().any(|command| {
+            matches!(
+                command,
+                UiCommand::ForgetProfileEntry { ref process, .. } if &**process == "spotify.exe"
+            )
+        });
+        assert!(forgot, "Enter on the focused button forgets the entry");
+    }
+
+    #[test]
+    fn up_and_down_leave_a_slider_without_changing_it() {
+        let (mut s, rx) = playing(false);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        assert!(ui.tab_to(&mut s, "Spotify volume"));
+        let _ = rx.try_iter().count();
+
+        // Right changes this application's level...
+        ui.press(&mut s, egui::Key::ArrowRight);
+        assert!(rx.try_iter().any(|command| matches!(
+            command,
+            UiCommand::SetSessionVolume { ref process, .. } if &**process == "spotify.exe"
+        )));
+
+        // ...Down moves focus on and changes nothing, on either slider.
+        let gained = ui.press(&mut s, egui::Key::ArrowDown);
+        assert!(!gained.iter().any(|l| l == "Spotify volume"));
+        assert!(
+            !rx.try_iter()
+                .any(|command| matches!(command, UiCommand::SetSessionVolume { .. })),
+            "Down must not change a level"
+        );
+    }
+
+    #[test]
+    fn saved_levels_of_apps_not_playing_are_listed_next_to_live_ones() {
+        let mut snap = snapshot(
+            vec![endpoint("a", "Speakers"), endpoint("b", "Headset")],
+            Some("a"),
+            vec![session("s1", "firefox.exe", "a")],
+        );
+        let entry = |endpoint: &str, process: &str| SavedEntryView {
+            endpoint: Arc::from(endpoint),
+            process: Arc::from(process),
+            volume: 0.3,
+            muted: false,
+        };
+        // Firefox plays unsaved, so the only Forget on the device is the
+        // offline Spotify entry's.
+        snap.saved = Arc::from(vec![entry("a", "spotify.exe"), entry("b", "discord.exe")]);
+
+        let endpoint_a: EndpointId = Arc::from("a");
+        let sessions = sessions_for(&snap, &endpoint_a);
+        let offline = offline_saved(&snap, &endpoint_a, &sessions);
+        let names: Vec<&str> = offline.iter().map(|e| &*e.process).collect();
+        assert_eq!(names, vec!["spotify.exe"]);
+
+        // And its Forget is reachable while Firefox is playing.
+        let (mut s, rx) = state_with_channel();
+        s.set_snapshot(snap);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        assert!(ui.tab_to(&mut s, "Forget saved level"));
+        ui.press(&mut s, egui::Key::Enter);
+        assert!(rx.try_iter().any(|command| matches!(
+            command,
+            UiCommand::ForgetProfileEntry { ref process, .. } if &**process == "spotify.exe"
+        )));
     }
 
     #[test]
