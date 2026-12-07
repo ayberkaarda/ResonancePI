@@ -30,7 +30,7 @@
 
 use crate::profile_transfer::{self, ImportError, ImportPreview, MergeMode};
 use crate::repository::{ProfileRepository, RepoError};
-use crate::rules::{LockGuard, Reapply, RuleNotice, LOCK_COOLDOWN, LOCK_TOLERANCE};
+use crate::rules::{LoopGuard, Reapply, RuleNotice, LOCK_COOLDOWN, LOCK_TOLERANCE};
 use crate::store::{
     EndpointProfile, ProfileStore, SessionEntry, Settings, SCHEMA_VERSION, SEEN_SCHEMA_VERSION,
 };
@@ -161,7 +161,7 @@ pub struct StateManager {
     /// Counts the re-applies of each live session's locked level, so an
     /// application that keeps moving it cannot make the two fight in a
     /// tight loop.
-    lock_guards: HashMap<SessionInstanceId, LockGuard>,
+    lock_guards: HashMap<SessionInstanceId, LoopGuard>,
     /// What the wiring layer should log; see [`StateManager::take_notices`].
     notices: Vec<RuleNotice>,
     /// Whether the audio core can set an application's output. Reported once
@@ -818,7 +818,7 @@ impl StateManager {
     /// A session's level changed. Our own write is only reflected in the
     /// live view. Another application's change is recorded — unless the
     /// entry is locked, in which case the saved level is put back instead,
-    /// within the loop limit of [`LockGuard`].
+    /// within the loop limit of [`LoopGuard`].
     fn on_session_volume_changed(
         &mut self,
         instance: &SessionInstanceId,
@@ -5415,9 +5415,9 @@ mod tests {
         let mut m = transfer_manager();
         m.handle_audio_event(session_created(SPEAKERS, "discord.exe", "s2", 0.7));
         m.lock_guards
-            .insert(SessionInstanceId::from("s1"), LockGuard::default());
+            .insert(SessionInstanceId::from("s1"), LoopGuard::default());
         m.lock_guards
-            .insert(SessionInstanceId::from("s2"), LockGuard::default());
+            .insert(SessionInstanceId::from("s2"), LoopGuard::default());
 
         // Only Spotify's level changes.
         let (outcome, _) = import(&mut m, &transfer_document(false), ImportMode::Merge, false);
