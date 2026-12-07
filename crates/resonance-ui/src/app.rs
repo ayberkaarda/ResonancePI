@@ -181,6 +181,8 @@ impl ResonanceApp {
             match signal {
                 // The overlay is already open, so toggling means dismiss it.
                 UiSignal::ToggleOverlay => Self::close(ctx),
+                // Already open: bring it forward rather than closing it.
+                UiSignal::OpenOverlay => ctx.send_viewport_cmd(ViewportCommand::Focus),
                 // The corner widget's window belongs to the loop outside this
                 // one, which is blocked for as long as the overlay is up. The
                 // setting is recorded now; that loop puts the widget back (or

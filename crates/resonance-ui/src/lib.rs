@@ -45,6 +45,9 @@ use theme::Appearance;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UiSignal {
     ToggleOverlay,
+    /// Show the overlay, or bring it forward if it is already open: the tray
+    /// menu's "Open Resonance", which should never close it.
+    OpenOverlay,
     /// Put the corner widget back on screen, raised from the tray menu.
     ShowWidget,
     /// Take the corner widget off screen, raised from its own menu or the
@@ -81,6 +84,9 @@ pub(crate) struct SharedSettings {
     pub(crate) appearance: Appearance,
     pub(crate) autostart: AtomicBool,
     pub(crate) widget_visible: AtomicBool,
+    /// The tray thread's id once it runs, so a Windows theme change noticed
+    /// elsewhere can ask it to redraw its icon. Zero until then.
+    pub(crate) tray_thread: std::sync::atomic::AtomicU32,
 }
 
 impl SharedSettings {
@@ -89,6 +95,7 @@ impl SharedSettings {
             appearance: Appearance::new(theme_mode),
             autostart: AtomicBool::new(autostart),
             widget_visible: AtomicBool::new(widget_visible),
+            tray_thread: std::sync::atomic::AtomicU32::new(0),
         }
     }
 }
@@ -296,7 +303,7 @@ fn main_loop(ctx: MainLoopContext<'_>) -> eframe::Result {
                 }
                 return Ok(());
             }
-            Ok(UiSignal::ToggleOverlay) => {
+            Ok(UiSignal::ToggleOverlay | UiSignal::OpenOverlay) => {
                 // The widget and the full panel both floating on screen at
                 // once is visual clutter the panel already makes redundant —
                 // it opens from the same click/shortcut/menu the widget
