@@ -137,13 +137,30 @@ pub struct StateManager {
     /// Whether the audio core can set an application's output. Reported once
     /// at startup, like `switching_available`; not persisted.
     routing_available: bool,
-    /// What each live process was last asked to play on this run (`None`:
-    /// released), while the request is in flight and after the core confirmed
-    /// it, so a process is routed once rather than on every session it opens.
-    /// A request the core reports as not applied is dropped, so the next
-    /// session retries it. Dropped too when the process has no live session
-    /// left, since its pid may be reused.
-    requested: HashMap<u32, Option<EndpointId>>,
+    /// The id of each application's current intent: bumped whenever its
+    /// preference changes, carried by every command that carries it out, and
+    /// the only id whose result counts. A newer intent always supersedes an
+    /// older one, however their results arrive.
+    intents: HashMap<ProcessKey, u64>,
+    /// The last id handed out; ids only grow.
+    last_request: u64,
+    /// What each process instance (pid and program) was last sent, so a
+    /// process is routed once per intent rather than on every session it
+    /// opens. An entry stands only for the intent it carries, so it never
+    /// suppresses a later one. Dropped when the process has no unexpired
+    /// session left, since its pid may be reused.
+    requests: HashMap<(u32, ProcessKey), RouteRequest>,
+}
+
+/// One command sent for a process instance.
+#[derive(Debug, Clone)]
+struct RouteRequest {
+    request: u64,
+    /// Whether the core reported it applied.
+    confirmed: bool,
+    /// Whether a session of the process arrived while it was in flight, and
+    /// was skipped for it: if it fails, that session is routed again.
+    retry: bool,
 }
 
 impl StateManager {
@@ -192,7 +209,9 @@ impl StateManager {
             lock_guards: HashMap::new(),
             notices: Vec::new(),
             routing_available: false,
-            requested: HashMap::new(),
+            intents: HashMap::new(),
+            last_request: 0,
+            requests: HashMap::new(),
         }
     }
 
@@ -467,11 +486,9 @@ impl StateManager {
                 pid,
                 process,
                 endpoint,
+                request,
                 applied,
-            } => {
-                self.on_route_result(pid, &process, endpoint, applied);
-                Vec::new()
-            }
+            } => self.on_route_result(pid, &process, endpoint, request, applied),
             AudioEvent::SessionDisconnected { instance, .. } => {
                 self.lock_guards.remove(&instance);
                 if self.live_sessions.remove(&instance).is_some() {
@@ -558,7 +575,14 @@ impl StateManager {
     /// value here: the core will echo the write back as
     /// `SessionVolumeChanged { own_change: true }`, and until that arrives the
     /// live view should keep reporting what the session actually is.
+    ///
+    /// A `pid:` session is never restored: an entry under its key could only
+    /// have been stored by an older build, for whatever program had that pid
+    /// then.
     fn restore_or_seed(&mut self, session: &SessionView, generation: u64) -> Option<Dispatch> {
+        if !has_stable_identity(&session.process) {
+            return None;
+        }
         let stored = self
             .store
             .endpoints
@@ -990,11 +1014,29 @@ impl StateManager {
         pids
     }
 
+    /// The id of `process`'s current intent, giving it one if it has none
+    /// yet (a preference loaded from disk).
+    fn intent(&mut self, process: &ProcessKey) -> u64 {
+        if let Some(id) = self.intents.get(process) {
+            return *id;
+        }
+        self.new_intent(process)
+    }
+
+    /// A new intent for `process`, superseding every earlier one.
+    fn new_intent(&mut self, process: &ProcessKey) -> u64 {
+        self.last_request += 1;
+        self.intents.insert(process.clone(), self.last_request);
+        self.last_request
+    }
+
     /// What one live session's process needs for its application's
     /// preference: sent to the preferred device once it is present, or
     /// released while a cleared preference is pending in Windows. Nothing
     /// while routing is unavailable, nothing for a session that is not
-    /// routable, and nothing already asked for.
+    /// routable, and nothing the process was already sent for this intent;
+    /// a session that arrives while that is in flight is remembered, so it
+    /// is routed again if the request fails.
     fn route_session(&mut self, instance: &SessionInstanceId) -> Option<Dispatch> {
         let session = self.live_sessions.get(instance)?;
         if !self.routing_available || !Self::routable(session) {
@@ -1008,27 +1050,48 @@ impl StateManager {
             None if rules.clear_pending => None,
             None => return None,
         };
-        if self.requested.get(&pid) == Some(&wanted) {
+        let request = self.intent(&process);
+        if let Some(sent) = self
+            .requests
+            .get_mut(&(pid, process.clone()))
+            .filter(|sent| sent.request == request)
+        {
+            if !sent.confirmed {
+                sent.retry = true;
+            }
             return None;
         }
-        Some(self.route_command(pid, process, wanted))
+        Some(self.route_command(pid, process, wanted, request))
     }
 
-    /// Records the request for `pid` and builds its command.
+    /// Records the request for the process instance and builds its command.
     fn route_command(
         &mut self,
         pid: u32,
         process: ProcessKey,
         endpoint: Option<EndpointId>,
+        request: u64,
     ) -> Dispatch {
-        self.requested.insert(pid, endpoint.clone());
+        self.requests.insert(
+            (pid, process.clone()),
+            RouteRequest {
+                request,
+                confirmed: false,
+                retry: false,
+            },
+        );
         let command = match endpoint {
             Some(endpoint) => CoreCommand::SetProcessEndpoint {
                 pid,
                 process,
                 endpoint,
+                request,
             },
-            None => CoreCommand::ClearProcessEndpoint { pid, process },
+            None => CoreCommand::ClearProcessEndpoint {
+                pid,
+                process,
+                request,
+            },
         };
         Dispatch::new(self.switch_generation, command)
     }
@@ -1058,35 +1121,63 @@ impl StateManager {
             .collect()
     }
 
-    /// What the core did with a route. One it did not apply is forgotten, so
-    /// the next session of the process asks again. A release it applied —
-    /// both roles cleared — is what lets a pending clear go; until then it
+    /// What the core did with a route. Only the result of the application's
+    /// current intent counts: an older request's, applied or not, is
+    /// superseded and ignored. One the core did not apply is forgotten; if a
+    /// session of the process arrived meanwhile it is routed again now,
+    /// otherwise the process's next session asks again. A release it applied
+    /// (both roles cleared) is what lets a pending clear go; until then it
     /// stays stored and is retried.
     fn on_route_result(
         &mut self,
         pid: u32,
         process: &ProcessKey,
         endpoint: Option<EndpointId>,
+        request: u64,
         applied: bool,
-    ) {
+    ) -> Vec<Dispatch> {
+        if self.intents.get(process) != Some(&request) {
+            return Vec::new();
+        }
+        let key = (pid, process.clone());
+        let Some(sent) = self
+            .requests
+            .get_mut(&key)
+            .filter(|sent| sent.request == request)
+        else {
+            return Vec::new();
+        };
         if !applied {
-            if self.requested.get(&pid) == Some(&endpoint) {
-                self.requested.remove(&pid);
+            let retry = sent.retry;
+            self.requests.remove(&key);
+            if !retry {
+                return Vec::new();
             }
-            return;
+            let mut sessions: Vec<SessionInstanceId> = self
+                .live_sessions
+                .values()
+                .filter(|s| s.pid == pid && &s.process == process)
+                .map(|s| s.instance.clone())
+                .collect();
+            sessions.sort();
+            return sessions
+                .iter()
+                .filter_map(|instance| self.route_session(instance))
+                .collect();
         }
-        if endpoint.is_some() {
-            return;
+        sent.confirmed = true;
+        if endpoint.is_none() {
+            let released = self
+                .store
+                .apps
+                .get(process)
+                .is_some_and(|rules| rules.preferred_endpoint.is_none() && rules.clear_pending);
+            if released {
+                self.store.apps.remove(process);
+                self.mark_dirty();
+            }
         }
-        let released = self
-            .store
-            .apps
-            .get(process)
-            .is_some_and(|rules| rules.preferred_endpoint.is_none() && rules.clear_pending);
-        if released {
-            self.store.apps.remove(process);
-            self.mark_dirty();
-        }
+        Vec::new()
     }
 
     /// Stores where an application plays and asks the core to apply it to
@@ -1124,10 +1215,11 @@ impl StateManager {
         let rules = self.store.apps.entry(process.clone()).or_default();
         rules.preferred_endpoint = endpoint.clone();
         rules.clear_pending = endpoint.is_none();
+        let request = self.new_intent(process);
         let dispatches = self
             .live_pids(process)
             .into_iter()
-            .map(|pid| self.route_command(pid, process.clone(), endpoint.clone()))
+            .map(|pid| self.route_command(pid, process.clone(), endpoint.clone(), request))
             .collect();
         self.mark_dirty();
         // The preferences are part of the published snapshot.
@@ -1139,9 +1231,9 @@ impl StateManager {
     /// session left: its pid may be handed to another program.
     fn forget_ended_processes(&mut self) {
         let live = &self.live_sessions;
-        self.requested.retain(|pid, _| {
+        self.requests.retain(|(pid, process), _| {
             live.values()
-                .any(|s| s.pid == *pid && s.state != SessionState::Expired)
+                .any(|s| s.pid == *pid && &s.process == process && s.state != SessionState::Expired)
         });
     }
 
@@ -2822,13 +2914,43 @@ mod tests {
             .collect()
     }
 
-    fn route_result(pid: u32, process: &str, endpoint: Option<&str>, applied: bool) -> AudioEvent {
-        AudioEvent::ProcessRouteResult {
-            pid,
-            process: ProcessKey::from(process),
-            endpoint: endpoint.map(id),
-            applied,
-        }
+    /// The core's answer to every route command in `out`, each carrying its
+    /// own request id; returns what the reducer sends in reply.
+    fn ack(m: &mut StateManager, out: &[Dispatch], applied: bool) -> Vec<Dispatch> {
+        let results: Vec<AudioEvent> = out
+            .iter()
+            .filter_map(|d| match &d.command {
+                CoreCommand::SetProcessEndpoint {
+                    pid,
+                    process,
+                    endpoint,
+                    request,
+                } => Some(AudioEvent::ProcessRouteResult {
+                    pid: *pid,
+                    process: process.clone(),
+                    endpoint: Some(endpoint.clone()),
+                    request: *request,
+                    applied,
+                }),
+                CoreCommand::ClearProcessEndpoint {
+                    pid,
+                    process,
+                    request,
+                } => Some(AudioEvent::ProcessRouteResult {
+                    pid: *pid,
+                    process: process.clone(),
+                    endpoint: None,
+                    request: *request,
+                    applied,
+                }),
+                _ => None,
+            })
+            .collect();
+        assert!(!results.is_empty(), "nothing to acknowledge");
+        results
+            .into_iter()
+            .flat_map(|result| m.handle_audio_event(result))
+            .collect()
     }
 
     /// Speakers and headphones present, routing available.
@@ -2911,7 +3033,7 @@ mod tests {
         assert!(m.snapshot().routes.is_empty());
         // The release is kept until the core says Windows took it.
         assert!(m.store().apps[&ProcessKey::from("spotify.exe")].clear_pending);
-        m.handle_audio_event(route_result(100, "spotify.exe", None, true));
+        ack(&mut m, &out, true);
         assert!(m.store().apps.is_empty(), "nothing left to remember");
     }
 
@@ -2927,7 +3049,7 @@ mod tests {
 
         let out = m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s1", 100));
         assert_eq!(routes(&out), vec![(100, None)]);
-        m.handle_audio_event(route_result(100, "spotify.exe", None, true));
+        ack(&mut m, &out, true);
         assert!(m.store().apps.is_empty());
         let out = m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s2", 101));
         assert!(routes(&out).is_empty(), "released once");
@@ -2943,7 +3065,7 @@ mod tests {
         m.handle_ui_command(prefer("spotify.exe", None));
         let out = m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s1", 100));
         assert_eq!(routes(&out), vec![(100, None)]);
-        m.handle_audio_event(route_result(100, "spotify.exe", None, false));
+        assert!(ack(&mut m, &out, false).is_empty(), "no retry loop");
         assert!(m.store().apps[&ProcessKey::from("spotify.exe")].clear_pending);
 
         // Kept across a restart too.
@@ -2963,18 +3085,113 @@ mod tests {
         m.handle_ui_command(prefer("spotify.exe", Some(HEADPHONES)));
         let out = m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s1", 100));
         assert_eq!(routes(&out), vec![(100, Some(HEADPHONES.to_owned()))]);
-        // In flight: a second session does not ask again.
-        let out = m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s2", 100));
-        assert!(routes(&out).is_empty());
+        // In flight: a second session does not ask again...
+        let second = m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s2", 100));
+        assert!(routes(&second).is_empty());
 
-        m.handle_audio_event(route_result(100, "spotify.exe", Some(HEADPHONES), false));
-        let out = m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s3", 100));
-        assert_eq!(routes(&out), vec![(100, Some(HEADPHONES.to_owned()))]);
+        // ...but when the request fails it is routed again at once, rather
+        // than waiting for yet another event.
+        let retried = ack(&mut m, &out, false);
+        assert_eq!(routes(&retried), vec![(100, Some(HEADPHONES.to_owned()))]);
 
         // Once applied it is not sent again.
-        m.handle_audio_event(route_result(100, "spotify.exe", Some(HEADPHONES), true));
+        assert!(ack(&mut m, &retried, true).is_empty());
         let out = m.handle_audio_event(session_with_pid(HEADPHONES, "spotify.exe", "s4", 100));
         assert!(routes(&out).is_empty());
+    }
+
+    /// The case the second review found: Default, Headphones, Default
+    /// queued before any answer. Only the newest request's result counts:
+    /// the first clear's success and the headphones' success are ignored,
+    /// and the final clear stays pending until its own answer.
+    #[test]
+    fn only_the_newest_requests_result_counts() {
+        let mut m = routing_manager();
+        m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s1", 100));
+        let set = m.handle_ui_command(prefer("spotify.exe", Some(HEADPHONES)));
+        ack(&mut m, &set, true);
+
+        let first = m.handle_ui_command(prefer("spotify.exe", None));
+        let middle = m.handle_ui_command(prefer("spotify.exe", Some(HEADPHONES)));
+        let last = m.handle_ui_command(prefer("spotify.exe", None));
+        assert_eq!(routes(&last), vec![(100, None)]);
+
+        ack(&mut m, &first, true);
+        ack(&mut m, &middle, true);
+        assert!(
+            m.store().apps[&ProcessKey::from("spotify.exe")].clear_pending,
+            "an older success does not settle the newest clear"
+        );
+        assert!(ack(&mut m, &last, false).is_empty());
+        assert!(m.store().apps[&ProcessKey::from("spotify.exe")].clear_pending);
+
+        // The next session retries the final intent, and its success settles it.
+        let retry = m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s2", 100));
+        assert_eq!(routes(&retry), vec![(100, None)]);
+        ack(&mut m, &retry, true);
+        assert!(m.store().apps.is_empty());
+    }
+
+    /// The case the second review found: a clear one process already had
+    /// confirmed must not suppress a later clear for a newer intent.
+    #[test]
+    fn a_confirmed_clear_does_not_suppress_a_later_one() {
+        let mut m = routing_manager();
+        m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "a", 100));
+        let set = m.handle_ui_command(prefer("spotify.exe", Some(HEADPHONES)));
+        ack(&mut m, &set, true);
+        let clear = m.handle_ui_command(prefer("spotify.exe", None));
+        ack(&mut m, &clear, true);
+        let idle = |instance: &str, state| AudioEvent::SessionStateChanged {
+            instance: SessionInstanceId::from(instance),
+            state,
+        };
+        m.handle_audio_event(idle("a", SessionState::Inactive));
+
+        // A second process pins the headphones, then goes quiet too.
+        m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "b", 200));
+        let pin = m.handle_ui_command(prefer("spotify.exe", Some(HEADPHONES)));
+        assert_eq!(routes(&pin), vec![(200, Some(HEADPHONES.to_owned()))]);
+        ack(&mut m, &pin, true);
+        m.handle_audio_event(idle("b", SessionState::Inactive));
+
+        // Default while both are silent: nothing to send yet...
+        assert!(m.handle_ui_command(prefer("spotify.exe", None)).is_empty());
+        // ...and when the first process plays again, it is released.
+        let out = m.handle_audio_event(idle("a", SessionState::Active));
+        assert_eq!(routes(&out), vec![(100, None)]);
+    }
+
+    /// The case the second review found: a `pid:` session gets no restore,
+    /// neither when it appears nor on a switch to its device.
+    #[test]
+    fn a_pid_session_is_never_restored() {
+        let mut store = ProfileStore::default();
+        for endpoint in [SPEAKERS, HEADPHONES] {
+            store.endpoints.insert(
+                id(endpoint),
+                EndpointProfile {
+                    friendly_name: String::new(),
+                    last_seen: SystemTime::now(),
+                    sessions: HashMap::from([(
+                        ProcessKey::from("pid:77"),
+                        SessionEntry {
+                            volume: 0.1,
+                            muted: true,
+                            updated_at: SystemTime::now(),
+                            locked: false,
+                        },
+                    )]),
+                },
+            );
+        }
+        let mut m = StateManager::from_store(store);
+        m.handle_audio_event(endpoint_added(SPEAKERS, "Speakers"));
+        m.handle_audio_event(endpoint_added(HEADPHONES, "Headphones"));
+        let out = m.handle_audio_event(session_with_pid(HEADPHONES, "pid:77", "p1", 77));
+        assert!(applies(&out).is_empty());
+        let out = m.handle_audio_event(default_changed(Some(HEADPHONES)));
+        assert!(applies(&out).is_empty());
     }
 
     /// The case the review found: an expired session's pid may already be
@@ -2993,8 +3210,8 @@ mod tests {
             .is_empty());
 
         // An inactive session waits; it is routed when it plays again.
-        m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s2", 101));
-        m.handle_audio_event(route_result(101, "spotify.exe", Some(HEADPHONES), false));
+        let out = m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s2", 101));
+        assert!(ack(&mut m, &out, false).is_empty());
         m.handle_audio_event(AudioEvent::SessionStateChanged {
             instance: SessionInstanceId::from("s2"),
             state: SessionState::Inactive,
@@ -3015,8 +3232,8 @@ mod tests {
         let mut m = routing_manager();
         m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s1", 100));
         m.handle_ui_command(prefer("spotify.exe", Some(HEADPHONES)));
-        m.handle_ui_command(prefer("spotify.exe", None));
-        m.handle_audio_event(route_result(100, "spotify.exe", None, true));
+        let out = m.handle_ui_command(prefer("spotify.exe", None));
+        ack(&mut m, &out, true);
         m.handle_audio_event(AudioEvent::EndpointRemoved(id(HEADPHONES)));
 
         // A device that is not present cannot be chosen...

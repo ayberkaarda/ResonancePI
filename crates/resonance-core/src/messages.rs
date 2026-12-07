@@ -484,10 +484,14 @@ pub enum AudioEvent {
     /// `ClearProcessEndpoint` (`None`). `applied` only when Windows took the
     /// write for both roles; a command refused because the pid no longer
     /// holds a live session of `process` is reported as not applied.
+    ///
+    /// `request` is the id the command carried; only the result of the
+    /// newest request for an application counts.
     ProcessRouteResult {
         pid: u32,
         process: ProcessKey,
         endpoint: Option<EndpointId>,
+        request: u64,
         applied: bool,
     },
     SessionStateChanged {
@@ -519,16 +523,21 @@ pub enum CoreCommand {
     /// `process` is what the pid is expected to run: the core writes nothing
     /// unless the pid still holds a live session of it, so a pid reused by
     /// another program is never routed.
+    ///
+    /// `request` identifies the preference this carries out, and comes back
+    /// in `AudioEvent::ProcessRouteResult`.
     SetProcessEndpoint {
         pid: u32,
         process: ProcessKey,
         endpoint: EndpointId,
+        request: u64,
     },
     /// Remove this process's per-app output, so it follows the default again.
     /// Checked against `process` the same way.
     ClearProcessEndpoint {
         pid: u32,
         process: ProcessKey,
+        request: u64,
     },
     Shutdown,
 }

@@ -32,6 +32,7 @@ use crossbeam_channel::{bounded, select, unbounded, Receiver, Sender};
 use tracing::{debug, info, trace, warn};
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, S_OK};
 use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eMultimedia, eRender, AudioSessionDisconnectReason,
@@ -51,7 +52,8 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
@@ -600,9 +602,7 @@ impl AudioCore {
             flow,
         });
         if state != EndpointState::Active {
-            if self.endpoints.remove(&id).is_some() {
-                debug!(%id, ?state, "endpoint left the active state, session hook released");
-            }
+            self.release_hook(&id);
         } else if let (Some(device), Some(DataFlow::Render)) = (device, flow) {
             self.hook_endpoint(&device, &id);
         }
@@ -610,10 +610,27 @@ impl AudioCore {
 
     /// A device went away: release its session hook, then report it.
     fn on_device_removed(&mut self, id: EndpointId) {
-        if self.endpoints.remove(&id).is_some() {
-            debug!(%id, "endpoint removed, session hook released");
-        }
+        self.release_hook(&id);
         self.emit(AudioEvent::EndpointRemoved(id));
+    }
+
+    /// Releases an endpoint's session hook and reports each of its sessions
+    /// as disconnected: with their sinks unregistered, no disconnect of their
+    /// own would ever arrive, and the reducer would keep rows nothing backs.
+    fn release_hook(&mut self, id: &EndpointId) {
+        let Some(hook) = self.endpoints.remove(id) else {
+            return;
+        };
+        let mut instances: Vec<SessionInstanceId> = hook.sessions.keys().cloned().collect();
+        instances.sort();
+        drop(hook);
+        debug!(%id, sessions = instances.len(), "session hook released");
+        for instance in instances {
+            self.emit(AudioEvent::SessionDisconnected {
+                instance,
+                reason: DisconnectReason::DeviceRemoval,
+            });
+        }
     }
 
     /// Look one endpoint up by id. `None` means the device could not be
@@ -733,33 +750,52 @@ impl AudioCore {
     /// `process` and, when its image can be read, run that executable. A pid
     /// reused by another program is never written for. The outcome goes back
     /// to the reducer either way.
-    fn route_process(&self, pid: u32, process: ProcessKey, endpoint: Option<EndpointId>) {
-        let applied = if self.owns_live_session(pid, &process) {
-            self.write_route(pid, &process, endpoint.as_ref())
-        } else {
-            warn!(pid, %process, "per-app output not written: the pid no longer holds a live session of that program");
-            false
+    fn route_process(
+        &self,
+        pid: u32,
+        process: ProcessKey,
+        endpoint: Option<EndpointId>,
+        request: u64,
+    ) {
+        // The handle is held through both role writes: while it is open,
+        // Windows cannot give the pid to another process.
+        let applied = match self.checked_process(pid, &process) {
+            Some(_held) => self.write_route(pid, &process, endpoint.as_ref()),
+            None => {
+                warn!(pid, %process, "per-app output not written: the pid no longer holds a live session of that program");
+                false
+            }
         };
         self.emit(AudioEvent::ProcessRouteResult {
             pid,
             process,
             endpoint,
+            request,
             applied,
         });
     }
 
-    /// Whether `pid` still holds a session of `process` that has not expired
-    /// and, when its image name can be read now, still runs `process`.
-    fn owns_live_session(&self, pid: u32, process: &ProcessKey) -> bool {
+    /// Opens `pid` if it is still the process whose session of `process` was
+    /// hooked: the session has not expired, the process is running, its
+    /// creation time is the one recorded when the session was hooked, and,
+    /// where its image can be read, it runs `process`. The handle keeps the
+    /// pid from being reused for as long as it is held.
+    fn checked_process(&self, pid: u32, process: &ProcessKey) -> Option<ProcessHandle> {
         if pid == 0 {
-            return false;
+            return None;
         }
-        let hooked = self
+        let created = self
             .endpoints
             .values()
             .flat_map(|hook| hook.sessions.values())
-            .any(|handle| handle.pid == pid && &handle.process == process && !handle.is_expired());
-        hooked && process_image_name(pid).is_none_or(|name| *name == **process)
+            .filter(|handle| handle.pid == pid && &handle.process == process)
+            .filter(|handle| !handle.is_expired())
+            .find_map(|handle| handle.created)?;
+        let handle = ProcessHandle::open(pid)?;
+        let same = handle.is_running()
+            && handle.creation_time() == Some(created)
+            && handle.image_name().is_none_or(|name| *name == **process);
+        same.then_some(handle)
     }
 
     #[cfg(feature = "app-routing")]
@@ -810,10 +846,13 @@ impl AudioCore {
                 pid,
                 process,
                 endpoint,
-            } => self.route_process(pid, process, Some(endpoint)),
-            CoreCommand::ClearProcessEndpoint { pid, process } => {
-                self.route_process(pid, process, None);
-            }
+                request,
+            } => self.route_process(pid, process, Some(endpoint), request),
+            CoreCommand::ClearProcessEndpoint {
+                pid,
+                process,
+                request,
+            } => self.route_process(pid, process, None, request),
         }
     }
 }
@@ -1044,6 +1083,10 @@ struct SessionHandle {
     /// checked before a route is written for the pid.
     pid: u32,
     process: ProcessKey,
+    /// When the process was created, read when the session was hooked, so a
+    /// pid given to another process since is told apart. `None` when the
+    /// process could not be opened; such a session is never routed.
+    created: Option<u64>,
     control: IAudioSessionControl2,
     volume: ISimpleAudioVolume,
     /// Keeps the `#[implement]` object alive while it is registered.
@@ -1306,9 +1349,11 @@ fn hook_session(
     unsafe { control.RegisterAudioSessionNotification(&sink) }
         .map_err(|e| session_error(format!("RegisterAudioSessionNotification failed: {e}")))?;
 
+    let created = ProcessHandle::open(pid).and_then(|handle| handle.creation_time());
     let handle = SessionHandle {
         pid,
         process: process.clone(),
+        created,
         control,
         volume,
         sink,
@@ -1356,44 +1401,92 @@ fn resolve_process_key(pid: u32, session_identifier: Option<&str>) -> ProcessKey
 
 /// Lower-cased file name of the image backing `pid`, if it can be read.
 fn process_image_name(pid: u32) -> Option<String> {
-    if pid == 0 {
-        return None;
+    ProcessHandle::open(pid)?.image_name()
+}
+
+/// Exit code `GetExitCodeProcess` reports for a process still running.
+const STILL_ACTIVE_CODE: u32 = 259;
+
+/// A query handle on a process, closed when dropped. While it is open the
+/// process object, and with it its pid, cannot be reused.
+struct ProcessHandle {
+    handle: HANDLE,
+    pid: u32,
+}
+
+impl ProcessHandle {
+    fn open(pid: u32) -> Option<Self> {
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: `OpenProcess` takes only scalars. The returned handle is
+        // owned by the value built here and closed in its `Drop`.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            .inspect_err(|e| trace!(pid, error = %e, "OpenProcess failed"))
+            .ok()?;
+        Some(Self { handle, pid })
     }
 
-    // SAFETY: `OpenProcess` takes only scalars. The returned handle is owned by
-    // this function and is closed on every path below before it returns.
-    let process: HANDLE = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
-        .inspect_err(|e| trace!(pid, error = %e, "OpenProcess failed"))
+    /// Lower-cased file name of the image the process runs.
+    fn image_name(&self) -> Option<String> {
+        let mut buffer = [0u16; IMAGE_PATH_CAPACITY];
+        let mut length = buffer.len() as u32;
+        // SAFETY: `self.handle` is open for the life of `self`. `buffer` is a
+        // stack array of `length` UTF-16 units that outlives the call, and
+        // `length` carries the capacity in and the written length out.
+        unsafe {
+            QueryFullProcessImageNameW(
+                self.handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buffer.as_mut_ptr()),
+                &mut length,
+            )
+        }
+        .inspect_err(|e| trace!(pid = self.pid, error = %e, "QueryFullProcessImageNameW failed"))
         .ok()?;
-
-    let mut buffer = [0u16; IMAGE_PATH_CAPACITY];
-    let mut length = buffer.len() as u32;
-
-    // SAFETY: `process` is a live handle opened just above. `buffer` is a stack
-    // array of `length` UTF-16 units that outlives the call, and `length` is an
-    // in/out parameter: it carries the capacity in and the written length out.
-    let queried = unsafe {
-        QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_WIN32,
-            PWSTR(buffer.as_mut_ptr()),
-            &mut length,
-        )
-    };
-
-    // SAFETY: `process` was opened by this function, has not been closed yet
-    // and is not used after this point.
-    if let Err(e) = unsafe { CloseHandle(process) } {
-        trace!(pid, error = %e, "CloseHandle failed for a process query handle");
+        let length = (length as usize).min(buffer.len());
+        let path = String::from_utf16(&buffer[..length]).ok()?;
+        file_name_lowercase(&path)
     }
 
-    queried
-        .inspect_err(|e| trace!(pid, error = %e, "QueryFullProcessImageNameW failed"))
+    /// When the process was created, in 100 ns units since 1601.
+    fn creation_time(&self) -> Option<u64> {
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: `self.handle` is open; every out pointer refers to a local
+        // that outlives the call.
+        unsafe {
+            GetProcessTimes(
+                self.handle,
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        }
+        .inspect_err(|e| trace!(pid = self.pid, error = %e, "GetProcessTimes failed"))
         .ok()?;
+        Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    }
 
-    let length = (length as usize).min(buffer.len());
-    let path = String::from_utf16(&buffer[..length]).ok()?;
-    file_name_lowercase(&path)
+    /// Whether the process has not exited.
+    fn is_running(&self) -> bool {
+        let mut code = 0u32;
+        // SAFETY: `self.handle` is open and `code` outlives the call.
+        unsafe { GetExitCodeProcess(self.handle, &mut code) }.is_ok() && code == STILL_ACTIVE_CODE
+    }
+}
+
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle was opened by `ProcessHandle::open`, is owned
+        // by this value alone and is not used after this point.
+        if let Err(e) = unsafe { CloseHandle(self.handle) } {
+            trace!(pid = self.pid, error = %e, "CloseHandle failed for a process query handle");
+        }
+    }
 }
 
 /// Recover an executable name from a session identifier.
@@ -1748,6 +1841,27 @@ fn endpoint_role(role: ERole) -> Option<Role> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The checks a route relies on, against this test's own process: it is
+    /// running, its creation time is stable, and it runs the test binary.
+    #[test]
+    fn a_process_handle_reads_the_identity_a_route_is_checked_against() {
+        let pid = std::process::id();
+        let handle = ProcessHandle::open(pid).expect("own process opens");
+        assert!(handle.is_running());
+        let created = handle.creation_time().expect("creation time");
+        assert_eq!(
+            ProcessHandle::open(pid).and_then(|h| h.creation_time()),
+            Some(created)
+        );
+        let exe = std::env::current_exe().expect("test binary");
+        let name = exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_lowercase);
+        assert_eq!(handle.image_name(), name);
+        assert!(ProcessHandle::open(0).is_none(), "pid 0 is never opened");
+    }
     use crossbeam_channel::unbounded;
     use windows::Win32::Media::Audio::AudioSessionStateInactive;
 

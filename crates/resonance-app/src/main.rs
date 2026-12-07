@@ -648,10 +648,11 @@ fn describe_event(event: &AudioEvent) -> String {
             pid,
             process,
             endpoint,
+            request,
             applied,
         } => {
             let endpoint = endpoint.as_deref().unwrap_or("<default>");
-            format!("ProcessRouteResult     pid={pid} process={process} endpoint={endpoint} applied={applied}")
+            format!("ProcessRouteResult     pid={pid} process={process} endpoint={endpoint} request={request} applied={applied}")
         }
         AudioEvent::SessionStateChanged { instance, state } => {
             format!("SessionStateChanged    instance={instance} state={state:?}")
