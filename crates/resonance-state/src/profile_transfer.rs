@@ -140,7 +140,15 @@ pub fn parse_import(text: &str) -> Result<ProfileStore, ImportError> {
     let settings = document
         .get("settings")
         .filter(|settings| settings.is_object());
-    let apps = document.get("apps");
+    // A blank or `pid:` key names no program; such a rule is dropped here,
+    // before it could count as content.
+    let apps: Option<Map<String, Value>> =
+        document.get("apps").and_then(Value::as_object).map(|apps| {
+            apps.iter()
+                .filter(|(process, _)| is_program(process))
+                .map(|(process, rules)| (process.clone(), rules.clone()))
+                .collect()
+        });
     let schema_version = if settings.is_some() {
         let version = document.get("schema_version").and_then(read_u32);
         persisted_schema_version(version.unwrap_or(WITHOUT_SETTINGS))
@@ -154,17 +162,31 @@ pub fn parse_import(text: &str) -> Result<ProfileStore, ImportError> {
         "apps": apps,
     }))
     .map_err(|_| ImportError::WrongFormat)?;
-    // Counted after the lenient reading, so a record it dropped is no reason
+    // Judged after the lenient reading, so a record it dropped is no reason
     // to accept the document.
-    let entries: usize = store
-        .endpoints
-        .values()
-        .map(|profile| profile.sessions.len())
-        .sum();
-    if entries == 0 && store.apps.is_empty() && settings.is_none() {
+    if !has_content(&store, settings.is_some()) {
         return Err(ImportError::Empty);
     }
     Ok(store)
+}
+
+/// Whether a store holds anything an import can use: a saved entry of a
+/// named program, an application rule, or (when they are part of the
+/// document) settings. A device remembered with nothing saved on it is not
+/// content. Export and import both go by this, so whatever is exported can
+/// be imported again.
+pub fn has_content(store: &ProfileStore, with_settings: bool) -> bool {
+    with_settings
+        || !store.apps.is_empty()
+        || store
+            .endpoints
+            .values()
+            .any(|profile| profile.sessions.keys().any(|process| is_program(process)))
+}
+
+// A key that names a program: not blank and not a `pid:` stand-in.
+fn is_program(process: &str) -> bool {
+    !process.trim().is_empty() && !process.starts_with("pid:")
 }
 
 // Bounds what a document may hold before any of it is expanded.
@@ -197,8 +219,9 @@ fn check_limits(document: &Map<String, Value>) -> Result<(), ImportError> {
 }
 
 /// Whether `store` fits the limits [`parse_import`] enforces, so an export of
-/// it can be imported again.
-pub fn fits_import_limits(store: &ProfileStore) -> bool {
+/// it can be imported again. Device shortcuts count only when the settings
+/// are exported with it.
+pub fn fits_import_limits(store: &ProfileStore, with_settings: bool) -> bool {
     let entries: usize = store
         .endpoints
         .values()
@@ -207,7 +230,7 @@ pub fn fits_import_limits(store: &ProfileStore) -> bool {
     store.endpoints.len() <= MAX_IMPORT_ENDPOINTS
         && entries <= MAX_IMPORT_ENTRIES
         && store.apps.len() <= MAX_IMPORT_APPS
-        && store.settings.device_hotkeys.len() <= MAX_IMPORT_ENDPOINTS
+        && (!with_settings || store.settings.device_hotkeys.len() <= MAX_IMPORT_ENDPOINTS)
 }
 
 fn persisted_schema_version(schema_version: u32) -> u32 {
@@ -231,7 +254,7 @@ fn normalize_endpoint(endpoint: &Value) -> Option<Value> {
         .and_then(Value::as_object)
         .into_iter()
         .flatten()
-        .filter(|(process, _)| !process.starts_with("pid:"))
+        .filter(|(process, _)| is_program(process))
         .filter_map(|(process, entry)| Some((process.clone(), normalize_session(entry)?)))
         .collect();
     Some(json!({
@@ -347,9 +370,11 @@ pub fn apply_import(
     (result, preview)
 }
 
-// An imported preference wins. An imported pending release is honoured
-// unless the application keeps a preference: a release Windows does not
-// need is harmless, a missing one leaves an override behind.
+// An imported preference wins. An imported pending release is honoured on
+// Replace — restoring a backup after the local profiles were lost — and on
+// Merge only for an application Resonance already routes or releases here:
+// a release from another machine would otherwise clear an output the user
+// chose in Windows itself. It never undoes a preference kept here.
 fn import_apps(
     current: &HashMap<ProcessKey, AppRules>,
     imported: &HashMap<ProcessKey, AppRules>,
@@ -365,8 +390,11 @@ fn import_apps(
             target.preferred_endpoint = Some(endpoint.clone());
             target.clear_pending = false;
         } else if rules.clear_pending {
-            let target = apps.entry(process.clone()).or_default();
-            target.clear_pending = target.preferred_endpoint.is_none();
+            let ours = current.get(process).is_some_and(|rules| !rules.is_empty());
+            if mode == MergeMode::Replace || ours {
+                let target = apps.entry(process.clone()).or_default();
+                target.clear_pending = target.preferred_endpoint.is_none();
+            }
         }
     }
     for (process, rules) in current {
@@ -645,7 +673,7 @@ mod tests {
         let hotkeys = format!("{{\"settings\":{{\"device_hotkeys\":[{bindings}]}}}}");
         assert_eq!(parse_import(&hotkeys), Err(ImportError::TooLarge));
 
-        assert!(fits_import_limits(&sample_store()));
+        assert!(fits_import_limits(&sample_store(), true));
     }
 
     #[test]
@@ -850,8 +878,8 @@ mod tests {
                 (ProcessKey::from("pending.exe"), rules(None, true)),
                 (ProcessKey::from("moved.exe"), rules(Some("headset"), false)),
                 (ProcessKey::from("new.exe"), rules(Some("headset"), false)),
-                (ProcessKey::from("released.exe"), rules(None, true)),
-            ])
+            ]),
+            "a release Resonance knows nothing of here is not merged"
         );
 
         let (replaced, _) = apply_import(&current, &imported, MergeMode::Replace, false);
@@ -874,6 +902,81 @@ mod tests {
             merged.apps[&ProcessKey::from("kept.exe")],
             rules(Some("speakers"), false)
         );
+    }
+
+    /// A release from another machine must not clear an output chosen in
+    /// Windows for an application Resonance does not route here; restoring
+    /// with Replace after the local profiles were lost still carries it.
+    #[test]
+    fn a_foreign_release_never_clears_a_local_windows_route() {
+        let current = sample_store();
+        let mut imported = sample_store();
+        imported.apps = HashMap::from([(ProcessKey::from("game.exe"), rules(None, true))]);
+
+        let (merged, _) = apply_import(&current, &imported, MergeMode::Merge, false);
+        assert!(merged.apps.is_empty());
+
+        let (restored, _) = apply_import(&current, &imported, MergeMode::Replace, false);
+        assert_eq!(
+            restored.apps,
+            HashMap::from([(ProcessKey::from("game.exe"), rules(None, true))])
+        );
+
+        // A release for an application Resonance routes here is merged.
+        let mut routed = sample_store();
+        routed.apps = HashMap::from([(ProcessKey::from("game.exe"), rules(None, true))]);
+        let (merged, _) = apply_import(&routed, &imported, MergeMode::Merge, false);
+        assert_eq!(
+            merged.apps[&ProcessKey::from("game.exe")],
+            rules(None, true)
+        );
+    }
+
+    #[test]
+    fn blank_keys_are_neither_kept_nor_content() {
+        for document in [
+            r#"{"endpoints":{"s":{"sessions":{"":{"volume":0.5}}}}}"#,
+            r#"{"endpoints":{"s":{"sessions":{"   ":{"volume":0.5}}}}}"#,
+            r#"{"apps":{"  ":{"preferred_endpoint":"s"}}}"#,
+        ] {
+            assert_eq!(
+                parse_import(document),
+                Err(ImportError::Empty),
+                "{document}"
+            );
+        }
+        let kept = parse_import(
+            r#"{"endpoints":{"s":{"sessions":{" ":{"volume":0.5},"a.exe":{"volume":0.5}}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(kept.endpoints["s"].sessions.len(), 1);
+    }
+
+    /// Export and import agree on what counts as content, and the device
+    /// shortcut limit only applies when the settings are exported.
+    #[test]
+    fn export_and_import_agree_on_content_and_limits() {
+        let mut devices_only = ProfileStore::default();
+        devices_only
+            .endpoints
+            .insert(EndpointId::from("speakers"), endpoint(&[]));
+        assert!(!has_content(&devices_only, false));
+        assert!(has_content(&devices_only, true));
+        assert_eq!(
+            parse_import(&export_document(&devices_only, false, 1)),
+            Err(ImportError::Empty)
+        );
+        assert!(parse_import(&export_document(&devices_only, true, 1)).is_ok());
+
+        let mut bound = sample_store();
+        bound.settings.device_hotkeys = (0..=MAX_IMPORT_ENDPOINTS)
+            .map(|i| resonance_core::messages::DeviceHotkey {
+                endpoint_id: EndpointId::from(format!("d{i}")),
+                hotkey: resonance_core::messages::HotkeyConfig::default(),
+            })
+            .collect();
+        assert!(fits_import_limits(&bound, false));
+        assert!(!fits_import_limits(&bound, true));
     }
 
     #[test]
