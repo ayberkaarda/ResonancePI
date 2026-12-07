@@ -26,7 +26,7 @@ use resonance_core::messages::{
 };
 use resonance_state::{
     Dispatch, JsonFileRepository, PersistRequest, PersistResult, ProfileRepository, RepoError,
-    StateManager,
+    RuleNotice, StateManager,
 };
 
 /// How often the reducer checks whether the write-behind debounce has
@@ -325,6 +325,7 @@ fn seed_startup_state(
     cmd_tx: &Sender<CoreCommand>,
 ) {
     state.set_switching_available(startup.switching_available);
+    state.set_routing_available(startup.routing_available);
 
     // Endpoints first: the default handler below records the endpoint's
     // display name into its stored profile by reading the live view, so the
@@ -431,6 +432,7 @@ fn reducer_thread_main(mut ch: ReducerChannels) {
                     log_audio_event(&event);
                     let dispatches = ch.state.handle_audio_event(event);
                     apply_dispatches(&ch.state, dispatches, &ch.cmd_tx);
+                    log_rule_notices(&mut ch.state);
                     publish_snapshot(&ch.state, &ch.snapshot_tx);
                 }
                 Err(_) => {
@@ -518,6 +520,27 @@ fn apply_dispatches(state: &StateManager, dispatches: Vec<Dispatch>, cmd_tx: &Se
             continue;
         }
         let _ = cmd_tx.send(dispatch.command);
+    }
+}
+
+/// Logs what the reducer reported about the rules it enforces. The state
+/// crate has no logging dependency, so it queues these for this thread.
+fn log_rule_notices(state: &mut StateManager) {
+    for notice in state.take_notices() {
+        match notice {
+            RuleNotice::LockPaused {
+                endpoint,
+                process,
+                instance,
+                cooldown,
+            } => warn!(
+                %endpoint,
+                %process,
+                %instance,
+                cooldown_secs = cooldown.as_secs(),
+                "an application keeps moving its locked level; the lock stands aside for a while"
+            ),
+        }
     }
 }
 

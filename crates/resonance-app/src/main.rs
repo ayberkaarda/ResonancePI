@@ -595,6 +595,14 @@ fn print_startup(startup: &CoreStartup) {
         Some(id) => println!("default render endpoint (console role): {id}"),
         None => println!("default render endpoint (console role): <none>"),
     }
+    println!(
+        "default endpoint switching available: {}",
+        startup.switching_available
+    );
+    println!(
+        "per-app output routing available: {}",
+        startup.routing_available
+    );
 }
 
 fn describe_event(event: &AudioEvent) -> String {
