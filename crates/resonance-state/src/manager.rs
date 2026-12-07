@@ -2520,7 +2520,18 @@ impl StateManager {
             summary: summary(preview, routes, routes),
             settings,
         };
-        (Ok(outcome), self.apply_imported(&before))
+        let mut dispatches = self.apply_imported(&before);
+        // A priority list the import changed starts its rule afresh, as a
+        // change made in the settings would.
+        let started = Instant::now();
+        for flow in [DataFlow::Render, DataFlow::Capture] {
+            let list = self.store.settings.device_priority.list(flow);
+            if list != before.settings.device_priority.list(flow) {
+                self.rule_mut(flow).restart();
+                dispatches.extend(self.apply_priority(flow, started));
+            }
+        }
+        (Ok(outcome), dispatches)
     }
 
     /// Puts what an import changed into effect for the live sessions.
@@ -6605,6 +6616,39 @@ mod tests {
                 .map(|device| device.name.to_string())
                 .collect();
             assert_eq!(inputs, ["Microphone"]);
+        }
+
+        /// Lists that come with imported settings take effect like lists
+        /// set here: the rule starts afresh and applies at once. A device
+        /// only the other machine knows is listed by the name the file
+        /// gives it.
+        #[test]
+        fn imported_lists_apply_at_once() {
+            let now = Instant::now();
+            let mut m = started(now);
+            m.handle_ui_command(UiCommand::SwitchEndpoint(id(SPEAKERS)));
+
+            let mut source = ProfileStore::default();
+            source.settings.device_priority.outputs = PriorityList {
+                enabled: true,
+                devices: vec![
+                    PriorityEntry {
+                        id: id("{studio}"),
+                        name: "Studio Monitors".into(),
+                    },
+                    PriorityEntry {
+                        id: id(HEADPHONES),
+                        name: "Headphones".into(),
+                    },
+                ],
+            };
+            let document = profile_transfer::export_document(&source, true, 1);
+            let (outcome, out) = import(&mut m, &document, ImportMode::Merge, true);
+            assert!(outcome.is_ok());
+            assert_eq!(switches(&out), [HEADPHONES]);
+            let devices = view(&m, DataFlow::Render).devices;
+            assert_eq!(&*devices[0].name, "Studio Monitors");
+            assert!(!devices[0].present);
         }
 
         #[test]
