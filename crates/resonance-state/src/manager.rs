@@ -32,7 +32,7 @@ use crate::repository::{ProfileRepository, RepoError};
 use crate::rules::{LockGuard, Reapply, RuleNotice, LOCK_COOLDOWN, LOCK_TOLERANCE};
 use crate::store::{EndpointProfile, ProfileStore, SessionEntry, Settings};
 use resonance_core::messages::{
-    has_stable_identity, AudioEvent, CoreCommand, DataFlow, EndpointId, EndpointState,
+    has_stable_identity, AppRoute, AudioEvent, CoreCommand, DataFlow, EndpointId, EndpointState,
     EndpointView, HotkeyConfig, ProcessKey, Role, RoleDefaults, SavedEntryView, SessionInstanceId,
     SessionState, SessionView, ShortcutAction, Snapshot, UiCommand,
 };
@@ -134,6 +134,13 @@ pub struct StateManager {
     lock_guards: HashMap<SessionInstanceId, LockGuard>,
     /// What the wiring layer should log; see [`StateManager::take_notices`].
     notices: Vec<RuleNotice>,
+    /// Whether the audio core can set an application's output. Reported once
+    /// at startup, like `switching_available`; not persisted.
+    routing_available: bool,
+    /// The output each live process was last sent to this run, so a process
+    /// is routed once rather than on every session it opens. Dropped when
+    /// the process has no live session left, since its pid may be reused.
+    routed: HashMap<u32, EndpointId>,
 }
 
 impl StateManager {
@@ -181,6 +188,18 @@ impl StateManager {
             switching_available: false,
             lock_guards: HashMap::new(),
             notices: Vec::new(),
+            routing_available: false,
+            routed: HashMap::new(),
+        }
+    }
+
+    /// Records whether the audio core can set an application's output. While
+    /// it cannot, no preference is stored or sent, and none is published as
+    /// in effect.
+    pub fn set_routing_available(&mut self, available: bool) {
+        if self.routing_available != available {
+            self.routing_available = available;
+            self.revision += 1;
         }
     }
 
@@ -316,6 +335,24 @@ impl StateManager {
         );
         known_endpoints.sort_by(|a, b| a.friendly_name.cmp(&b.friendly_name).then(a.id.cmp(&b.id)));
 
+        // Preferences are published only while they can take effect.
+        let mut routes: Vec<AppRoute> = if self.routing_available {
+            self.store
+                .apps
+                .iter()
+                .filter(|(process, _)| has_stable_identity(process))
+                .filter_map(|(process, rules)| {
+                    rules.preferred_endpoint.as_ref().map(|endpoint| AppRoute {
+                        process: process.clone(),
+                        endpoint: endpoint.clone(),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        routes.sort_by(|a, b| a.process.cmp(&b.process));
+
         Snapshot {
             endpoints: endpoints.into(),
             known_endpoints: known_endpoints.into(),
@@ -326,8 +363,8 @@ impl StateManager {
             live_sessions: live_sessions.into(),
             saved: saved.into(),
             switching_available: self.switching_available,
-            routes: Arc::from(Vec::new()),
-            routing_available: false,
+            routes: routes.into(),
+            routing_available: self.routing_available,
             revision: self.revision,
         }
     }
@@ -357,16 +394,16 @@ impl StateManager {
                 Vec::new()
             }
             AudioEvent::EndpointStateChanged { id, state, flow } => {
-                self.on_endpoint_state_changed(id, state, flow);
-                Vec::new()
+                self.on_endpoint_state_changed(id.clone(), state, flow);
+                self.route_waiting_for(&id)
             }
             AudioEvent::EndpointAdded {
                 id,
                 friendly_name,
                 flow,
             } => {
-                self.on_endpoint_added(id, friendly_name, flow);
-                Vec::new()
+                self.on_endpoint_added(id.clone(), friendly_name, flow);
+                self.route_waiting_for(&id)
             }
             AudioEvent::EndpointRemoved(id) => {
                 self.on_endpoint_removed(id);
@@ -386,9 +423,12 @@ impl StateManager {
                     .insert(session.instance.clone(), view.clone());
                 self.revision += 1;
                 let generation = self.switch_generation;
-                self.restore_or_seed(&view, generation)
+                let mut dispatches: Vec<Dispatch> = self
+                    .restore_or_seed(&view, generation)
                     .into_iter()
-                    .collect()
+                    .collect();
+                dispatches.extend(self.route_process(view.pid, &view.process));
+                dispatches
             }
             AudioEvent::SessionVolumeChanged {
                 instance,
@@ -410,6 +450,7 @@ impl StateManager {
                 self.lock_guards.remove(&instance);
                 if self.live_sessions.remove(&instance).is_some() {
                     self.revision += 1;
+                    self.forget_ended_processes();
                 }
                 Vec::new()
             }
@@ -632,6 +673,7 @@ impl StateManager {
         let live = &self.live_sessions;
         self.lock_guards
             .retain(|instance, _| live.contains_key(instance));
+        self.forget_ended_processes();
         changed |= self.live_sessions.len() != before;
         if changed {
             self.revision += 1;
@@ -786,7 +828,9 @@ impl StateManager {
                 self.set_volume_lock(&endpoint, &process, locked);
                 Vec::new()
             }
-            UiCommand::SetPreferredEndpoint { .. } => Vec::new(),
+            UiCommand::SetPreferredEndpoint { process, endpoint } => {
+                self.set_preferred_endpoint(&process, endpoint)
+            }
             // Overlay lifetime and process exit belong to the UI/app layer.
             UiCommand::ToggleOverlay | UiCommand::Quit => Vec::new(),
         }
@@ -832,6 +876,176 @@ impl StateManager {
             live.get(instance)
                 .is_none_or(|s| &s.endpoint != endpoint || &s.process != process)
         });
+    }
+
+    // ------------------------------------------------------------- routing
+
+    /// Whether `id` is a present playback device: the only kind a process
+    /// is ever routed to.
+    fn is_playback_present(&self, id: &EndpointId) -> bool {
+        self.live_endpoints
+            .get(id)
+            .is_some_and(EndpointView::can_play)
+    }
+
+    /// The live processes of `process`, by pid, each once. Pid 0 is the
+    /// system's own sounds and is never routed.
+    fn live_pids(&self, process: &ProcessKey) -> Vec<u32> {
+        let mut pids: Vec<u32> = self
+            .live_sessions
+            .values()
+            .filter(|s| &s.process == process && s.pid != 0)
+            .map(|s| s.pid)
+            .collect();
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
+    /// What one live process needs for its application's preference: sent to
+    /// the preferred device once it is present, or released if a cleared
+    /// preference is still pending in Windows. Nothing while routing is
+    /// unavailable, and nothing for a process without a stable name.
+    fn route_process(&mut self, pid: u32, process: &ProcessKey) -> Option<Dispatch> {
+        if !self.routing_available || pid == 0 || !has_stable_identity(process) {
+            return None;
+        }
+        let rules = self.store.apps.get(process)?.clone();
+        let generation = self.switch_generation;
+        if let Some(target) = rules.preferred_endpoint {
+            if !self.is_playback_present(&target) || self.routed.get(&pid) == Some(&target) {
+                return None;
+            }
+            self.routed.insert(pid, target.clone());
+            return Some(Dispatch::new(
+                generation,
+                CoreCommand::SetProcessEndpoint {
+                    pid,
+                    endpoint: target,
+                },
+            ));
+        }
+        if rules.clear_pending {
+            // Windows keeps one output per application, so releasing it for
+            // one of its processes releases it for all of them.
+            self.store.apps.remove(process);
+            self.routed.remove(&pid);
+            self.mark_dirty();
+            return Some(Dispatch::new(
+                generation,
+                CoreCommand::ClearProcessEndpoint { pid },
+            ));
+        }
+        None
+    }
+
+    /// Routes the live processes waiting for `endpoint` to become a present
+    /// playback device.
+    fn route_waiting_for(&mut self, endpoint: &EndpointId) -> Vec<Dispatch> {
+        if !self.routing_available || !self.is_playback_present(endpoint) {
+            return Vec::new();
+        }
+        let mut waiting: Vec<(u32, ProcessKey)> = self
+            .live_sessions
+            .values()
+            .filter(|s| {
+                self.store
+                    .apps
+                    .get(&s.process)
+                    .and_then(|rules| rules.preferred_endpoint.as_ref())
+                    == Some(endpoint)
+            })
+            .map(|s| (s.pid, s.process.clone()))
+            .collect();
+        waiting.sort();
+        waiting.dedup();
+        waiting
+            .into_iter()
+            .filter_map(|(pid, process)| self.route_process(pid, &process))
+            .collect()
+    }
+
+    /// Stores where an application plays and tells the core for each of its
+    /// live processes. `None` returns it to the default; if it is not playing
+    /// right now, the release waits for its next session.
+    ///
+    /// Refused — nothing stored, nothing sent — while routing is unavailable,
+    /// for a process without a stable name and for a device that is not a
+    /// present playback device.
+    fn set_preferred_endpoint(
+        &mut self,
+        process: &ProcessKey,
+        endpoint: Option<EndpointId>,
+    ) -> Vec<Dispatch> {
+        if !self.routing_available || !has_stable_identity(process) {
+            return Vec::new();
+        }
+        let endpoint = endpoint.filter(|id| !id.is_empty());
+        if endpoint
+            .as_ref()
+            .is_some_and(|id| !self.is_playback_present(id))
+        {
+            return Vec::new();
+        }
+        let current = self
+            .store
+            .apps
+            .get(process)
+            .and_then(|rules| rules.preferred_endpoint.clone());
+        if current == endpoint {
+            return Vec::new();
+        }
+
+        let pids = self.live_pids(process);
+        let generation = self.switch_generation;
+        let rules = self.store.apps.entry(process.clone()).or_default();
+        rules.preferred_endpoint = endpoint.clone();
+        let mut dispatches = Vec::new();
+        match endpoint {
+            Some(target) => {
+                rules.clear_pending = false;
+                for pid in pids {
+                    self.routed.insert(pid, target.clone());
+                    dispatches.push(Dispatch::new(
+                        generation,
+                        CoreCommand::SetProcessEndpoint {
+                            pid,
+                            endpoint: target.clone(),
+                        },
+                    ));
+                }
+            }
+            None => {
+                rules.clear_pending = pids.is_empty();
+                for pid in pids {
+                    self.routed.remove(&pid);
+                    dispatches.push(Dispatch::new(
+                        generation,
+                        CoreCommand::ClearProcessEndpoint { pid },
+                    ));
+                }
+            }
+        }
+        if self
+            .store
+            .apps
+            .get(process)
+            .is_some_and(|rules| rules.is_empty())
+        {
+            self.store.apps.remove(process);
+        }
+        self.mark_dirty();
+        // The preferences are part of the published snapshot.
+        self.revision += 1;
+        dispatches
+    }
+
+    /// Drops what was routed for a process that has no live session left:
+    /// its pid may be handed to another program.
+    fn forget_ended_processes(&mut self) {
+        let live = &self.live_sessions;
+        self.routed
+            .retain(|pid, _| live.values().any(|s| s.pid == *pid));
     }
 
     /// Binds or unbinds one shortcut. A combination another shortcut already
@@ -2472,5 +2686,218 @@ mod tests {
             endpoint: id(endpoint),
             process: ProcessKey::from(process),
         }
+    }
+
+    // --------------------------------------------------------------- routing
+
+    fn session_with_pid(endpoint: &str, process: &str, instance: &str, pid: u32) -> AudioEvent {
+        AudioEvent::SessionCreated {
+            endpoint: id(endpoint),
+            session: SessionInfo {
+                instance: SessionInstanceId::from(instance),
+                process: ProcessKey::from(process),
+                pid,
+                endpoint: id(endpoint),
+                volume: 0.5,
+                muted: false,
+            },
+        }
+    }
+
+    fn prefer(process: &str, endpoint: Option<&str>) -> UiCommand {
+        UiCommand::SetPreferredEndpoint {
+            process: ProcessKey::from(process),
+            endpoint: endpoint.map(id),
+        }
+    }
+
+    /// (pid, Some(endpoint)) for a set, (pid, None) for a clear.
+    fn routes(dispatches: &[Dispatch]) -> Vec<(u32, Option<String>)> {
+        dispatches
+            .iter()
+            .filter_map(|d| match &d.command {
+                CoreCommand::SetProcessEndpoint { pid, endpoint } => {
+                    Some((*pid, Some(endpoint.to_string())))
+                }
+                CoreCommand::ClearProcessEndpoint { pid } => Some((*pid, None)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Speakers and headphones present, routing available.
+    fn routing_manager() -> StateManager {
+        let mut m = manager();
+        m.set_routing_available(true);
+        m.handle_audio_event(endpoint_added(SPEAKERS, "Speakers"));
+        m.handle_audio_event(endpoint_added(HEADPHONES, "Headphones"));
+        m
+    }
+
+    #[test]
+    fn a_preference_routes_every_live_process_of_the_app_once() {
+        let mut m = routing_manager();
+        m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s1", 100));
+        m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s2", 100));
+        m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s3", 101));
+        m.handle_audio_event(session_with_pid(SPEAKERS, "discord.exe", "d1", 200));
+
+        let out = m.handle_ui_command(prefer("spotify.exe", Some(HEADPHONES)));
+        assert_eq!(
+            routes(&out),
+            vec![
+                (100, Some(HEADPHONES.to_owned())),
+                (101, Some(HEADPHONES.to_owned()))
+            ]
+        );
+        assert_eq!(
+            m.store().apps[&ProcessKey::from("spotify.exe")]
+                .preferred_endpoint
+                .as_deref(),
+            Some(HEADPHONES)
+        );
+        let snap = m.snapshot();
+        assert!(snap.routing_available);
+        assert_eq!(
+            snap.route_for("spotify.exe").map(|e| &**e),
+            Some(HEADPHONES)
+        );
+        assert!(m.is_dirty());
+
+        // The same preference again changes nothing and sends nothing.
+        assert!(m
+            .handle_ui_command(prefer("spotify.exe", Some(HEADPHONES)))
+            .is_empty());
+
+        // The stream Windows moves to the headphones is not routed again.
+        let out = m.handle_audio_event(session_with_pid(HEADPHONES, "spotify.exe", "s4", 100));
+        assert!(routes(&out).is_empty());
+    }
+
+    #[test]
+    fn a_session_of_a_routed_app_is_routed_when_it_appears() {
+        let mut m = routing_manager();
+        assert!(m
+            .handle_ui_command(prefer("spotify.exe", Some(HEADPHONES)))
+            .is_empty());
+
+        let out = m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s1", 100));
+        assert_eq!(routes(&out), vec![(100, Some(HEADPHONES.to_owned()))]);
+
+        // Once the process is gone its pid can be reused, and is routed
+        // afresh when it shows up again.
+        m.handle_audio_event(AudioEvent::SessionDisconnected {
+            instance: SessionInstanceId::from("s1"),
+            reason: DisconnectReason::SessionLogoff,
+        });
+        let out = m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s2", 100));
+        assert_eq!(routes(&out), vec![(100, Some(HEADPHONES.to_owned()))]);
+    }
+
+    #[test]
+    fn clearing_a_preference_releases_the_live_processes() {
+        let mut m = routing_manager();
+        m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s1", 100));
+        m.handle_ui_command(prefer("spotify.exe", Some(HEADPHONES)));
+
+        let out = m.handle_ui_command(prefer("spotify.exe", None));
+        assert_eq!(routes(&out), vec![(100, None)]);
+        assert!(m.store().apps.is_empty(), "nothing left to remember");
+        assert!(m.snapshot().routes.is_empty());
+    }
+
+    /// Windows keeps the output for the application, so a preference cleared
+    /// while it is not playing is released at its next session.
+    #[test]
+    fn a_preference_cleared_while_not_playing_is_released_at_the_next_session() {
+        let mut m = routing_manager();
+        m.handle_ui_command(prefer("spotify.exe", Some(HEADPHONES)));
+        assert!(m.handle_ui_command(prefer("spotify.exe", None)).is_empty());
+        assert!(m.store().apps[&ProcessKey::from("spotify.exe")].clear_pending);
+        assert!(m.snapshot().routes.is_empty());
+
+        let out = m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s1", 100));
+        assert_eq!(routes(&out), vec![(100, None)]);
+        assert!(m.store().apps.is_empty());
+        let out = m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s2", 101));
+        assert!(routes(&out).is_empty(), "released once");
+    }
+
+    #[test]
+    fn a_preferred_device_that_is_not_present_is_waited_for() {
+        let mut m = routing_manager();
+        m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s1", 100));
+        m.handle_ui_command(prefer("spotify.exe", Some(HEADPHONES)));
+        m.handle_ui_command(prefer("spotify.exe", None));
+        m.handle_audio_event(AudioEvent::EndpointRemoved(id(HEADPHONES)));
+
+        // A device that is not present cannot be chosen...
+        assert!(m
+            .handle_ui_command(prefer("spotify.exe", Some(HEADPHONES)))
+            .is_empty());
+        assert!(m.store().apps.is_empty());
+
+        // ...but a stored preference waits for it, and the process is
+        // routed when it comes back.
+        let mut store = m.store().clone();
+        store.apps.insert(
+            ProcessKey::from("spotify.exe"),
+            crate::AppRules {
+                preferred_endpoint: Some(id(HEADPHONES)),
+                clear_pending: false,
+            },
+        );
+        let mut m = StateManager::from_store(store);
+        m.set_routing_available(true);
+        m.handle_audio_event(endpoint_added(SPEAKERS, "Speakers"));
+        let out = m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s1", 100));
+        assert!(routes(&out).is_empty(), "the headphones are not here");
+        let out = m.handle_audio_event(endpoint_added(HEADPHONES, "Headphones"));
+        assert_eq!(routes(&out), vec![(100, Some(HEADPHONES.to_owned()))]);
+    }
+
+    /// While routing is unavailable nothing is stored, nothing is sent, and
+    /// a preference kept from an earlier run is not published as in effect.
+    #[test]
+    fn without_routing_nothing_is_stored_sent_or_shown() {
+        let mut m = manager();
+        m.handle_audio_event(endpoint_added(SPEAKERS, "Speakers"));
+        m.handle_audio_event(endpoint_added(HEADPHONES, "Headphones"));
+        m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s1", 100));
+        assert!(m
+            .handle_ui_command(prefer("spotify.exe", Some(HEADPHONES)))
+            .is_empty());
+        assert!(m.store().apps.is_empty());
+        assert!(!m.snapshot().routing_available);
+
+        let mut store = ProfileStore::default();
+        store.apps.insert(
+            ProcessKey::from("spotify.exe"),
+            crate::AppRules {
+                preferred_endpoint: Some(id(HEADPHONES)),
+                clear_pending: false,
+            },
+        );
+        let mut m = StateManager::from_store(store);
+        m.handle_audio_event(endpoint_added(SPEAKERS, "Speakers"));
+        m.handle_audio_event(endpoint_added(HEADPHONES, "Headphones"));
+        let out = m.handle_audio_event(session_with_pid(SPEAKERS, "spotify.exe", "s1", 100));
+        assert!(routes(&out).is_empty());
+        assert!(m.snapshot().routes.is_empty());
+        assert_eq!(m.store().apps.len(), 1, "kept for a run where it works");
+    }
+
+    #[test]
+    fn processes_without_a_stable_name_and_system_sounds_get_no_route() {
+        let mut m = routing_manager();
+        m.handle_audio_event(session_with_pid(SPEAKERS, "pid:300", "p1", 300));
+        assert!(m
+            .handle_ui_command(prefer("pid:300", Some(HEADPHONES)))
+            .is_empty());
+        assert!(m.store().apps.is_empty());
+
+        m.handle_ui_command(prefer("audiodg.exe", Some(HEADPHONES)));
+        let out = m.handle_audio_event(session_with_pid(SPEAKERS, "audiodg.exe", "z", 0));
+        assert!(routes(&out).is_empty(), "pid 0 is never routed");
     }
 }
