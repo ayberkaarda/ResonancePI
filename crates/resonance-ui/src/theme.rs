@@ -578,9 +578,19 @@ pub(crate) mod metrics {
     pub(crate) const WIDGET_HEADER: i32 = 26;
     pub(crate) const WIDGET_FOOTER: i32 = 30;
 
+    // Switch toast.
+    pub(crate) const TOAST_HEIGHT: i32 = 56;
+    pub(crate) const TOAST_MIN_WIDTH: i32 = 200;
+    pub(crate) const TOAST_MAX_WIDTH: i32 = 340;
+    pub(crate) const TOAST_MARK: i32 = 24;
+
     // Motion.
     pub(crate) const WIDGET_GROW_STEPS: i32 = 5;
     pub(crate) const WIDGET_GROW_TICK_MS: u32 = 25;
+    /// How long the toast stays fully visible before it fades.
+    pub(crate) const TOAST_HOLD_MS: u32 = 1200;
+    pub(crate) const TOAST_FADE_STEPS: u8 = 12;
+    pub(crate) const TOAST_FADE_TICK_MS: u32 = 16;
 }
 
 // ------------------------------------------------------------ egui style
