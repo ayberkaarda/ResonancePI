@@ -254,6 +254,9 @@ fn core_thread_main(
                 Ok(RawCoreEvent::DeviceRemoved { id }) => {
                     core.on_device_removed(id);
                 }
+                Ok(RawCoreEvent::SessionEnded { instance }) => {
+                    core.on_session_ended(&instance);
+                }
                 Err(_) => {
                     // Unreachable in practice: `core` owns a sender for this
                     // channel, so it cannot disconnect while the loop runs.
@@ -553,7 +556,7 @@ impl AudioCore {
             trace!(%endpoint, "session announced for an endpoint that is not hooked, ignoring");
             return;
         }
-        match hook_session(endpoint, control, &self.ev_tx) {
+        match hook_session(endpoint, control, &self.ev_tx, &self.raw_tx) {
             Ok(Some((info, handle))) => {
                 let Some(hook) = self.endpoints.get_mut(endpoint) else {
                     return;
@@ -575,6 +578,19 @@ impl AudioCore {
             Ok(None) => {}
             Err(err) => {
                 warn!(%endpoint, error = ?err, "could not hook a session");
+            }
+        }
+    }
+
+    /// A session expired or was disconnected: release its handle, which
+    /// unregisters its event sink, so a recorder started and closed over and
+    /// over does not leave a handle behind each time. The reducer has its own
+    /// copy of the news from the sink.
+    fn on_session_ended(&mut self, instance: &SessionInstanceId) {
+        for hook in self.endpoints.values_mut() {
+            if hook.sessions.remove(instance).is_some() {
+                debug!(endpoint = %hook.endpoint, %instance, "ended session released");
+                return;
             }
         }
     }
@@ -1051,6 +1067,8 @@ enum RawCoreEvent {
     /// as the two above so it can never overtake a state change for the same
     /// device that was reported before it.
     DeviceRemoved { id: EndpointId },
+    /// A session expired or was disconnected; its handle can go.
+    SessionEnded { instance: SessionInstanceId },
 }
 
 /// An owned `IAudioSessionControl` reference in transit between two threads of
@@ -1182,6 +1200,8 @@ impl Drop for SessionHandle {
 struct SessionEventSink {
     instance: SessionInstanceId,
     tx: Sender<AudioEvent>,
+    /// Tells the core thread the session ended, so it releases the handle.
+    raw_tx: Sender<RawCoreEvent>,
 }
 
 /// Invoked on audio-service worker threads, so it must be `Send + Sync`.
@@ -1196,6 +1216,14 @@ impl SessionEventSink {
         // The channel is unbounded, so this never blocks the calling worker
         // thread. If the consumer is gone the event is dropped on purpose.
         let _ = self.tx.send(event);
+    }
+
+    /// Asks the core thread to release this session's handle. Sent after
+    /// the event for the reducer, on a channel of its own.
+    fn ended(&self) {
+        let _ = self.raw_tx.send(RawCoreEvent::SessionEnded {
+            instance: self.instance.clone(),
+        });
     }
 }
 
@@ -1253,6 +1281,9 @@ impl IAudioSessionEvents_Impl for SessionEventSink_Impl {
             instance: self.instance.clone(),
             state,
         });
+        if state == SessionState::Expired {
+            self.ended();
+        }
         Ok(())
     }
 
@@ -1266,6 +1297,7 @@ impl IAudioSessionEvents_Impl for SessionEventSink_Impl {
             instance: self.instance.clone(),
             reason,
         });
+        self.ended();
         Ok(())
     }
 }
@@ -1324,11 +1356,14 @@ impl From<AudioSessionDisconnectReason> for DisconnectReason {
 /// Turn a freshly announced `IAudioSessionControl` into a hooked session.
 ///
 /// Returns `Ok(None)` for sessions Resonance deliberately ignores (the system
-/// sounds session). Every COM call below happens on the core thread.
+/// sounds session, and one that has already expired: a session list can
+/// still hold those, and hooking one would only keep a dead handle). Every
+/// COM call below happens on the core thread.
 fn hook_session(
     endpoint: &EndpointId,
     control: IAudioSessionControl,
     ev_tx: &Sender<AudioEvent>,
+    raw_tx: &Sender<RawCoreEvent>,
 ) -> Result<Option<(SessionInfo, SessionHandle)>, CoreError> {
     let control: IAudioSessionControl2 = control
         .cast()
@@ -1341,6 +1376,15 @@ fn hook_session(
     let is_system_sounds = unsafe { control.IsSystemSoundsSession() } == S_OK;
     if is_system_sounds {
         trace!(%endpoint, "skipping the system sounds session");
+        return Ok(None);
+    }
+
+    // SAFETY: `control` is live and used on the core thread; `GetState`
+    // writes into a stack slot owned by the wrapper. A state that cannot be
+    // read is taken as inactive, the state with no side effects.
+    let state = unsafe { control.GetState() }.map_or(SessionState::Inactive, SessionState::from);
+    if state == SessionState::Expired {
+        trace!(%endpoint, "skipping an expired session");
         return Ok(None);
     }
 
@@ -1374,6 +1418,7 @@ fn hook_session(
     let sink: IAudioSessionEvents = SessionEventSink {
         instance: instance.clone(),
         tx: ev_tx.clone(),
+        raw_tx: raw_tx.clone(),
     }
     .into();
 
@@ -1404,6 +1449,7 @@ fn hook_session(
         endpoint: endpoint.clone(),
         volume: level,
         muted,
+        state,
     };
     Ok(Some((info, handle)))
 }
@@ -2007,10 +2053,58 @@ mod tests {
     const TEST_INSTANCE: &str = "{0.0.0.00000000}.{1111}|\\Device\\HarddiskVolume4\\a.exe%b{2222}";
 
     fn test_sink() -> (IAudioSessionEvents, Receiver<AudioEvent>) {
-        let (tx, rx) = unbounded();
-        let instance: SessionInstanceId = Arc::from(TEST_INSTANCE);
-        let sink: IAudioSessionEvents = SessionEventSink { instance, tx }.into();
+        let (sink, rx, _raw) = test_sink_with_raw();
         (sink, rx)
+    }
+
+    fn test_sink_with_raw() -> (
+        IAudioSessionEvents,
+        Receiver<AudioEvent>,
+        Receiver<RawCoreEvent>,
+    ) {
+        let (tx, rx) = unbounded();
+        let (raw_tx, raw_rx) = unbounded();
+        let instance: SessionInstanceId = Arc::from(TEST_INSTANCE);
+        let sink: IAudioSessionEvents = SessionEventSink {
+            instance,
+            tx,
+            raw_tx,
+        }
+        .into();
+        (sink, rx, raw_rx)
+    }
+
+    /// An expiry or a disconnect asks the core thread to release the
+    /// session's handle; other state changes do not.
+    #[test]
+    fn an_ended_session_asks_the_core_to_release_its_handle() {
+        let ended = |raw: &Receiver<RawCoreEvent>| -> Vec<String> {
+            raw.try_iter()
+                .map(|event| match event {
+                    RawCoreEvent::SessionEnded { instance } => instance.to_string(),
+                    _ => panic!("only SessionEnded is expected"),
+                })
+                .collect()
+        };
+
+        let (sink, _rx, raw) = test_sink_with_raw();
+        // SAFETY: our own object, called the way the audio service calls it.
+        unsafe {
+            sink.OnStateChanged(AudioSessionStateActive).unwrap();
+            sink.OnStateChanged(AudioSessionStateInactive).unwrap();
+        }
+        assert!(ended(&raw).is_empty(), "a live session keeps its handle");
+        // SAFETY: as above.
+        unsafe { sink.OnStateChanged(AudioSessionStateExpired).unwrap() };
+        assert_eq!(ended(&raw), [TEST_INSTANCE]);
+
+        let (sink, _rx, raw) = test_sink_with_raw();
+        // SAFETY: as above.
+        unsafe {
+            sink.OnSessionDisconnected(DisconnectReasonDeviceRemoval)
+                .unwrap()
+        };
+        assert_eq!(ended(&raw), [TEST_INSTANCE]);
     }
 
     /// Echo filtering (R3): a volume change carrying our process-wide event

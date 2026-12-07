@@ -285,6 +285,7 @@ mod tests {
             role_defaults: all_roles(Some(default)),
             capture_endpoints: Arc::from(Vec::new()),
             capture_default: None,
+            capture_role_defaults: Default::default(),
             role_sequence: sequence,
             switch_roles: RoleSet::all(),
             live_sessions: Arc::from(Vec::new()),

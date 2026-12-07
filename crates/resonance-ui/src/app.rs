@@ -322,6 +322,7 @@ mod tests {
             role_defaults: Default::default(),
             capture_endpoints: Arc::from(Vec::new()),
             capture_default: None,
+            capture_role_defaults: Default::default(),
             role_sequence: 0,
             switch_roles: resonance_core::messages::RoleSet::all(),
             live_sessions: Arc::from(Vec::new()),
