@@ -526,7 +526,7 @@ pub fn prune_stale(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::SessionEntry;
+    use crate::store::{DevicePriority, PriorityEntry, PriorityList, SessionEntry};
     use resonance_core::messages::{DataFlow, ProcessKey};
 
     fn session(volume: f32, updated_at: u64) -> SessionEntry {
@@ -854,6 +854,98 @@ mod tests {
             assert_eq!(preview.new_entries, 1);
             assert_eq!(preview.replaced_entries, 0);
         }
+    }
+
+    fn with_priority_lists() -> ProfileStore {
+        let mut store = sample_store();
+        store.settings.device_priority.outputs = PriorityList {
+            enabled: true,
+            devices: vec![
+                PriorityEntry {
+                    id: EndpointId::from("headphones"),
+                    name: "Headphones".into(),
+                },
+                PriorityEntry {
+                    id: EndpointId::from("speakers"),
+                    name: "Speakers".into(),
+                },
+            ],
+        };
+        store.settings.device_priority.inputs.devices = vec![PriorityEntry {
+            id: EndpointId::from("mic"),
+            name: "Microphone".into(),
+        }];
+        store
+    }
+
+    /// The priority lists are part of the settings, so they go wherever the
+    /// settings go: into an export with settings, and back out of it.
+    #[test]
+    fn priority_lists_travel_with_the_settings() {
+        let store = with_priority_lists();
+        let export = export_document(&store, true, 1);
+        let value: Value = serde_json::from_str(&export).unwrap();
+        let outputs = &value["store"]["settings"]["device_priority"]["outputs"];
+        assert_eq!(outputs["enabled"], true);
+        assert_eq!(outputs["devices"][0]["id"], "headphones");
+        assert_eq!(outputs["devices"][0]["name"], "Headphones");
+
+        let imported = parse_import(&export).unwrap();
+        assert_eq!(
+            imported.settings.device_priority,
+            store.settings.device_priority
+        );
+        let (applied, _) = apply_import(&sample_store(), &imported, MergeMode::Merge, true);
+        assert_eq!(
+            applied.settings.device_priority,
+            store.settings.device_priority
+        );
+        // Imported without its settings, the file leaves the lists here
+        // alone.
+        let (kept, _) = apply_import(&store, &sample_store(), MergeMode::Replace, false);
+        assert_eq!(
+            kept.settings.device_priority,
+            store.settings.device_priority
+        );
+        // And an export without settings carries none of it.
+        assert!(!export_document(&store, false, 1).contains("device_priority"));
+    }
+
+    /// A file exported before the lists existed still imports. Its settings
+    /// replace these whole, as every import of settings does, so both rules
+    /// come out off and empty; its profiles are unaffected.
+    #[test]
+    fn an_export_from_before_the_priority_lists_still_imports() {
+        let old = r#"{
+            "format": "resonance-profiles",
+            "version": 1,
+            "exported_at": 1726000000,
+            "store": {
+                "schema_version": 2,
+                "endpoints": {
+                    "speakers": {
+                        "friendly_name": "Speakers",
+                        "last_seen": { "secs": 1726000000, "nanos": 0 },
+                        "sessions": { "a.exe": { "volume": 0.5, "muted": false } }
+                    }
+                },
+                "settings": { "autostart": true, "theme_id": "ember" },
+                "apps": {}
+            }
+        }"#;
+        let imported = parse_import(old).unwrap();
+        assert_eq!(imported.settings.device_priority, DevicePriority::default());
+
+        let current = with_priority_lists();
+        let (applied, preview) = apply_import(&current, &imported, MergeMode::Merge, true);
+        assert!(preview.has_settings);
+        assert_eq!(preview.entries, 1);
+        assert_eq!(applied.settings.device_priority, DevicePriority::default());
+        let (kept, _) = apply_import(&current, &imported, MergeMode::Merge, false);
+        assert_eq!(
+            kept.settings.device_priority,
+            current.settings.device_priority
+        );
     }
 
     #[test]
