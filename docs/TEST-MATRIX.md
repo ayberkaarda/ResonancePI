@@ -209,29 +209,36 @@ needs the real dialogs or a real desktop is *pending*.
 
 Rows marked *passing* are covered by the automated suites. The core's COM
 side (listing capture endpoints, hooking their sessions, switching the
-default input) needs real devices, so it is *pending* until run on a desktop.
+default input) needs real devices, so it is *pending* until run on a
+desktop. Microphone levels are shown and set by hand but never saved,
+restored or locked (ADR-0007).
 
 | Test | Method | Result |
 |---|---|---|
-| Recording devices are listed apart from playback ones, with their own default; a device of unknown flow is neither | `messages::tests`, `manager::tests` | Passing |
-| An application's microphone level and its output level are separate entries: changing, restoring or locking one never moves the other | `manager::tests` | Passing |
-| A new default input resyncs and restores its sessions without a new switch generation; console and communications changes are ignored | `manager::tests` | Passing |
+| Recording devices are listed apart from playback ones, with their own default per role; a device of unknown flow is neither; a device that holds only some configured roles is not "the default" | `messages::tests`, `manager::tests` | Passing |
+| A microphone level set from the panel is applied to the sessions asked for and never recorded; outside changes and resync readings are shown, never recorded or put back; no lock; no restore on a new session or a new default input; the same application's output level is saved and restored as before | `manager::tests` | Passing |
+| Levels found on a recording device in a stored document are dropped on load; an import never puts one on a microphone; a Replace keeps the remembered microphones | `manager::tests`, `profile_transfer::tests` | Passing |
+| A resync reading taken before a queued restore lands does not replace the saved level; the next genuine reading is saved | `manager::tests` | Passing |
+| A default-input notification that arrives before its device remembers it as a recording device; a device stored with the wrong flow takes the device's flow when seen, and is never offered for an output shortcut | `manager::tests` | Passing |
+| A session hooked while idle is listed idle, not playing or recording | `manager::tests` | Passing |
+| An expired or disconnected session asks the core thread to release its handle | `core::tests` | Passing |
 | A present recording device can be made the default input with the configured roles; an unplugged one cannot | `manager::tests` | Passing |
-| A recording session is never routed, a microphone is never a preferred output, a device shortcut is refused for a microphone, and a remembered microphone is not offered for one | `manager::tests` | Passing |
+| A recording session is never routed, a microphone is never a preferred output, a device shortcut is refused for a microphone | `manager::tests` | Passing |
 | The default input is kept by a cleanup like the default output | `manager::tests` | Passing |
+| Recording devices are written under `capture_endpoints`, so the release before reads only playback devices under `endpoints`; a damaged capture map reads as none | `store::tests` | Passing |
 | A schema 2 `profiles.json` on disk loads as playback devices with its entries, locks, rules and settings intact, is written back as schema 3, and `.bak` holds the old file; a schema 1 file goes through both steps in one load | `json_repository::tests`, `manager::tests` | Passing |
-| A device's flow round-trips through the store; a missing, unknown or damaged flow reads as playback and keeps the device's entries | `store::tests` | Passing |
-| An export (version 2) carries each device's flow and reads back the same; a version 1 export and a backup older than schema 3 read as playback devices; a merge keeps the flow of a known device | `profile_transfer::tests` | Passing |
-| The Output/Input switch is reached by Tab, moves tabs, device line and rows to the inputs, keeps a selection per side, and "Make default" sends the microphone; an input row's rules hold the lock alone; no microphone says so | `overlay::tests` (headless) | Passing |
+| Exports stay version 1 with playback devices only; every imported device is a playback device; a backup of a newer schema is refused | `profile_transfer::tests` | Passing |
+| The Output/Input switch is reached by Tab, moves tabs, device line and rows to the inputs, keeps a selection per side; the Input view says its levels are shared and not saved, offers no rules or forget, and a level set there is sent for the microphone; Make default is offered while a role is missing; no microphone says so | `overlay::tests` (headless) | Passing |
+| `--dump-events` prints switch indices for playback devices only | `main.rs` tests | Passing |
 | Active microphones are listed at startup with the right default | `resonance-app --dump-events`, compared against Windows Sound settings › Input | *pending* |
-| Per-app microphone levels: Discord, Teams or OBS recording show under Input with their level; moving the slider changes what the application records; the level comes back after the application restarts | Manual, release build, real USB and built-in microphones | *pending* |
-| An application's microphone level and its output level on one headset stay independent across a reconnect of the headset | Manual, release build, a USB or Bluetooth headset | *pending* |
-| "Make default" on an input changes Windows' default recording device and default communication device (with the default roles) | Manual, release build, checked in Sound settings | *pending* |
-| A microphone plugged in while running appears under Input, its sessions are hooked; unplugged, it leaves the list | Manual, release build | *pending* |
-| An application with automatic gain control moving its own level: recorded when unlocked, put back when locked | Manual, release build | *pending* |
-| First start of this build on a real schema 2 `profiles.json`: every saved output level is kept and restored, the file is rewritten as schema 3 with `"flow": "render"`, `.bak` holds the old file | Manual, release build, a copy of a real `profiles.json` | *pending* |
-| An export from this build imported into the previous release is refused as a newer format; an export from the previous release imports here | Manual, both release builds | *pending* |
-| The Output/Input switch, the input rows and the empty states render and respond at 100% DPI | Manual, release build | *pending* |
+| Moving one application's level under Input moves the microphone (and every other application on it) together, as the panel says; Resonance never moves it on its own when an application starts | Manual, release build, two applications recording from one microphone | *pending* |
+| "Make default" on an input changes Windows' default recording device and default communication device (with the default roles); a device holding only one of them offers it again | Manual, release build, checked in Sound settings | *pending* |
+| A microphone plugged in while running appears under Input; unplugged, it leaves the list | Manual, release build | *pending* |
+| A recorder started and closed 50 times leaves the handle count flat | Manual, release build, Task Manager handle column | *pending* |
+| First start of this build on a real schema 2 `profiles.json`: every saved output level is kept and restored, the file is rewritten as schema 3, `.bak` holds the old file | Manual, release build, a copy of a real `profiles.json` | *pending* |
+| Downgrade: the previous release reads this build's `profiles.json`, keeps every output level and offers no microphone as an output; this build, run again, remembers the microphones once they are seen | Manual, both release builds | *pending* |
+| An export from this build imports into the previous release, and the reverse | Manual, both release builds | *pending* |
+| The Output/Input switch, the Input note, the input rows and the empty states render and respond at 100% DPI | Manual, release build | *pending* |
 | The same at 125% DPI | Manual, release build, display scale changed in Windows Settings | *pending* |
 | The same at 150% DPI | Manual, release build, display scale changed in Windows Settings | *pending* |
 | Idle working set with microphones hooked stays within the ADR-0004 budget | `Get-Process` on `--overlay`, panel closed and open | *pending* |

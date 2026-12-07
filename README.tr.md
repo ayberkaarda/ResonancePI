@@ -2,10 +2,10 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-Her uygulamanın ses seviyesini ve sessize alma durumunu her ses cihazına
-göre — çıkışlar ve mikrofonlar için ayrı ayrı — hatırlayan ve varsayılan
-cihaz her değiştiğinde bunu otomatik olarak geri yükleyen hafif bir Windows
-arka plan aracı.
+Her uygulamanın ses seviyesini ve sessize alma durumunu her ses çıkış
+cihazına göre ayrı ayrı hatırlayan ve varsayılan cihaz her değiştiğinde
+bunu otomatik olarak geri yükleyen hafif bir Windows arka plan aracı.
+Mikrofonlar da listelenir ve aynı panelden varsayılan giriş yapılabilir.
 
 WASAPI, çalışan bir uygulamanın oturum ses seviyesini oluşturulduğu fiziksel
 çıkışa bağlı tutar; siz kulaklıktan hoparlöre geçtiğinizde Windows'un
@@ -46,13 +46,14 @@ geri gelir:
 <img src="docs/screenshots/panel.png" alt="Cihaz sekmelerini ve uygulama başına ses kaydırıcısını gösteren tam overlay paneli" width="320">
 
 Panelin başlık çubuğundaki **Output / Input** anahtarı aynı görünümü kayıt
-cihazlarına çevirir: her mikrofon için bir sekme, ondan kayıt yapan her
-uygulamanın seviyesi ve sessize alma durumu, ve mikrofonu varsayılan giriş
-yapan "Make default". Bir uygulamanın mikrofon seviyesi çıkış seviyesinden
-ayrı kaydedilir; biri değişince diğeri kıpırdamaz. Ses kilidi mikrofon
-seviyelerinde de çalışır; uygulamanın nerede çalacağını seçmek ("Play on")
-çıkış satırlarına aittir. Köşe widget'ı, tepsi ve cihaz kısayolları
-çıkışlarda kalır.
+cihazlarına çevirir: her mikrofon için bir sekme, ondan kayıt yapan
+uygulamalar ve seviyeleri ile sessize alma durumları, ve mikrofonu
+varsayılan giriş yapan "Make default". Windows uygulama başına ayrı bir
+mikrofon seviyesi tutmaz: bir uygulamanın giriş seviyesi mikrofonun kendi
+seviyesidir, biri oynayınca hepsi oynar. Input görünümü bunu açıkça söyler;
+bu seviyeler yalnızca elle değiştirilir, asla kaydedilmez, geri yüklenmez ya
+da kilitlenmez. Köşe widget'ı, tepsi ve cihaz kısayolları çıkışlarda
+kalır.
 
 İkonu basılı tutup ekranda istediğiniz yere sürükleyebilirsiniz; bu konum
 yeniden başlatmalar arasında hatırlanır. Sağ tıklayıp "Hide icon" seçerek
@@ -71,12 +72,11 @@ yenilenecektir.
 
 Ayarlar › Profiles kayıtlı seviyeleri güvende ve düzenli tutar:
 
-- **Export…** her kayıtlı seviyeyi (çıkış ve mikrofon), kilidi ve tercih
-  edilen çıkışı bir JSON dosyasına kaydeder (varsayılan ad `resonance-profiles-YYYY-MM-DD.json`);
+- **Export…** her kayıtlı seviyeyi, kilidi ve tercih edilen çıkışı bir
+  JSON dosyasına kaydeder (dosya biçimi önceki sürümlerin okuyup yazdığı
+  biçimdir) (varsayılan ad `resonance-profiles-YYYY-MM-DD.json`);
   "Include settings" kapalı değilse ayarlarınız da dosyaya girer.
-- **Import…** böyle bir dosyayı (ya da `profiles.json` kopyasını; önceki
-  sürümlerin dışa aktardığı dosyalar da okunur, içlerindeki her cihaz bir
-  çıkış sayılır) açar ve
+- **Import…** böyle bir dosyayı (ya da `profiles.json` kopyasını) açar ve
   hiçbir şeyi değiştirmeden önce içeriğini gösterir: cihazlar, girdiler,
   kaçının yeni olduğu ve kaçının kayıtlı birinin yerini alacağı. Kayıtlı
   olanlara eklemek için **Merge**, yalnızca dosyadakileri tutmak için
@@ -114,10 +114,13 @@ normal kullanıcı akışının parçası değildir.
   seçimi devre dışı gösterilir ve geri kalan her şey çalışmaya devam eder.
   Zaten çalan bir akışın, Windows onu taşımadan önce yeniden başlaması
   gerekebilir.
-- **Mikrofon seviyeleri, Windows'un uygulama başına tuttuğu kayıt
-  seviyeleridir**; Windows'un kendi ses karıştırıcısı bunları göstermez.
-  Otomatik kazanç kontrolü olan bir uygulama seviyesini kendisi yeniden
-  ayarlayabilir; seviyeyi tutmak için kilitleyin.
+- **Mikrofon seviyeleri uygulama başına değildir.** Windows bir kayıt
+  cihazında her uygulamanın seviyesini mikrofonun kendi seviyesine bağlar
+  ([Microsoft belgeleri](https://learn.microsoft.com/en-us/windows/win32/api/endpointvolume/nn-endpointvolume-iaudioendpointvolume));
+  Resonance bunları gösterir ve değiştirmenize izin verir, ama uygulama
+  başına asla kaydetmez ya da geri yüklemez.
+- **Önceki bir sürüme dönmek** hatırlanan mikrofonları unutturur (o sürüm
+  onları tanımaz); tüm çıkış seviyeleri korunur.
 - **Oturum başına değil, çalıştırılabilir dosya başına tek profil girdisi.**
   Aynı anda birden fazla ses oturumu açan bir uygulama (nadir ama olur) bunların
   hepsi için tek bir kayıtlı ses/sessize alma girdisini paylaşır — Resonance
