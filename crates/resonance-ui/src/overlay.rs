@@ -4693,10 +4693,15 @@ fn draw_import_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, pa
     };
     // Output choices move applications that are playing, so they are named
     // even when no level changes.
-    if summary.changed_routes > 0 {
+    let routes = if replace {
+        summary.replace_routes
+    } else {
+        summary.changed_routes
+    };
+    if routes > 0 {
         explanation.push_str(&format!(
             " {} will play on another output.",
-            transfer::count(summary.changed_routes, "app", "apps")
+            transfer::count(routes, "app", "apps")
         ));
     }
     let text = paragraph(
@@ -6889,6 +6894,7 @@ mod tests {
             replaced_entries: 2,
             has_settings,
             changed_routes: 0,
+            replace_routes: 0,
         }
     }
 
@@ -7156,6 +7162,7 @@ mod tests {
                 new_entries: 0,
                 replaced_entries: 0,
                 changed_routes: 1,
+                replace_routes: 4,
                 ..summary(false)
             },
         ));
@@ -7165,6 +7172,18 @@ mod tests {
         let texts = drawn_texts(&mut ui, &mut s).join(" ");
         assert!(
             texts.contains("1 app will play on another output."),
+            "{texts}"
+        );
+
+        // Replace also releases the preferences the file leaves out.
+        if let Some(pending) = s.transfer.pending.as_mut() {
+            pending.mode = ImportMode::Replace;
+        }
+        // A frame first, so the new text's glyphs reach the font atlas.
+        ui.frame(&mut s, Vec::new());
+        let texts = drawn_texts(&mut ui, &mut s).join(" ");
+        assert!(
+            texts.contains("4 apps will play on another output."),
             "{texts}"
         );
     }
@@ -7507,6 +7526,7 @@ mod tests {
                     replaced_entries: 6,
                     has_settings: true,
                     changed_routes: 2,
+                    replace_routes: 3,
                 },
             ));
             s.view = View::ImportPreview;
