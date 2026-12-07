@@ -23,8 +23,13 @@
 //!   `RoleSet`.
 //! - `ThemeMode` (`Settings::theme_mode`): likewise defined in
 //!   `resonance-core`, so [`theme_mode`] encodes it as a lower-case string.
+//! - `ThemeId` (`Settings::theme_id`) and `AccentId`
+//!   (`Settings::accent_override`): the same again, encoded as lower-case
+//!   names by [`theme_id`] and [`accent_override`].
 
-use resonance_core::messages::{EndpointId, HotkeyConfig, ProcessKey, RoleSet, ThemeMode};
+use resonance_core::messages::{
+    AccentId, EndpointId, HotkeyConfig, ProcessKey, RoleSet, ThemeId, ThemeMode,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::SystemTime;
@@ -107,6 +112,15 @@ pub struct Settings {
     /// here: a document written before this key existed follows the system.
     #[serde(default, with = "theme_mode")]
     pub theme_mode: ThemeMode,
+    /// The colour preset (default Violet). `ThemeId::default()` is the
+    /// product default, so a document without this key keeps the look it
+    /// had before presets existed.
+    #[serde(default, with = "theme_id")]
+    pub theme_id: ThemeId,
+    /// An accent that replaces the preset's own, or `None` (default) to keep
+    /// it.
+    #[serde(default, with = "accent_override")]
+    pub accent_override: Option<AccentId>,
 }
 
 /// Matches `Settings::default()`. `RoleSet` derives `Default`, but that
@@ -148,6 +162,8 @@ impl Default for Settings {
             widget_visible: true,
             widget_position: None,
             theme_mode: ThemeMode::System,
+            theme_id: ThemeId::Violet,
+            accent_override: None,
         }
     }
 }
@@ -307,6 +323,89 @@ mod theme_mode {
             "dark" => ThemeMode::Dark,
             _ => ThemeMode::System,
         })
+    }
+}
+
+/// `ThemeId` <-> its lower-case name for serde.
+///
+/// A preset this build does not know — written by a later one — falls back
+/// to the default preset, for the same reason as [`theme_mode`].
+mod theme_id {
+    use resonance_core::messages::ThemeId;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn name(theme: ThemeId) -> &'static str {
+        match theme {
+            ThemeId::Violet => "violet",
+            ThemeId::Midnight => "midnight",
+            ThemeId::Graphite => "graphite",
+            ThemeId::Sakura => "sakura",
+            ThemeId::Ember => "ember",
+            ThemeId::Forest => "forest",
+        }
+    }
+
+    pub fn serialize<S>(theme: &ThemeId, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(name(*theme))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<ThemeId, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(ThemeId::ALL
+            .into_iter()
+            .find(|theme| name(*theme) == value)
+            .unwrap_or_default())
+    }
+}
+
+/// `Option<AccentId>` <-> a lower-case name, or `null` for the theme's own
+/// accent.
+///
+/// Anything this build does not recognise — an accent added by a later
+/// build, or a value of the wrong type — falls back to the theme's own accent
+/// rather than failing the document.
+mod accent_override {
+    use resonance_core::messages::AccentId;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn name(accent: AccentId) -> &'static str {
+        match accent {
+            AccentId::Violet => "violet",
+            AccentId::Cyan => "cyan",
+            AccentId::Mint => "mint",
+            AccentId::Orange => "orange",
+            AccentId::Rose => "rose",
+            AccentId::Gold => "gold",
+            AccentId::Sky => "sky",
+        }
+    }
+
+    pub fn serialize<S>(accent: &Option<AccentId>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match accent {
+            Some(accent) => serializer.serialize_some(name(*accent)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<AccentId>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(value.as_str().and_then(|value| {
+            AccentId::ALL
+                .into_iter()
+                .find(|accent| name(*accent) == value)
+        }))
     }
 }
 
@@ -471,6 +570,8 @@ mod tests {
         assert!(settings.widget_visible);
         assert_eq!(settings.widget_position, None);
         assert_eq!(settings.theme_mode, ThemeMode::System);
+        assert_eq!(settings.theme_id, ThemeId::Violet);
+        assert_eq!(settings.accent_override, None);
         assert_eq!(settings, Settings::default());
     }
 
@@ -509,6 +610,8 @@ mod tests {
         let store: ProfileStore = serde_json::from_str(json).expect("deserialize");
 
         assert_eq!(store.settings.theme_mode, ThemeMode::System);
+        assert_eq!(store.settings.theme_id, ThemeId::Violet);
+        assert_eq!(store.settings.accent_override, None);
         assert!(!store.settings.widget_visible);
         assert_eq!(store.settings.widget_position, Some((10.0, 20.0)));
         assert_eq!(store.settings.prune_after_days, 45);
@@ -546,6 +649,72 @@ mod tests {
                 .expect("deserialize");
         assert_eq!(settings.theme_mode, ThemeMode::System);
         assert!(settings.autostart);
+    }
+
+    /// A document written by the release that added `theme_mode` but before
+    /// presets existed keeps its mode and gets the default preset and accent.
+    #[test]
+    fn settings_without_theme_id_or_accent_keep_their_mode() {
+        let settings: Settings =
+            serde_json::from_str(r#"{ "theme_mode": "light", "widget_visible": false }"#)
+                .expect("deserialize");
+        assert_eq!(settings.theme_mode, ThemeMode::Light);
+        assert_eq!(settings.theme_id, ThemeId::Violet);
+        assert_eq!(settings.accent_override, None);
+        assert!(!settings.widget_visible);
+    }
+
+    #[test]
+    fn every_theme_and_accent_round_trips_through_json() {
+        for theme in ThemeId::ALL {
+            for accent in std::iter::once(None).chain(AccentId::ALL.map(Some)) {
+                let settings = Settings {
+                    theme_id: theme,
+                    accent_override: accent,
+                    ..Settings::default()
+                };
+                let json = serde_json::to_string(&settings).expect("serialize");
+                let decoded: Settings = serde_json::from_str(&json).expect("deserialize");
+                assert_eq!(decoded.theme_id, theme);
+                assert_eq!(decoded.accent_override, accent);
+            }
+        }
+
+        let json = serde_json::to_value(Settings {
+            theme_id: ThemeId::Sakura,
+            accent_override: Some(AccentId::Gold),
+            ..Settings::default()
+        })
+        .expect("serialize");
+        assert_eq!(json["theme_id"], "sakura");
+        assert_eq!(json["accent_override"], "gold");
+        let json = serde_json::to_value(Settings::default()).expect("serialize");
+        assert!(json["accent_override"].is_null());
+    }
+
+    /// A preset or accent written by a later build, or a value of the wrong
+    /// shape, degrades to the defaults instead of rejecting the document.
+    #[test]
+    fn unknown_themes_and_accents_fall_back_to_the_defaults() {
+        let settings: Settings = serde_json::from_str(
+            r#"{ "theme_id": "aurora", "accent_override": "teal", "autostart": true }"#,
+        )
+        .expect("deserialize");
+        assert_eq!(settings.theme_id, ThemeId::Violet);
+        assert_eq!(settings.accent_override, None);
+        assert!(settings.autostart);
+
+        let settings: Settings =
+            serde_json::from_str(r#"{ "theme_id": "Forest", "accent_override": 3 }"#)
+                .expect("deserialize");
+        assert_eq!(settings.theme_id, ThemeId::Violet);
+        assert_eq!(settings.accent_override, None);
+
+        let settings: Settings =
+            serde_json::from_str(r#"{ "theme_id": "forest", "accent_override": null }"#)
+                .expect("deserialize");
+        assert_eq!(settings.theme_id, ThemeId::Forest);
+        assert_eq!(settings.accent_override, None);
     }
 
     /// Omitting one key at a time must leave the other fields alone.
