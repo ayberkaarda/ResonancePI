@@ -74,8 +74,9 @@ Ayarlar › Profiles kayıtlı seviyeleri güvende ve düzenli tutar:
   ya da hiçbir zaman; varsayılan 90) boyunca bir cihazda çalmamış
   uygulamaların seviyelerini unutur. Resonance her başladığında çalışır;
   **Clean up now** kaç girdinin silineceğini gösterdikten sonra hemen
-  çalıştırır. Şu an çalmayan kayıtlı bir seviye, uygulamasının en son ne
-  zaman görüldüğünü gösterir.
+  çalıştırır. Kilitli seviyeler, tercih edilen çıkışı olan uygulamaların
+  seviyeleri ve o an çalan hiçbir şey bu yolla silinmez. Şu an çalmayan
+  kayıtlı bir seviye, uygulamasının en son ne zaman görüldüğünü gösterir.
 
 Arayüz olmadan arka ucu incelemek için iki ek komut satırı modu daha
 vardır — `resonance-app --run` ve `resonance-app --dump-events` — ayrıntılar

@@ -70,8 +70,9 @@ Settings › Profiles keeps the saved levels safe and tidy:
   never; 90 by default) forgets the levels of applications that have not
   played on a device for that long. It runs each time Resonance starts;
   **Clean up now** runs it on the spot, after showing how many entries it
-  removes. A saved level not playing right now shows when its application
-  was last seen.
+  removes. Locked levels, levels of applications with a preferred output and
+  anything playing are never removed this way. A saved level not playing
+  right now shows when its application was last seen.
 
 Two additional command-line modes exist for diagnosing the backend without
 any UI — `resonance-app --run` and `resonance-app --dump-events` — see
