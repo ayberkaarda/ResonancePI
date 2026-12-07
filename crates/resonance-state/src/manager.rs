@@ -438,12 +438,15 @@ impl StateManager {
         });
 
         // Present devices as they are, then every remembered one that is not
-        // present, marked as such.
+        // present, marked as such. Playback devices only: this is the list
+        // device shortcuts are bound from.
         let mut known_endpoints = endpoints.clone();
         known_endpoints.extend(
             self.store
                 .endpoints
-                .keys()
+                .iter()
+                .filter(|(_, profile)| profile.flow == DataFlow::Render)
+                .map(|(id, _)| id)
                 // A device bound to a shortcut stays listed even without a
                 // profile, so its shortcut can still be seen and cleared.
                 .chain(
@@ -459,8 +462,7 @@ impl StateManager {
                     id: id.clone(),
                     friendly_name: self.known_friendly_name(id),
                     state: EndpointState::NotPresent,
-                    // Profiles and shortcuts are only ever kept for playback
-                    // devices.
+                    // Shortcuts are only ever bound to playback devices.
                     flow: Some(DataFlow::Render),
                 }),
         );
@@ -549,15 +551,9 @@ impl StateManager {
             AudioEvent::DefaultEndpointChanged { flow, role, id } => {
                 self.on_default_endpoint_changed(flow, role, id)
             }
-            // Recording devices are out of scope: never listed, never
-            // switched to.
-            AudioEvent::EndpointStateChanged { id, flow, .. }
-            | AudioEvent::EndpointAdded { id, flow, .. }
-                if flow == Some(DataFlow::Capture) =>
-            {
-                self.drop_endpoint(&id);
-                Vec::new()
-            }
+            // Recording devices are listed beside the playback ones; a
+            // route only ever waits for a playback device, so asking for
+            // one here is harmless.
             AudioEvent::EndpointStateChanged { id, state, flow } => {
                 self.on_endpoint_state_changed(id.clone(), state, flow);
                 self.route_waiting_for(&id)
@@ -652,16 +648,17 @@ impl StateManager {
     /// more than once for the same role on some hardware. The roles are
     /// coalesced here by using `eMultimedia` as the single trigger and by
     /// ignoring a change to the endpoint that is already the default, so one
-    /// physical switch performs exactly one restore. Capture endpoints are out
-    /// of scope for this product and are dropped entirely.
+    /// physical switch performs exactly one restore. A recording device's
+    /// change goes the same way on its own default (see
+    /// [`StateManager::on_capture_default_changed`]).
     fn on_default_endpoint_changed(
         &mut self,
         flow: DataFlow,
         role: Role,
         id: Option<EndpointId>,
     ) -> Vec<Dispatch> {
-        if flow != DataFlow::Render {
-            return Vec::new();
+        if flow == DataFlow::Capture {
+            return self.on_capture_default_changed(role, id);
         }
         if self.role_defaults.set(role, id.clone()) {
             self.role_sequence += 1;
@@ -684,22 +681,44 @@ impl StateManager {
         let Some(new_id) = id else {
             return Vec::new();
         };
+        self.restore_endpoint(&new_id, generation)
+    }
 
+    /// The default recording device changed. Only the multimedia role is
+    /// followed, as for playback; its sessions are resynced and restored the
+    /// same way. A recording device has its own default, so the change does
+    /// not start a new switch generation: nothing in flight for playback is
+    /// superseded by it.
+    fn on_capture_default_changed(&mut self, role: Role, id: Option<EndpointId>) -> Vec<Dispatch> {
+        if role != Role::Multimedia || self.capture_default.as_deref() == id.as_deref() {
+            return Vec::new();
+        }
+        self.capture_default = id.clone();
+        self.revision += 1;
+        let Some(new_id) = id else {
+            return Vec::new();
+        };
+        self.restore_endpoint(&new_id, self.switch_generation)
+    }
+
+    /// Resyncs a device that just became the default and restores (or
+    /// seeds) the saved level of each session on it.
+    fn restore_endpoint(&mut self, endpoint: &EndpointId, generation: u64) -> Vec<Dispatch> {
         // The endpoint is being used right now, so its profile is "seen" —
         // this also creates the profile on first switch, which is what makes
         // the unconditional `mark_dirty()` below honest.
         let now = SystemTime::now();
-        self.touch_endpoint(&new_id, now);
+        self.touch_endpoint(endpoint, now);
 
         let mut dispatches = vec![Dispatch::new(
             generation,
-            CoreCommand::ResyncEndpoint(new_id.clone()),
+            CoreCommand::ResyncEndpoint(endpoint.clone()),
         )];
 
         let sessions: Vec<SessionView> = self
             .live_sessions
             .values()
-            .filter(|s| s.endpoint == new_id)
+            .filter(|s| &s.endpoint == endpoint)
             .cloned()
             .collect();
         for session in sessions {
@@ -941,13 +960,13 @@ impl StateManager {
             // The generation is *not* bumped here: the switch becomes real
             // when the resulting `DefaultEndpointChanged` comes back from the
             // core, and that is where the restore (and the bump) happens.
-            // Only a present playback device can be made the default: a
-            // device whose flow is unknown may be a microphone.
+            // Only a present device of a known flow can be made the default
+            // (of its own flow): a device whose flow is unknown may be either.
             UiCommand::SwitchEndpoint(id)
                 if !self
                     .live_endpoints
                     .get(&id)
-                    .is_some_and(EndpointView::can_play) =>
+                    .is_some_and(|endpoint| endpoint.can_play() || endpoint.can_record()) =>
             {
                 Vec::new()
             }
@@ -1194,13 +1213,29 @@ impl StateManager {
             .is_some_and(EndpointView::can_play)
     }
 
+    /// Whether `id` is known to be a recording device, present or
+    /// remembered.
+    fn is_capture(&self, id: &EndpointId) -> bool {
+        match self.live_endpoints.get(id).and_then(|view| view.flow) {
+            Some(flow) => flow == DataFlow::Capture,
+            None => self
+                .store
+                .endpoints
+                .get(id)
+                .is_some_and(|profile| profile.flow == DataFlow::Capture),
+        }
+    }
+
     /// Whether a live session may be routed: it is playing (an inactive or
     /// expired session's pid may already be gone), belongs to a named
-    /// program, and is not the system's own sounds (pid 0).
-    fn routable(session: &SessionView) -> bool {
+    /// program, is not the system's own sounds (pid 0), and plays rather
+    /// than records: an application's output is chosen for its playback
+    /// sessions only.
+    fn routable(&self, session: &SessionView) -> bool {
         session.state == SessionState::Active
             && session.pid != 0
             && has_stable_identity(&session.process)
+            && !self.is_capture(&session.endpoint)
     }
 
     /// The processes of `process` with a routable session, by pid, each once.
@@ -1208,7 +1243,7 @@ impl StateManager {
         let mut pids: Vec<u32> = self
             .live_sessions
             .values()
-            .filter(|s| &s.process == process && Self::routable(s))
+            .filter(|s| &s.process == process && self.routable(s))
             .map(|s| s.pid)
             .collect();
         pids.sort_unstable();
@@ -1241,7 +1276,7 @@ impl StateManager {
     /// is routed again if the request fails.
     fn route_session(&mut self, instance: &SessionInstanceId) -> Option<Dispatch> {
         let session = self.live_sessions.get(instance)?;
-        if !self.routing_available || !Self::routable(session) {
+        if !self.routing_available || !self.routable(session) {
             return None;
         }
         let (pid, process) = (session.pid, session.process.clone());
@@ -1446,6 +1481,12 @@ impl StateManager {
     /// Binding a present device also records its profile, so the device —
     /// and its name — is remembered once it is unplugged.
     fn set_shortcut(&mut self, action: &ShortcutAction, combo: Option<HotkeyConfig>) {
+        // Device shortcuts switch the output; a recording device gets none.
+        if let (ShortcutAction::SwitchTo(id), Some(_)) = (action, combo) {
+            if self.is_capture(id) {
+                return;
+            }
+        }
         let mut shortcuts = self.store.settings.shortcuts();
         if let Ok(true) = shortcuts.set(action, combo) {
             self.store.settings.set_shortcuts(shortcuts);
@@ -1675,7 +1716,8 @@ impl StateManager {
     /// device or its level last set); an entry whose time is unknown stays.
     /// A device left with no entry is forgotten as well once it has not been
     /// seen for as long, unless it is present, the default or bound to a
-    /// shortcut. `prune_after_days == 0` turns all of it off. Returns the
+    /// shortcut (or the default input). `prune_after_days == 0` turns all of
+    /// it off. Returns the
     /// number of entries removed; a cleanup that removed anything is written
     /// at once.
     pub fn prune(&mut self, now: SystemTime) -> usize {
@@ -1713,6 +1755,7 @@ impl StateManager {
             !profile.sessions.is_empty()
                 || self.live_endpoints.contains_key(id)
                 || self.default_endpoint.as_ref() == Some(id)
+                || self.capture_default.as_ref() == Some(id)
                 || bound.contains(id)
                 // A `last_seen` in the future (clock moved backwards) is
                 // treated as fresh rather than as an error.
@@ -2013,13 +2056,15 @@ impl StateManager {
     }
 
     /// Returns the profile for `endpoint`, creating it if needed, refreshing
-    /// `last_seen` and filling in a friendly name once one is known.
+    /// `last_seen` and filling in a friendly name and the flow once they are
+    /// known. A device whose flow is not known yet is taken for playback
+    /// until it is.
     fn touch_endpoint(&mut self, endpoint: &EndpointId, now: SystemTime) -> &mut EndpointProfile {
-        let friendly_name = self
-            .live_endpoints
-            .get(endpoint)
+        let live = self.live_endpoints.get(endpoint);
+        let friendly_name = live
             .map(|view| view.friendly_name.to_string())
             .unwrap_or_default();
+        let flow = live.and_then(|view| view.flow);
 
         let profile = self
             .store
@@ -2027,12 +2072,15 @@ impl StateManager {
             .entry(endpoint.clone())
             .or_insert_with(|| EndpointProfile {
                 friendly_name: String::new(),
-                flow: DataFlow::Render,
+                flow: flow.unwrap_or_default(),
                 last_seen: now,
                 sessions: HashMap::new(),
             });
         if !friendly_name.is_empty() {
             profile.friendly_name = friendly_name;
+        }
+        if let Some(flow) = flow {
+            profile.flow = flow;
         }
         profile.last_seen = now;
         profile
@@ -2148,6 +2196,24 @@ mod tests {
         }
     }
 
+    const MICROPHONE: &str = "{microphone}";
+
+    fn microphone_added(endpoint: &str, friendly_name: &str) -> AudioEvent {
+        AudioEvent::EndpointAdded {
+            id: id(endpoint),
+            friendly_name: Arc::from(friendly_name),
+            flow: Some(DataFlow::Capture),
+        }
+    }
+
+    fn capture_default_changed(endpoint: Option<&str>) -> AudioEvent {
+        AudioEvent::DefaultEndpointChanged {
+            flow: DataFlow::Capture,
+            role: Role::Multimedia,
+            id: endpoint.map(id),
+        }
+    }
+
     fn default_changed(endpoint: Option<&str>) -> AudioEvent {
         AudioEvent::DefaultEndpointChanged {
             flow: DataFlow::Render,
@@ -2240,18 +2306,43 @@ mod tests {
     }
 
     #[test]
-    fn capture_flow_default_change_is_ignored() {
+    fn a_recording_default_change_is_followed_on_its_own() {
         let mut m = manager();
-
-        let out = m.handle_audio_event(AudioEvent::DefaultEndpointChanged {
-            flow: DataFlow::Capture,
-            role: Role::Multimedia,
-            id: Some(id(HEADPHONES)),
+        m.handle_audio_event(microphone_added(MICROPHONE, "Microphone"));
+        m.handle_audio_event(session_created(MICROPHONE, "discord.exe", "m1", 0.3));
+        m.handle_ui_command(UiCommand::SetSessionVolume {
+            endpoint: id(MICROPHONE),
+            process: ProcessKey::from("discord.exe"),
+            volume: 0.6,
         });
 
-        assert!(out.is_empty());
+        let out = m.handle_audio_event(capture_default_changed(Some(MICROPHONE)));
+
+        assert_eq!(resyncs(&out), vec![MICROPHONE.to_owned()]);
+        assert_eq!(applies(&out), vec![("m1".to_owned(), 0.6, false)]);
+        let snapshot = m.snapshot();
+        assert_eq!(snapshot.capture_default.as_deref(), Some(MICROPHONE));
+        // The playback default and its switch generation are untouched.
         assert!(m.default_endpoint().is_none());
+        assert!(snapshot.default_endpoint.is_none());
         assert_eq!(m.current_switch_generation(), 0);
+
+        // The other roles and a repeat do nothing.
+        for role in [Role::Console, Role::Communications] {
+            let out = m.handle_audio_event(AudioEvent::DefaultEndpointChanged {
+                flow: DataFlow::Capture,
+                role,
+                id: Some(id("{other-mic}")),
+            });
+            assert!(out.is_empty());
+        }
+        assert!(m
+            .handle_audio_event(capture_default_changed(Some(MICROPHONE)))
+            .is_empty());
+        assert_eq!(m.snapshot().capture_default.as_deref(), Some(MICROPHONE));
+
+        m.handle_audio_event(capture_default_changed(None));
+        assert_eq!(m.snapshot().capture_default, None);
     }
 
     #[test]
@@ -2959,7 +3050,7 @@ mod tests {
     /// A microphone plugged in while running reaches the reducer as an
     /// endpoint too; it must never become a tab or a switch target.
     #[test]
-    fn recording_devices_are_never_listed() {
+    fn recording_devices_are_listed_apart_from_playback_ones() {
         let mut m = manager();
         m.handle_audio_event(endpoint_added(SPEAKERS, "Speakers"));
         m.handle_audio_event(AudioEvent::EndpointAdded {
@@ -2974,13 +3065,160 @@ mod tests {
         });
 
         let snapshot = m.snapshot();
-        let names: Vec<&str> = snapshot
-            .endpoints
+        let names = |list: &[EndpointView]| -> Vec<String> {
+            list.iter()
+                .map(|endpoint| endpoint.friendly_name.to_string())
+                .collect()
+        };
+        assert_eq!(names(&snapshot.endpoints), ["Speakers"]);
+        assert_eq!(snapshot.capture_endpoints.len(), 2);
+        assert!(snapshot
+            .capture_endpoints
             .iter()
-            .map(|endpoint| &*endpoint.friendly_name)
+            .all(|endpoint| endpoint.can_record()));
+        assert_eq!(
+            names(&snapshot.known_endpoints),
+            ["Speakers"],
+            "only playback devices are offered for shortcuts"
+        );
+
+        // A recording device that goes away leaves its list.
+        m.handle_audio_event(AudioEvent::EndpointRemoved(id("{mic}")));
+        assert_eq!(m.snapshot().capture_endpoints.len(), 1);
+    }
+
+    /// The case the store is keyed for: one application on a headset's
+    /// output and on its microphone. Each level is its own entry, a change
+    /// to one never moves the other, and both are restored to their own
+    /// sessions.
+    #[test]
+    fn an_apps_microphone_level_never_touches_its_output_level() {
+        let mut m = manager();
+        m.handle_audio_event(endpoint_added(SPEAKERS, "Headset Earphone"));
+        m.handle_audio_event(microphone_added(MICROPHONE, "Headset Microphone"));
+        m.handle_audio_event(session_created(SPEAKERS, "discord.exe", "out", 0.8));
+        m.handle_audio_event(session_created(MICROPHONE, "discord.exe", "in", 0.5));
+
+        let out = m.handle_ui_command(UiCommand::SetSessionVolume {
+            endpoint: id(MICROPHONE),
+            process: ProcessKey::from("discord.exe"),
+            volume: 0.25,
+        });
+        assert_eq!(applies(&out), vec![("in".to_owned(), 0.25, false)]);
+        m.handle_audio_event(external("out", 0.9, false));
+
+        assert_eq!(stored(&m, SPEAKERS, "discord.exe").unwrap().volume, 0.9);
+        assert_eq!(stored(&m, MICROPHONE, "discord.exe").unwrap().volume, 0.25);
+        assert_eq!(m.store().endpoints[&id(MICROPHONE)].flow, DataFlow::Capture);
+        assert_eq!(m.store().endpoints[&id(SPEAKERS)].flow, DataFlow::Render);
+
+        let saved: Vec<(String, f32)> = m
+            .snapshot()
+            .saved
+            .iter()
+            .map(|entry| (entry.endpoint.to_string(), entry.volume))
             .collect();
-        assert_eq!(names, ["Speakers"]);
-        assert_eq!(snapshot.known_endpoints.len(), 1);
+        assert_eq!(
+            saved,
+            vec![(MICROPHONE.to_owned(), 0.25), (SPEAKERS.to_owned(), 0.9)]
+        );
+
+        // A new session of each gets its own level back.
+        let out = m.handle_audio_event(session_created(MICROPHONE, "discord.exe", "in2", 1.0));
+        assert_eq!(applies(&out), vec![("in2".to_owned(), 0.25, false)]);
+        let out = m.handle_audio_event(session_created(SPEAKERS, "discord.exe", "out2", 1.0));
+        assert_eq!(applies(&out), vec![("out2".to_owned(), 0.9, false)]);
+
+        // Locking the microphone level holds it, and leaves the output free.
+        m.handle_ui_command(lock(MICROPHONE, "discord.exe", true));
+        let out = m.handle_audio_event(external("in", 0.7, false));
+        assert_eq!(applies(&out), vec![("in".to_owned(), 0.25, false)]);
+        let out = m.handle_audio_event(external("out", 0.4, false));
+        assert!(applies(&out).is_empty());
+        assert_eq!(stored(&m, SPEAKERS, "discord.exe").unwrap().volume, 0.4);
+    }
+
+    /// A recording device can be made the default input, with the same
+    /// roles as an output; a device of unknown flow cannot.
+    #[test]
+    fn a_present_recording_device_can_be_made_the_default() {
+        let mut m = manager();
+        m.handle_audio_event(microphone_added(MICROPHONE, "Microphone"));
+        let out = m.handle_ui_command(UiCommand::SwitchEndpoint(id(MICROPHONE)));
+        match out.as_slice() {
+            [Dispatch {
+                command: CoreCommand::SetDefaultEndpoint { id: target, roles },
+                ..
+            }] => {
+                assert_eq!(target, &id(MICROPHONE));
+                assert_eq!(*roles, resonance_core::messages::RoleSet::all());
+            }
+            _ => panic!("expected a single SetDefaultEndpoint"),
+        }
+
+        m.handle_audio_event(AudioEvent::EndpointStateChanged {
+            id: id(MICROPHONE),
+            state: EndpointState::Unplugged,
+            flow: Some(DataFlow::Capture),
+        });
+        assert!(m
+            .handle_ui_command(UiCommand::SwitchEndpoint(id(MICROPHONE)))
+            .is_empty());
+    }
+
+    /// Per-app output is chosen for playback: a microphone session of a
+    /// routed application is never sent anywhere, and a recording device
+    /// never takes a device shortcut.
+    #[test]
+    fn recording_sessions_are_never_routed_and_microphones_get_no_shortcut() {
+        let mut m = routing_manager();
+        m.handle_audio_event(microphone_added(MICROPHONE, "Microphone"));
+        m.handle_audio_event(session_with_pid(MICROPHONE, "discord.exe", "in", 300));
+        let out = m.handle_ui_command(prefer("discord.exe", Some(HEADPHONES)));
+        assert!(routes(&out).is_empty(), "only a microphone session is live");
+        let out = m.handle_audio_event(session_with_pid(SPEAKERS, "discord.exe", "out", 300));
+        assert_eq!(routes(&out), vec![(300, Some(HEADPHONES.to_owned()))]);
+        assert!(m
+            .handle_ui_command(prefer("discord.exe", Some(MICROPHONE)))
+            .is_empty());
+        assert_eq!(
+            m.store().apps[&ProcessKey::from("discord.exe")]
+                .preferred_endpoint
+                .as_deref(),
+            Some(HEADPHONES),
+            "a microphone is not an output"
+        );
+
+        let mut m = clean(m);
+        m.handle_ui_command(UiCommand::SetDeviceHotkey {
+            endpoint: id(MICROPHONE),
+            hotkey: Some(combo(0x31)),
+        });
+        assert!(m.settings().device_hotkeys.is_empty());
+        assert!(!m.is_dirty());
+    }
+
+    /// The default input is kept by a cleanup like the default output, and
+    /// a remembered microphone is never offered for a shortcut.
+    #[test]
+    fn the_default_input_is_never_forgotten_by_a_cleanup() {
+        let mut m = manager();
+        m.handle_audio_event(microphone_added(MICROPHONE, "Microphone"));
+        m.handle_audio_event(capture_default_changed(Some(MICROPHONE)));
+        m.handle_audio_event(AudioEvent::EndpointRemoved(id(MICROPHONE)));
+        m.store
+            .endpoints
+            .get_mut(&id(MICROPHONE))
+            .expect("remembered")
+            .last_seen = days_ago(400);
+
+        m.prune(SystemTime::now());
+        assert!(m.store().endpoints.contains_key(&id(MICROPHONE)));
+        assert!(m.snapshot().known_endpoints.is_empty());
+
+        m.handle_audio_event(capture_default_changed(None));
+        m.prune(SystemTime::now());
+        assert!(!m.store().endpoints.contains_key(&id(MICROPHONE)));
     }
 
     /// A state change reported before a removal but delivered after it must
