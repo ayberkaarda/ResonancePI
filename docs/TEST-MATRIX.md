@@ -116,11 +116,14 @@ marked *pending* still need a pass on real hardware with the release build.
 | Unknown `theme_mode` value degrades to System instead of rejecting the document | `store::tests` | Passing |
 | Presets resolve to their own tables; an accent override replaces the accent, derives its tint and on-accent, and leaves every other token alone; every accent keeps 3:1 on every preset's surface | `theme::tests`, `theme_presets::tests` | Passing |
 | Documents without `theme_id` / `accent_override` load with Violet and the preset's accent; unknown or malformed values fall back the same way | `store::tests` | Passing |
-| `SetTheme` / `SetAccent` update the stored settings | `manager::tests` | Passing |
+| `null`, wrong-typed or out-of-range values in any settings key, or a settings value that is not an object, fall back to the defaults and keep the profiles | `store::tests` | Passing |
+| `SetTheme` / `SetAccent` update the stored settings; re-picking what is in effect sends nothing | `manager::tests`, `theme::tests`, `overlay::tests` | Passing |
+| A theme change reaches the tray listener as a window message, and nothing after it is withdrawn | `tray::tests` (hidden window, never shown) | Passing |
+| Escape from the picker returns focus to the Theme row; the accent caption names the focused dot | `overlay::tests` (headless egui) | Passing |
 | Appearance view: a click on a swatch or an accent dot sends the command; presets, accents and the Follow Windows switch are reachable by Tab; Light/Dark are inert while following Windows; Escape returns to Settings | `overlay::tests` (headless egui) | Passing |
 | Widget and tray mark draw in the active preset and accent | `widget::tests`, `icon::tests` | Passing |
 | Every preset in light and dark: panel, Appearance view, widget | Offscreen renders | Matches the design |
-| Picking a preset or accent repaints the tray icon at once | Manual | *pending* |
+| Picking a preset or accent repaints the tray icon at once, also while the tray or widget menu is open | Manual | *pending* |
 | Snapshot lists saved entries for present endpoints, never a pid placeholder; Forget publishes a new revision | `manager::tests` | Passing |
 | Icon handle → RGBA (alpha icons, mask-only legacy icons, premultiplied shell bitmaps) | `app_icon::tests`, including a real `CreateIconIndirect` round trip | Passing |
 | Widget geometry: 48 px badge, 32 px rows, hit zones, profile-only rows not clickable, every composed frame premultiplied | `widget::tests` | Passing |
