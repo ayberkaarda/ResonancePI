@@ -27,3 +27,9 @@ com-backend = ["dep:windows", "dep:windows-core"]
 # Off by default: it is unsupported API that a Windows update may change or
 # withdraw, so a build without it keeps profiles working and drops switching.
 switching = ["com-backend"]
+# Per-application output routing through the undocumented
+# `Windows.Media.Internal.AudioPolicyConfig` activation factory (ADR-0006).
+# Off by default for the same reason as `switching`: the interface is private
+# and a Windows update may change or withdraw it. Without it, per-app rules
+# keep the volume lock and the panel shows routing as unavailable.
+app-routing = ["com-backend", "windows/Win32_System_WinRT"]
