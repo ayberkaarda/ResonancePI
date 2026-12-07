@@ -620,11 +620,13 @@ fn log_audio_event(event: &AudioEvent) {
             pid,
             process,
             endpoint,
+            request,
             applied,
         } => debug!(
             pid,
             %process,
             endpoint = endpoint.as_deref().unwrap_or("<default>"),
+            request,
             applied,
             "ProcessRouteResult"
         ),
