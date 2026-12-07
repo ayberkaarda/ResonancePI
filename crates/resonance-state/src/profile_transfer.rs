@@ -1,7 +1,7 @@
 //! Profile export, import, and pruning without I/O.
 
-use crate::store::{AppRules, EndpointProfile, ProfileStore, Settings};
-use resonance_core::messages::{EndpointId, ProcessKey, MAX_DOCUMENT_BYTES};
+use crate::store::{AppRules, EndpointProfile, ProfileStore, Settings, SCHEMA_VERSION};
+use resonance_core::messages::{DataFlow, EndpointId, ProcessKey, MAX_DOCUMENT_BYTES};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -9,20 +9,13 @@ use std::fmt;
 use std::time::{Duration, UNIX_EPOCH};
 
 pub const EXPORT_FORMAT: &str = "resonance-profiles";
-/// The export version this build writes.
+/// The export version this build writes and reads.
 ///
-/// 2: each device carries its flow, since recording devices have levels
-/// too. A version 1 document only ever held playback devices; it is still
-/// read, each of its devices as one. A build that only knows version 1
-/// refuses a version 2 document rather than take its microphones for
-/// outputs.
-pub const EXPORT_VERSION: u32 = 2;
-/// The oldest export version this build reads.
-pub const OLDEST_EXPORT_VERSION: u32 = 1;
-/// The first export version, and the first store schema version, whose
-/// devices carry their flow.
-const FLOW_EXPORT_VERSION: u32 = 2;
-const FLOW_SCHEMA_VERSION: u32 = 3;
+/// An export holds the playback devices only: a recording device keeps no
+/// saved level (a capture session's level is the microphone's own), so there
+/// is nothing of one to carry, and a document without them reads the same
+/// in every release that reads version 1.
+pub const EXPORT_VERSION: u32 = 1;
 
 /// Most devices a document may hold; also bounds its device shortcuts.
 pub const MAX_IMPORT_ENDPOINTS: usize = 1_000;
@@ -47,7 +40,7 @@ struct ExportDocument<'a> {
 #[derive(Serialize)]
 struct ExportStore<'a> {
     schema_version: u32,
-    endpoints: &'a HashMap<EndpointId, EndpointProfile>,
+    endpoints: HashMap<&'a EndpointId, &'a EndpointProfile>,
     #[serde(skip_serializing_if = "Option::is_none")]
     settings: Option<&'a Settings>,
     apps: &'a HashMap<ProcessKey, AppRules>,
@@ -64,7 +57,11 @@ pub fn export_document(
         exported_at: exported_at_unix,
         store: ExportStore {
             schema_version: persisted_schema_version(store.schema_version),
-            endpoints: &store.endpoints,
+            endpoints: store
+                .endpoints
+                .iter()
+                .filter(|(_, profile)| profile.flow == DataFlow::Render)
+                .collect(),
             settings: include_settings.then_some(&store.settings),
             apps: &store.apps,
         },
@@ -109,10 +106,12 @@ pub struct ImportPreview {
 
 /// Reads an export or a bare backup for use with [`apply_import`].
 ///
-/// A device's flow is read from a document that writes it (an export of
-/// version 2 or later, a backup of schema 3 or later, or a backup that does
-/// not say); in an older one every device is a playback device, which is all
-/// those versions ever stored.
+/// Only the playback devices under `endpoints` are read, each as one; the
+/// recording devices a backup remembers (`capture_endpoints`) hold no saved
+/// level and are left out. A store of a newer schema than this build knows
+/// is refused as [`ImportError::UnsupportedVersion`]: its records may mean
+/// something this build would misread, and a Replace with what it could
+/// read would drop the levels saved here.
 ///
 /// A store without settings carries schema version zero until it is applied
 /// or exported. A record that cannot be read is skipped rather than turned
@@ -126,7 +125,7 @@ pub fn parse_import(text: &str) -> Result<ProfileStore, ImportError> {
     }
     let value: Value = serde_json::from_str(text).map_err(|_| ImportError::NotJson)?;
     let root = value.as_object().ok_or(ImportError::WrongFormat)?;
-    let (document, playback_only) = if root.contains_key("format")
+    let document = if root.contains_key("format")
         || (root.contains_key("version") && root.contains_key("store"))
     {
         if root.get("format").and_then(Value::as_str) != Some(EXPORT_FORMAT) {
@@ -136,21 +135,22 @@ pub fn parse_import(text: &str) -> Result<ProfileStore, ImportError> {
             .get("version")
             .and_then(read_u32)
             .ok_or(ImportError::WrongFormat)?;
-        if !(OLDEST_EXPORT_VERSION..=EXPORT_VERSION).contains(&version) {
+        if version != EXPORT_VERSION {
             return Err(ImportError::UnsupportedVersion(version));
         }
-        let store = root
-            .get("store")
+        root.get("store")
             .and_then(Value::as_object)
-            .ok_or(ImportError::WrongFormat)?;
-        (store, version < FLOW_EXPORT_VERSION)
+            .ok_or(ImportError::WrongFormat)?
     } else {
-        let schema = root.get("schema_version").and_then(read_u32);
-        (
-            root,
-            schema.is_some_and(|schema| schema < FLOW_SCHEMA_VERSION),
-        )
+        root
     };
+    if let Some(schema) = document
+        .get("schema_version")
+        .and_then(read_u32)
+        .filter(|schema| *schema > SCHEMA_VERSION)
+    {
+        return Err(ImportError::UnsupportedVersion(schema));
+    }
 
     check_limits(document)?;
     let endpoints: Map<String, Value> = document
@@ -158,9 +158,7 @@ pub fn parse_import(text: &str) -> Result<ProfileStore, ImportError> {
         .and_then(Value::as_object)
         .into_iter()
         .flatten()
-        .filter_map(|(id, endpoint)| {
-            Some((id.clone(), normalize_endpoint(endpoint, playback_only)?))
-        })
+        .filter_map(|(id, endpoint)| Some((id.clone(), normalize_endpoint(endpoint)?)))
         .collect();
     // Only an object can be settings; anything else is no settings at all.
     let settings = document
@@ -272,10 +270,9 @@ fn read_u32(value: &Value) -> Option<u32> {
 }
 
 // Fill fields required by the store's deserializer while keeping valid
-// siblings. An endpoint that is not an object is skipped. Its flow is kept
-// unless the document predates flows; the store reads anything but
-// "capture" as playback.
-fn normalize_endpoint(endpoint: &Value, playback_only: bool) -> Option<Value> {
+// siblings. An endpoint that is not an object is skipped. Every device read
+// here is a playback device, whatever it says.
+fn normalize_endpoint(endpoint: &Value) -> Option<Value> {
     let endpoint = endpoint.as_object()?;
     let sessions: Map<String, Value> = endpoint
         .get("sessions")
@@ -285,14 +282,9 @@ fn normalize_endpoint(endpoint: &Value, playback_only: bool) -> Option<Value> {
         .filter(|(process, _)| is_program(process))
         .filter_map(|(process, entry)| Some((process.clone(), normalize_session(entry)?)))
         .collect();
-    let flow = if playback_only {
-        &Value::Null
-    } else {
-        endpoint.get("flow").unwrap_or(&Value::Null)
-    };
     Some(json!({
         "friendly_name": endpoint.get("friendly_name").and_then(Value::as_str).unwrap_or_default(),
-        "flow": flow,
+        "flow": "render",
         "last_seen": normalize_timestamp(endpoint.get("last_seen").unwrap_or(&Value::Null)),
         "sessions": sessions,
     }))
@@ -359,9 +351,16 @@ pub fn apply_import(
     let has_settings = imported.schema_version != WITHOUT_SETTINGS;
     let mut result = ProfileStore {
         schema_version: persisted_schema_version(current.schema_version),
+        // A Replace keeps the recording devices remembered here: a file
+        // never carries any, so it has nothing to replace them with.
         endpoints: match mode {
             MergeMode::Merge => current.endpoints.clone(),
-            MergeMode::Replace => HashMap::new(),
+            MergeMode::Replace => current
+                .endpoints
+                .iter()
+                .filter(|(_, profile)| profile.flow == DataFlow::Capture)
+                .map(|(id, profile)| (id.clone(), profile.clone()))
+                .collect(),
         },
         settings: if import_settings && has_settings {
             imported.settings.clone()
@@ -389,6 +388,10 @@ pub fn apply_import(
                 last_seen: source.last_seen,
                 sessions: HashMap::new(),
             });
+        // A device this machine knows as a microphone keeps no saved level.
+        if target.flow == DataFlow::Capture {
+            continue;
+        }
         for (process, entry) in source
             .sessions
             .iter()
@@ -566,8 +569,8 @@ mod tests {
             Err(ImportError::WrongFormat)
         );
         assert_eq!(
-            parse_import(r#"{"format":"resonance-profiles","version":3,"store":{}}"#),
-            Err(ImportError::UnsupportedVersion(3))
+            parse_import(r#"{"format":"resonance-profiles","version":2,"store":{}}"#),
+            Err(ImportError::UnsupportedVersion(2))
         );
         assert_eq!(
             parse_import(r#"{"format":"resonance-profiles","version":0,"store":{}}"#),
@@ -1020,10 +1023,10 @@ mod tests {
         assert!(!fits_import_limits(&bound, true));
     }
 
-    /// A store with a microphone beside the speakers.
+    /// A store with a remembered microphone beside the speakers.
     fn store_with_microphone() -> ProfileStore {
         let mut store = sample_store();
-        let mut microphone = endpoint(&[("discord.exe", session(0.6, 30))]);
+        let mut microphone = endpoint(&[]);
         microphone.friendly_name = "Microphone".into();
         microphone.flow = DataFlow::Capture;
         store
@@ -1032,100 +1035,87 @@ mod tests {
         store
     }
 
-    /// An export says which devices record, and reads back the same.
+    /// An export holds the playback devices only, so the release before
+    /// recording devices reads it the same; a microphone stays on this
+    /// machine.
     #[test]
-    fn an_export_carries_each_devices_flow() {
+    fn an_export_leaves_recording_devices_out() {
         let store = store_with_microphone();
         let export = export_document(&store, true, 1);
         let value: Value = serde_json::from_str(&export).unwrap();
-        assert_eq!(value["version"], 2);
-        assert_eq!(value["store"]["endpoints"]["microphone"]["flow"], "capture");
-        assert_eq!(value["store"]["endpoints"]["speakers"]["flow"], "render");
+        assert_eq!(value["version"], 1);
+        let endpoints = value["store"]["endpoints"].as_object().unwrap();
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints["speakers"]["flow"], "render");
+        assert!(value["store"].get("capture_endpoints").is_none());
 
         let imported = parse_import(&export).unwrap();
-        assert_eq!(imported, store);
-        assert_eq!(imported.endpoints["microphone"].flow, DataFlow::Capture);
+        assert_eq!(imported.endpoints, sample_store().endpoints);
     }
 
-    /// A version 1 export (and a backup older than schema 3) is still
-    /// read; it only ever held playback devices, so a flow found in one is
-    /// not trusted.
+    /// Whatever a document says of a device under `endpoints`, it is read
+    /// as a playback device; the recording devices of a backup are left out.
     #[test]
-    fn an_older_document_is_read_as_playback_devices() {
-        let version_1 = r#"{
-            "format": "resonance-profiles",
-            "version": 1,
-            "exported_at": 1726000000,
-            "store": {
-                "schema_version": 2,
-                "endpoints": {
-                    "speakers": {
-                        "friendly_name": "Speakers",
-                        "last_seen": { "secs": 1, "nanos": 0 },
-                        "sessions": { "music.exe": { "volume": 0.4, "muted": false,
-                            "updated_at": { "secs": 12, "nanos": 0 }, "locked": false } }
-                    },
-                    "odd": {
-                        "friendly_name": "Odd",
-                        "flow": "capture",
-                        "last_seen": { "secs": 1, "nanos": 0 },
-                        "sessions": { "a.exe": { "volume": 0.5 } }
-                    }
-                },
-                "apps": {}
-            }
-        }"#;
-        let imported = parse_import(version_1).unwrap();
-        assert_eq!(imported.endpoints.len(), 2);
-        assert!(imported
-            .endpoints
-            .values()
-            .all(|profile| profile.flow == DataFlow::Render));
-        assert_eq!(
-            imported.endpoints["speakers"].sessions["music.exe"],
-            session(0.4, 12)
-        );
-
-        let backup = |schema: u32| {
-            format!(
-                r#"{{ "schema_version": {schema}, "endpoints": {{ "mic": {{ "flow": "capture",
-                    "sessions": {{ "a.exe": {{ "volume": 0.5 }} }} }} }} }}"#
-            )
-        };
-        let old = parse_import(&backup(2)).unwrap();
-        assert_eq!(old.endpoints["mic"].flow, DataFlow::Render);
-        let current = parse_import(&backup(3)).unwrap();
-        assert_eq!(current.endpoints["mic"].flow, DataFlow::Capture);
-        let unversioned = parse_import(
+    fn every_imported_device_is_a_playback_device() {
+        for document in [
             r#"{"endpoints":{"mic":{"flow":"capture","sessions":{"a.exe":{"volume":0.5}}}}}"#,
+            r#"{"schema_version":3,"endpoints":{"mic":{"flow":"capture","sessions":{"a.exe":{"volume":0.5}}}}}"#,
+            r#"{"schema_version":2,"endpoints":{"mic":{"flow":7,"sessions":{"a.exe":{"volume":0.5}}}}}"#,
+        ] {
+            let imported = parse_import(document).unwrap();
+            assert_eq!(
+                imported.endpoints["mic"].flow,
+                DataFlow::Render,
+                "{document}"
+            );
+        }
+
+        let backup = serde_json::to_string(&store_with_microphone()).unwrap();
+        assert!(backup.contains("capture_endpoints"));
+        let imported = parse_import(&backup).unwrap();
+        assert!(!imported.endpoints.contains_key("microphone"));
+        assert_eq!(imported.endpoints, sample_store().endpoints);
+    }
+
+    /// A store of a newer schema than this build knows is refused before a
+    /// Replace could take what little of it was understood for the whole.
+    #[test]
+    fn a_backup_of_a_newer_schema_is_refused() {
+        let newer = format!(
+            r#"{{"schema_version":{},"settings":{{"autostart":true}},"endpoints":{{"s":{{"levels":[0.5]}}}}}}"#,
+            SCHEMA_VERSION + 1
+        );
+        assert_eq!(
+            parse_import(&newer),
+            Err(ImportError::UnsupportedVersion(SCHEMA_VERSION + 1))
+        );
+        let wrapped = format!(r#"{{"format":"resonance-profiles","version":1,"store":{newer}}}"#);
+        assert_eq!(
+            parse_import(&wrapped),
+            Err(ImportError::UnsupportedVersion(SCHEMA_VERSION + 1))
+        );
+        let current =
+            format!(r#"{{"schema_version":{SCHEMA_VERSION},"settings":{{"autostart":true}}}}"#);
+        assert!(parse_import(&current).is_ok());
+    }
+
+    /// A Replace keeps the microphones remembered here, and no import puts
+    /// a level on one, even under the same id.
+    #[test]
+    fn an_import_never_puts_a_level_on_a_microphone() {
+        let current = store_with_microphone();
+        let imported = parse_import(
+            r#"{"endpoints":{"microphone":{"sessions":{"a.exe":{"volume":0.3}}},"speakers":{"sessions":{"b.exe":{"volume":0.6}}}}}"#,
         )
         .unwrap();
-        assert_eq!(unversioned.endpoints["mic"].flow, DataFlow::Capture);
-        let damaged =
-            parse_import(r#"{"endpoints":{"mic":{"flow":7,"sessions":{"a.exe":{"volume":0.5}}}}}"#)
-                .unwrap();
-        assert_eq!(damaged.endpoints["mic"].flow, DataFlow::Render);
-    }
-
-    /// A device new to this machine takes the file's flow; one it already
-    /// knows keeps its own, with the rest of its metadata.
-    #[test]
-    fn an_import_keeps_the_flow_of_known_devices() {
-        let imported = store_with_microphone();
-        let (merged, preview) = apply_import(&sample_store(), &imported, MergeMode::Merge, false);
-        assert_eq!(merged.endpoints["microphone"].flow, DataFlow::Capture);
-        assert_eq!(merged.endpoints["speakers"].flow, DataFlow::Render);
-        assert_eq!(preview.endpoints, 2);
-        assert_eq!(preview.new_entries, 1);
-
-        let (replaced, _) = apply_import(&sample_store(), &imported, MergeMode::Replace, false);
-        assert_eq!(replaced.endpoints["microphone"].flow, DataFlow::Capture);
-
-        // A microphone level never lands on the output of the same name.
-        assert_eq!(merged.endpoints["speakers"].sessions.len(), 1);
-        assert!(!merged.endpoints["speakers"]
-            .sessions
-            .contains_key("discord.exe"));
+        for mode in [MergeMode::Merge, MergeMode::Replace] {
+            let (result, preview) = apply_import(&current, &imported, mode, false);
+            let microphone = &result.endpoints["microphone"];
+            assert_eq!(microphone.flow, DataFlow::Capture, "{mode:?}");
+            assert!(microphone.sessions.is_empty(), "{mode:?}");
+            assert_eq!(preview.entries, 1, "{mode:?}");
+            assert!(result.endpoints["speakers"].sessions.contains_key("b.exe"));
+        }
     }
 
     #[test]
