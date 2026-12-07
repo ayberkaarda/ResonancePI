@@ -4,8 +4,8 @@ Kept current as the implementation progresses. See ADR-0001 (language),
 ADR-0002 (the undocumented `IPolicyConfig` API), ADR-0003 (UI framework),
 ADR-0004 (the overlay memory budget), ADR-0005 (the corner widget),
 ADR-0006 (per-app routing through the undocumented `AudioPolicyConfig`) and
-ADR-0007 (recording devices and how their levels are stored) for the
-reasoning behind the choices below.
+ADR-0007 (recording devices, and why their levels are never saved) for
+the reasoning behind the choices below.
 
 ## Problem
 
@@ -19,9 +19,9 @@ endpoint, and re-applies the right profile whenever the default endpoint
 changes or a new session appears — surfaced through a small always-on-top
 overlay, a tray icon, and configurable global keyboard shortcuts: one that
 shows the overlay, one that moves to the next output device, and one per
-device. Recording devices are handled the same way: each application's
-microphone level is kept per recording device, apart from its output
-levels (see "Recording devices" below).
+device. Recording devices are listed and can be made the default input,
+but their levels are not saved: Windows ties a capture session's level to
+the microphone's own (see "Recording devices" below).
 
 ## Component diagram
 
@@ -324,38 +324,52 @@ Escape closes the list of outputs, then the card, then the panel.
 The panel's title bar carries an Output/Input switch (the segmented control
 of the design system). On Input the device tabs, the device line and the
 application rows show the recording devices instead; each side keeps its
-own selected device.
+own selected device. See ADR-0007: for a shared-mode capture stream,
+Windows ties the session level to the endpoint level, so an application's
+microphone level is the microphone's level.
 
 - **Core.** The bootstrap lists the active capture endpoints beside the
   render ones and hooks the sessions of each with the same
   `IAudioSessionManager2` machinery; a recording device added or enabled
   later is hooked too. A capture list that cannot be read is logged and
   skipped, so playback is managed either way. `CoreStartup` carries the
-  capture endpoints and the capture default of each role.
+  capture endpoints and the capture default of each role. An expired
+  session is never hooked, and a session that expires or is disconnected
+  has its handle released at once (its sink posts `SessionEnded` to the
+  core thread), for playback and recording alike, so a recorder started and
+  closed over and over leaves nothing behind. `SessionInfo.state` carries
+  whether a session was playing when it was hooked.
 - **Reducer.** Recording devices are kept in the live view with their flow
-  and published apart (`capture_endpoints`, `capture_default`, the
-  multimedia role's default input). Their sessions are restored on creation
-  and recorded on change exactly like output sessions, under their own
-  endpoint. A new default input resyncs and restores its sessions without
-  starting a new switch generation, so nothing in flight for playback is
-  superseded. `SwitchEndpoint` takes a present recording device too and
-  sends the configured roles (`Settings.switch_roles`); `IPolicyConfig`
-  takes any endpoint id, and an id names one flow, so the same call makes a
-  microphone the default input.
-- **Storage.** Levels stay keyed by endpoint id and process. Windows never
-  gives a playback and a recording device the same id, even for one
-  headset, so an application's microphone level and its output level are
-  two entries that cannot overwrite each other. Each stored device records
-  its flow (`EndpointProfile.flow`, store schema 3) so a remembered device
-  that is not present can still be told apart; see ADR-0007.
-- **Rules.** The volume lock belongs to an entry and works on microphone
-  levels unchanged. Per-app output stays a playback rule: a session on a
-  recording device is never routed, a recording device is never a
-  preferred output, and an input row's rules card holds the lock alone.
+  and published apart (`capture_endpoints`, `capture_default` for the
+  multimedia role, `capture_role_defaults` for all three). Their sessions
+  are shown live; a level set from the panel is applied to the sessions it
+  names. Nothing is recorded, restored or locked on a recording device
+  (`record_entry` refuses one), and a new default input restores nothing
+  and starts no switch generation. `SwitchEndpoint` takes a present
+  recording device too and sends the configured roles
+  (`Settings.switch_roles`); `IPolicyConfig` takes any endpoint id, and an
+  id names one flow, so the same call makes a microphone the default input.
+- **Storage.** Each stored device records its flow (`EndpointProfile.flow`,
+  schema 3), so a remembered microphone is never offered for a device
+  shortcut. On disk recording devices sit under `capture_endpoints` and
+  playback devices under `endpoints`, so a release that does not know
+  recording devices drops them instead of reading them as outputs. A
+  remembered device whose stored flow disagrees with what the device
+  reports, and one learned from a default-input notification that arrived
+  before the device, takes the device's flow.
+- **Rules.** Per-app output and the volume lock stay playback rules: a
+  session on a recording device is never routed, a recording device is
+  never a preferred output, and an input row has no rules card.
 - **What stays on the outputs.** The corner widget, the tray, the device
   shortcuts and the "next device" shortcut read the playback list only.
-- An input row mutes with a microphone glyph; the empty state says
-  "Nothing recording from …" and a machine with no recording device says so.
+- The Input view carries a note above its rows ("One level for the whole
+  microphone"); an input row mutes with a microphone glyph and has no saved
+  mark; the empty state says "Nothing recording from …" and a machine with
+  no recording device says so.
+- **Default status.** With switching available, a device line says
+  "Default output" or "Default input" only when the device holds every
+  role a switch changes; a device that is the multimedia default while
+  calls go elsewhere still offers "Make default".
 
 ## Profiles: export, import and cleanup
 
@@ -377,14 +391,14 @@ only thing that applies it, so the store keeps one owner.
   compared as canonical paths, without regard to case), writes to a staging
   file of its own (a fresh, uniquely named file, created exclusively, so no
   existing file is ever truncated) and moves it into place. The document is
-  `{ "format": "resonance-profiles", "version": 2, "exported_at", "store" }`,
-  where `store` has the repository's own shape (endpoints with their flow
-  and locks, the application rules, and the settings unless they are left
-  out). Version 1 documents (written before recording devices) are still
-  read, every device in them as a playback device; so is a backup of a
-  store older than schema 3. A build that only knows version 1 refuses a
-  version 2 file as a newer format instead of taking its microphones for
-  outputs.
+  `{ "format": "resonance-profiles", "version": 1, "exported_at", "store" }`,
+  where `store` has the repository's own shape (the playback devices with
+  their locks, the application rules, and the settings unless they are
+  left out). Recording devices hold no levels and are not exported; every
+  device an import reads is a playback device. A backup of a store schema
+  newer than the build knows is refused as a newer format rather than half
+  read, so a Replace can never trade the saved levels for what little of it
+  was understood.
 - **Import.** A worker shows the Open dialog and reads the file through a
   reader capped at `MAX_DOCUMENT_BYTES` (8 MiB, shared with the export), so
   a file that grows while it is read cannot run away with memory; a
@@ -459,10 +473,16 @@ only thing that applies it, so the store keeps one owner.
   its first load every entry counts as seen now and the startup cleanup is
   skipped in that run (`StateManager::prune_at_startup`); a cleanup the
   user confirms later in the same run goes ahead. Schema version 3 adds
-  each device's flow; a store of version 2 or older only held playback
-  devices, so each of its devices is marked as one. Either upgrade is
-  written back at once at the current version, and the repository's usual
-  rotation leaves the old document in `.bak`.
+  each device's flow and the `capture_endpoints` key; a store of version 2
+  or older only held playback devices, so each of its devices is marked as
+  one. Either upgrade is written back at once at the current version, and
+  the repository's usual rotation leaves the old document in `.bak`.
+- **Resync and restore.** A switch queues a resync and then each restore.
+  The resync's reading of a session describes it before the restore lands,
+  so it is not recorded while that restore is in flight (`restoring`, set
+  when a saved level is sent and cleared by the session's next change);
+  otherwise it would replace the saved level with the very one being
+  undone.
 - **Last seen.** A saved row of an application that is not playing shows
   that time as a caption ("Seen 3 days ago") when it is known.
 

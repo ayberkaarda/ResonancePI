@@ -1,4 +1,4 @@
-# ADR-0007: Recording devices share the store, keyed by endpoint, tagged with their flow
+# ADR-0007: Recording devices are shown and switched, but their levels are never saved
 
 ## Status
 
@@ -7,58 +7,72 @@ Accepted.
 ## Context
 
 Resonance saved per-application levels for playback devices only; the
-reducer dropped recording devices outright. Supporting microphones means
-saving an application's capture level as well, and the plan asked for the
-store to be keyed by flow so that an application's microphone level can
-never overwrite its output level.
+reducer dropped recording devices outright. The plan for microphone support
+asked for the same per-application profile on recording devices: hook their
+sessions, save each application's microphone level apart from its output
+level, and restore it.
 
-The store keeps one `EndpointProfile` per endpoint id, each with one
-`SessionEntry` per process. Two shapes were considered:
+For a playback session that works because the session's level
+(`ISimpleAudioVolume`) is its own: Windows multiplies it with the device's
+level. For a recording session it does not. Microsoft's documentation of
+`IAudioEndpointVolume` says:
 
-1. A second map beside `endpoints` for recording devices
-   (`capture_endpoints: HashMap<EndpointId, EndpointProfile>`), with every
-   lookup choosing the map by flow.
-2. One map, keyed by endpoint id as before, with each profile recording
-   its flow.
+> For a shared-mode capture stream, the per-session volume controls that
+> the ISimpleAudioVolume and IChannelAudioVolume interfaces implement are
+> tied directly to the endpoint volume control implemented by the
+> IAudioEndpointVolume interface. Changing the per-session volume control
+> through the methods in the ISimpleAudioVolume and IChannelAudioVolume
+> interfaces changes the setting of the IAudioEndpointVolume interface's
+> volume control, and the reverse is also true.
 
-Windows gives each endpoint an id that names one flow: the playback and the
-recording side of one headset are two endpoints with two ids
-(`{0.0.0.…}.{…}` for render, `{0.0.1.…}.{…}` for capture). The key the
-reducer already uses, endpoint id then process, therefore never puts a
-microphone level and an output level in one slot.
+(<https://learn.microsoft.com/en-us/windows/win32/api/endpointvolume/nn-endpointvolume-iaudioendpointvolume>)
+
+So "Discord's microphone level" is the microphone's level. Restoring a
+saved 20% for Discord as it starts would drop OBS, recording from the same
+microphone, to 20% as well; a lock on it would fight every other
+application's level. Well-known open-source mixers draw the same line:
+EarTrumpet offers per-application levels for playback devices only, and
+its users ask for a default-microphone switch rather than per-application
+microphone levels
+(<https://github.com/File-New-Project/EarTrumpet/discussions/650>).
 
 ## Decision
 
-Keep one map keyed by endpoint id, and record the flow on each profile
-(`EndpointProfile.flow`, `"render"` or `"capture"`). Bump the store schema
-to 3; a store of schema 2 or older only ever held playback devices and is
-read with every device marked as one, then written back.
-
-The flow is needed for what the id alone cannot answer once the device is
-gone: which remembered devices may be offered for a device shortcut
-(playback only), and which list an exported device belongs to.
-
-The export format moves to version 2, which carries the flow. Version 1
-files are still read, as playback devices. A build that knows only version
-1 refuses a version 2 file as a newer format rather than reading its
-microphones as outputs.
-
-The live view keeps the two flows apart where it matters to consumers: the
-snapshot publishes recording devices in their own list
-(`capture_endpoints`, `capture_default`), so the widget, the tray, the
-cycle and the device shortcuts, which only ever deal with playback, keep
-reading the list they always read.
+- **Recording devices are listed, and can be made the default input**, with
+  the same roles as an output (`IPolicyConfig` takes any endpoint id).
+- **Their sessions are shown** under the panel's Input switch, with each
+  application's level and mute. **A level is only ever changed by hand**,
+  and the view says what it does: "One level for the whole microphone.
+  Windows sets the microphone itself, so these levels move together and are
+  not saved."
+- **Nothing is saved, restored or locked for a recording device.** The
+  reducer never records an entry on one (`record_entry` refuses it), never
+  restores on a session or a new default input, and an input row has no
+  saved mark, rules or lock. Entries found on a recording device in a
+  document are dropped on load and on import.
+- **Storage.** The store stays one map keyed by endpoint id, each device
+  tagged with its flow, so the reducer can still tell a remembered
+  microphone from an output. On disk the playback devices stay under
+  `endpoints`, where every release reads them, and the recording devices go
+  under a key of their own, `capture_endpoints` (schema 3). A release that
+  does not know recording devices ignores that key and drops it on its next
+  save, so it can never read a microphone as an output; re-upgraded, the
+  microphone is remembered again the next time it is seen, from the flow
+  the device itself reports. A remembered device whose stored flow
+  disagrees with the device takes the device's word.
+- **Exports stay version 1** and carry the playback devices only: there is
+  nothing of a recording device to carry, and the previous release reads
+  the files this one writes. A backup of a newer schema than the build
+  knows is refused rather than half read.
 
 ## Consequences
 
-- Every lookup, restore, lock and cleanup path works for recording devices
-  without a second code path; the volume lock applies to microphone levels
-  as it does to output levels.
-- A hand-edited or damaged flow value reads as playback, the same lenient
-  rule every other stored field follows.
-- Per-app routing stays a playback rule: a recording session is never
-  routed and a recording device is never a preferred output. Choosing an
-  application's default microphone would need the capture side of the
-  private `AudioPolicyConfig` interface (ADR-0006) and is left out.
-- Older builds cannot import a version 2 export. Export with this build,
-  import with this build or later.
+- An application's output level is saved and restored exactly as before;
+  its microphone level never interferes with it or with another
+  application's.
+- What the brief called "per-app microphone levels" is a manual,
+  unsaved control. If a later Windows release makes capture session levels
+  independent, this decision can be revisited: the hooks and the live view
+  are in place, and only `record_entry`'s refusal and the panel's wording
+  would change.
+- Per-app routing stays a playback rule, as before.
