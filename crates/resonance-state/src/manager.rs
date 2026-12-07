@@ -32,8 +32,8 @@ use crate::repository::{ProfileRepository, RepoError};
 use crate::store::{EndpointProfile, ProfileStore, SessionEntry, Settings};
 use resonance_core::messages::{
     AudioEvent, CoreCommand, DataFlow, EndpointId, EndpointState, EndpointView, HotkeyConfig,
-    ProcessKey, Role, SavedEntryView, SessionInstanceId, SessionState, SessionView, ShortcutAction,
-    Snapshot, UiCommand,
+    ProcessKey, Role, RoleDefaults, SavedEntryView, SessionInstanceId, SessionState, SessionView,
+    ShortcutAction, Snapshot, UiCommand,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -98,6 +98,10 @@ pub struct StateManager {
     store: ProfileStore,
     /// Current default render endpoint. Not persisted (see module docs).
     default_endpoint: Option<EndpointId>,
+    /// The default render endpoint per role, as Windows last reported it.
+    /// Only multimedia drives restores; all three tell whether a switch to a
+    /// device still has something to do.
+    role_defaults: RoleDefaults,
     /// Live, non-persisted view feeding [`Snapshot`].
     live_endpoints: HashMap<EndpointId, EndpointView>,
     live_sessions: HashMap<SessionInstanceId, SessionView>,
@@ -152,6 +156,7 @@ impl StateManager {
         Self {
             store,
             default_endpoint: None,
+            role_defaults: RoleDefaults::default(),
             live_endpoints: HashMap::new(),
             live_sessions: HashMap::new(),
             revision: 0,
@@ -281,6 +286,9 @@ impl StateManager {
                     id: id.clone(),
                     friendly_name: self.known_friendly_name(id),
                     state: EndpointState::NotPresent,
+                    // Profiles and shortcuts are only ever kept for playback
+                    // devices.
+                    flow: DataFlow::Render,
                 }),
         );
         known_endpoints.sort_by(|a, b| a.friendly_name.cmp(&b.friendly_name).then(a.id.cmp(&b.id)));
@@ -289,6 +297,8 @@ impl StateManager {
             endpoints: endpoints.into(),
             known_endpoints: known_endpoints.into(),
             default_endpoint: self.default_endpoint.clone(),
+            role_defaults: self.role_defaults.clone(),
+            switch_roles: self.store.settings.switch_roles,
             live_sessions: live_sessions.into(),
             saved: saved.into(),
             switching_available: self.switching_available,
@@ -305,11 +315,22 @@ impl StateManager {
             AudioEvent::DefaultEndpointChanged { flow, role, id } => {
                 self.on_default_endpoint_changed(flow, role, id)
             }
-            AudioEvent::EndpointStateChanged { id, state } => {
+            // Recording devices are out of scope: never listed, never
+            // switched to.
+            AudioEvent::EndpointStateChanged { id, flow, .. }
+            | AudioEvent::EndpointAdded { id, flow, .. }
+                if flow != DataFlow::Render =>
+            {
+                self.on_endpoint_removed(&id);
+                Vec::new()
+            }
+            AudioEvent::EndpointStateChanged { id, state, .. } => {
                 self.on_endpoint_state_changed(id, state);
                 Vec::new()
             }
-            AudioEvent::EndpointAdded { id, friendly_name } => {
+            AudioEvent::EndpointAdded {
+                id, friendly_name, ..
+            } => {
                 self.on_endpoint_added(id, friendly_name);
                 Vec::new()
             }
@@ -377,7 +398,13 @@ impl StateManager {
         role: Role,
         id: Option<EndpointId>,
     ) -> Vec<Dispatch> {
-        if flow != DataFlow::Render || role != Role::Multimedia {
+        if flow != DataFlow::Render {
+            return Vec::new();
+        }
+        if self.role_defaults.set(role, id.clone()) {
+            self.revision += 1;
+        }
+        if role != Role::Multimedia {
             return Vec::new();
         }
         if self.default_endpoint.as_deref() == id.as_deref() {
@@ -491,6 +518,7 @@ impl StateManager {
                 id,
                 friendly_name,
                 state: EndpointState::Active,
+                flow: DataFlow::Render,
             },
         );
         self.revision += 1;
@@ -520,6 +548,7 @@ impl StateManager {
                         id,
                         friendly_name,
                         state,
+                        flow: DataFlow::Render,
                     },
                 );
             }
@@ -898,6 +927,7 @@ mod tests {
         AudioEvent::EndpointAdded {
             id: id(endpoint),
             friendly_name: Arc::from(friendly_name),
+            flow: DataFlow::Render,
         }
     }
 
@@ -1676,6 +1706,61 @@ mod tests {
         assert!(m.is_dirty());
     }
 
+    /// A microphone plugged in while running reaches the reducer as an
+    /// endpoint too; it must never become a tab or a switch target.
+    #[test]
+    fn recording_devices_are_never_listed() {
+        let mut m = manager();
+        m.handle_audio_event(endpoint_added(SPEAKERS, "Speakers"));
+        m.handle_audio_event(AudioEvent::EndpointAdded {
+            id: id("{mic}"),
+            friendly_name: Arc::from("Microphone"),
+            flow: DataFlow::Capture,
+        });
+        m.handle_audio_event(AudioEvent::EndpointStateChanged {
+            id: id("{mic2}"),
+            state: EndpointState::Active,
+            flow: DataFlow::Capture,
+        });
+
+        let snapshot = m.snapshot();
+        let names: Vec<&str> = snapshot
+            .endpoints
+            .iter()
+            .map(|endpoint| &*endpoint.friendly_name)
+            .collect();
+        assert_eq!(names, ["Speakers"]);
+        assert_eq!(snapshot.known_endpoints.len(), 1);
+    }
+
+    #[test]
+    fn every_role_default_is_tracked_but_only_multimedia_restores() {
+        let mut m = manager();
+        m.handle_audio_event(endpoint_added(SPEAKERS, "Speakers"));
+        let out = m.handle_audio_event(AudioEvent::DefaultEndpointChanged {
+            flow: DataFlow::Render,
+            role: Role::Communications,
+            id: Some(id(HEADPHONES)),
+        });
+        assert!(out.is_empty(), "communications alone restores nothing");
+        m.handle_audio_event(default_changed(Some(SPEAKERS)));
+        m.handle_audio_event(AudioEvent::DefaultEndpointChanged {
+            flow: DataFlow::Capture,
+            role: Role::Console,
+            id: Some(id("{mic}")),
+        });
+
+        let snapshot = m.snapshot();
+        assert_eq!(snapshot.role_defaults.communications, Some(id(HEADPHONES)));
+        assert_eq!(snapshot.role_defaults.multimedia, Some(id(SPEAKERS)));
+        assert_eq!(snapshot.role_defaults.console, None, "capture is ignored");
+        assert_eq!(
+            snapshot.switch_roles,
+            resonance_core::messages::RoleSet::all()
+        );
+        assert!(!snapshot.roles_on(&id(SPEAKERS)));
+    }
+
     #[test]
     fn endpoint_lifecycle_updates_the_live_view() {
         let mut m = manager();
@@ -1692,6 +1777,7 @@ mod tests {
         m.handle_audio_event(AudioEvent::EndpointStateChanged {
             id: id(HEADPHONES),
             state: EndpointState::Unplugged,
+            flow: DataFlow::Render,
         });
         assert_eq!(m.snapshot().endpoints[0].state, EndpointState::Unplugged);
 
