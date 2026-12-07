@@ -7,9 +7,11 @@
 //!
 //! # Shape of the thing
 //!
-//! One fixed-size pane with four views. The apps view carries a title bar, a
-//! row of device tabs, a line naming the selected device and whether it is
-//! the Windows default, one row per application playing on it, and a footer.
+//! One fixed-size pane with four views. The apps view carries a title bar
+//! with an Output/Input switch, a row of device tabs for the chosen flow, a
+//! line naming the selected device and whether it is the Windows default,
+//! one row per application playing on it (or recording from it), and a
+//! footer.
 //! The settings view replaces it behind a back arrow rather than stacking
 //! under the list, and the appearance view (theme presets, accent, light or
 //! dark), the shortcuts view (the panel's shortcut, "next device", and one
@@ -32,8 +34,9 @@ use egui::{
     ViewportCommand, WidgetInfo, WidgetType,
 };
 use resonance_core::messages::{
-    EndpointId, EndpointState, EndpointView, HotkeyConfig, ImportMode, ProcessKey, SavedEntryView,
-    SessionInstanceId, SessionState, SessionView, ShortcutAction, Snapshot, ThemeMode, UiCommand,
+    DataFlow, EndpointId, EndpointState, EndpointView, HotkeyConfig, ImportMode, ProcessKey,
+    SavedEntryView, SessionInstanceId, SessionState, SessionView, ShortcutAction, Snapshot,
+    ThemeMode, UiCommand,
 };
 
 use crate::app_icon::IconLoader;
@@ -145,7 +148,15 @@ pub(crate) struct OverlayState {
     /// Settings shared with the tray icon and the corner widget.
     shared: Arc<SharedSettings>,
     snapshot: Option<Snapshot>,
+    /// Whether the apps view lists the playback devices or the recording
+    /// ones.
+    flow: DataFlow,
+    /// The playback device whose sessions are listed while the flow is
+    /// `Render`.
     selected_endpoint: Option<EndpointId>,
+    /// The recording device whose sessions are listed while the flow is
+    /// `Capture`.
+    selected_input: Option<EndpointId>,
     opacity: f32,
     opaque_mode: bool,
     view: View,
@@ -195,7 +206,9 @@ impl OverlayState {
             hotkey,
             shared,
             snapshot: None,
+            flow: DataFlow::Render,
             selected_endpoint: None,
+            selected_input: None,
             opacity: DEFAULT_OPACITY,
             opaque_mode: false,
             view: View::Apps,
@@ -342,22 +355,46 @@ impl OverlayState {
     }
 
     /// The endpoint whose sessions are listed, resolved against the current
-    /// snapshot: an explicit selection while that endpoint still exists, else
-    /// the system default, else the first endpoint.
+    /// snapshot for the flow on show: an explicit selection while that
+    /// endpoint still exists, else the system default, else the first
+    /// endpoint.
     fn resolved_selection(&self, snapshot: &Snapshot) -> Option<EndpointId> {
-        if let Some(selected) = &self.selected_endpoint {
-            if snapshot.endpoints.iter().any(|e| &e.id == selected) {
+        let devices = snapshot.devices(self.flow);
+        let selected = match self.flow {
+            DataFlow::Render => &self.selected_endpoint,
+            DataFlow::Capture => &self.selected_input,
+        };
+        if let Some(selected) = selected {
+            if devices.iter().any(|e| &e.id == selected) {
                 return Some(selected.clone());
             }
         }
 
-        if let Some(default) = &snapshot.default_endpoint {
-            if snapshot.endpoints.iter().any(|e| &e.id == default) {
+        if let Some(default) = snapshot.default_for(self.flow) {
+            if devices.iter().any(|e| &e.id == default) {
                 return Some(default.clone());
             }
         }
 
-        snapshot.endpoints.first().map(|e| e.id.clone())
+        devices.first().map(|e| e.id.clone())
+    }
+
+    /// Lists `id`'s sessions: a device of the flow on show.
+    fn select(&mut self, id: EndpointId) {
+        match self.flow {
+            DataFlow::Render => self.selected_endpoint = Some(id),
+            DataFlow::Capture => self.selected_input = Some(id),
+        }
+    }
+
+    /// Shows the outputs or the inputs. Each keeps its own selected device;
+    /// a rules card open on the other side is closed, since its row is gone.
+    fn set_flow(&mut self, flow: DataFlow) {
+        if self.flow != flow {
+            self.flow = flow;
+            self.rules_open = None;
+            self.output_list_open = false;
+        }
     }
 
     /// Starts listening for a combination for `action`.
@@ -1087,6 +1124,32 @@ fn paint_speaker(painter: &Painter, rect: Rect, color: Color32, muted: bool) {
     }
 }
 
+/// A microphone on its stand; struck through when muted.
+fn paint_mic(painter: &Painter, rect: Rect, color: Color32, muted: bool) {
+    let scale = rect.width() / 20.0;
+    let stroke = grid_stroke(rect, 1.5, color);
+    painter.rect_stroke(
+        Rect::from_min_max(grid(rect, 7.5, 2.5), grid(rect, 12.5, 11.5)),
+        CornerRadius::same((2.5 * scale).round() as u8),
+        stroke,
+        StrokeKind::Middle,
+    );
+    painter.add(Shape::line(
+        arc(
+            grid(rect, 10.0, 9.0),
+            4.8 * scale,
+            0.0,
+            std::f32::consts::PI,
+        ),
+        stroke,
+    ));
+    painter.line_segment([grid(rect, 10.0, 13.8), grid(rect, 10.0, 17.0)], stroke);
+    painter.line_segment([grid(rect, 7.0, 17.0), grid(rect, 13.0, 17.0)], stroke);
+    if muted {
+        painter.line_segment([grid(rect, 3.5, 3.0), grid(rect, 16.5, 17.0)], stroke);
+    }
+}
+
 fn paint_trash(painter: &Painter, rect: Rect, color: Color32) {
     let stroke = grid_stroke(rect, 1.5, color);
     painter.line_segment([grid(rect, 4.5, 6.0), grid(rect, 15.5, 6.0)], stroke);
@@ -1440,6 +1503,26 @@ fn draw_apps_title(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, bar
     if icon_button(ui, palette, gear, "settings", "Settings", paint_gear).clicked() {
         state.view = View::Settings;
     }
+
+    // Which devices the view lists: the outputs or the inputs.
+    let flows = [
+        ("Output", state.flow == DataFlow::Render),
+        ("Input", state.flow == DataFlow::Capture),
+    ];
+    let picked = segmented(
+        ui,
+        palette,
+        gear.left() - 6.0,
+        bar.center().y,
+        "flow",
+        &flows,
+        true,
+    );
+    match picked {
+        Some(0) => state.set_flow(DataFlow::Render),
+        Some(_) => state.set_flow(DataFlow::Capture),
+        None => {}
+    }
 }
 
 /// A title bar with a back arrow: the settings view's, which returns to the
@@ -1519,15 +1602,20 @@ fn draw_apps_view(
         return;
     };
 
-    if snapshot.endpoints.is_empty() {
-        draw_message(
-            ui,
-            palette,
-            panel,
-            bar.bottom(),
-            "No playback devices",
-            "Connect speakers or headphones and they appear here.",
-        );
+    let flow = state.flow;
+    let devices = snapshot.devices(flow);
+    if devices.is_empty() {
+        let (title, body) = match flow {
+            DataFlow::Render => (
+                "No playback devices",
+                "Connect speakers or headphones and they appear here.",
+            ),
+            DataFlow::Capture => (
+                "No recording devices",
+                "Connect a microphone and it appears here.",
+            ),
+        };
+        draw_message(ui, palette, panel, bar.bottom(), title, body);
         return;
     }
 
@@ -1539,15 +1627,10 @@ fn draw_apps_view(
     let Some(selected) = state.resolved_selection(&snapshot) else {
         return;
     };
-    let Some(endpoint) = snapshot
-        .endpoints
-        .iter()
-        .find(|e| e.id == selected)
-        .cloned()
-    else {
+    let Some(endpoint) = devices.iter().find(|e| e.id == selected).cloned() else {
         return;
     };
-    let label = tab_label(&endpoint, &snapshot.endpoints);
+    let label = tab_label(&endpoint, devices);
 
     draw_device_tabs(ui, state, palette, &snapshot, &selected, panel, y);
     y += metrics::DEVICE_TAB;
@@ -1682,16 +1765,12 @@ fn draw_device_tabs(
 
     let left = panel.left() + 10.0;
     let available = panel.width() - 20.0;
-    let is_default =
-        |endpoint: &EndpointView| snapshot.default_endpoint.as_ref() == Some(&endpoint.id);
+    let flow = state.flow;
+    let devices = snapshot.devices(flow);
+    let is_default = |endpoint: &EndpointView| snapshot.default_for(flow) == Some(&endpoint.id);
 
-    let labels: Vec<String> = snapshot
-        .endpoints
-        .iter()
-        .map(|e| tab_label(e, &snapshot.endpoints))
-        .collect();
-    let widths: Vec<f32> = snapshot
-        .endpoints
+    let labels: Vec<String> = devices.iter().map(|e| tab_label(e, devices)).collect();
+    let widths: Vec<f32> = devices
         .iter()
         .zip(&labels)
         .map(|(endpoint, label)| {
@@ -1720,12 +1799,12 @@ fn draw_device_tabs(
         );
         text.size().x + 16.0
     };
-    let selected_index = snapshot.endpoints.iter().position(|e| &e.id == selected);
+    let selected_index = devices.iter().position(|e| &e.id == selected);
     let shown = visible_tabs(&widths, selected_index, available, GAP, overflow_width(9));
 
     let mut x = left;
     for &index in &shown {
-        let endpoint = &snapshot.endpoints[index];
+        let endpoint = &devices[index];
         let is_selected = &endpoint.id == selected;
         let rect = Rect::from_min_size(pos2(x, top), vec2(widths[index], metrics::DEVICE_TAB));
         x = rect.right() + GAP;
@@ -1784,13 +1863,11 @@ fn draw_device_tabs(
             endpoint.friendly_name.to_string()
         };
         if response.on_hover_text(hint).clicked() {
-            state.selected_endpoint = Some(endpoint.id.clone());
+            state.select(endpoint.id.clone());
         }
     }
 
-    let hidden: Vec<usize> = (0..snapshot.endpoints.len())
-        .filter(|i| !shown.contains(i))
-        .collect();
+    let hidden: Vec<usize> = (0..devices.len()).filter(|i| !shown.contains(i)).collect();
     if hidden.is_empty() {
         return;
     }
@@ -1820,7 +1897,7 @@ fn draw_device_tabs(
             .max_height(220.0)
             .show(ui, |ui| {
                 for index in hidden {
-                    let endpoint = &snapshot.endpoints[index];
+                    let endpoint = &devices[index];
                     let text = if is_default(endpoint) {
                         format!("{} (default)", endpoint.friendly_name)
                     } else {
@@ -1830,7 +1907,7 @@ fn draw_device_tabs(
                         egui::Button::new(egui::RichText::new(text).size(metrics::TYPE_LABEL))
                             .frame(false);
                     if ui.add(button).clicked() {
-                        state.selected_endpoint = Some(endpoint.id.clone());
+                        state.select(endpoint.id.clone());
                     }
                 }
             });
@@ -1847,15 +1924,16 @@ fn draw_device_line(
     endpoint: &EndpointView,
     rect: Rect,
 ) {
-    let is_default = snapshot.default_endpoint.as_ref() == Some(&endpoint.id);
+    let flow = state.flow;
+    let is_default = snapshot.default_for(flow) == Some(&endpoint.id);
     let y = rect.center().y;
 
     let mut right = rect.right() - 14.0;
     if is_default {
-        let status = if snapshot.switching_available {
-            "Default output"
-        } else {
-            "Default, set in Windows"
+        let status = match (snapshot.switching_available, flow) {
+            (false, _) => "Default, set in Windows",
+            (true, DataFlow::Render) => "Default output",
+            (true, DataFlow::Capture) => "Default input",
         };
         let text = line(
             ui,
@@ -1874,7 +1952,7 @@ fn draw_device_line(
             120.0,
         );
         right = draw_right(ui.painter(), text, right, y).left() - 8.0;
-    } else if snapshot.switching_available && endpoint.can_play() {
+    } else if snapshot.switching_available && endpoint.is_active_for(flow) {
         let text = line(
             ui,
             "Make default",
@@ -1897,10 +1975,11 @@ fn draw_device_line(
         ui.painter().rect_filled(button, control_radius(), fill);
         draw_centered(ui.painter(), text, button.center());
         focus_ring(ui, palette, &response, control_radius());
-        if response
-            .on_hover_text("Make this the default playback device")
-            .clicked()
-        {
+        let hint = match flow {
+            DataFlow::Render => "Make this the default playback device",
+            DataFlow::Capture => "Make this the default recording device",
+        };
+        if response.on_hover_text(hint).clicked() {
             state.send(UiCommand::SwitchEndpoint(endpoint.id.clone()));
         }
         right = button.left() - 8.0;
@@ -1969,6 +2048,7 @@ fn draw_session_list(
                     let row = RowContext {
                         snapshot: rows.snapshot,
                         endpoint: rows.endpoint,
+                        flow: state.flow,
                     };
                     draw_session_row(ui, state, icons, palette, &row, session, saved);
                 }
@@ -1977,9 +2057,13 @@ fn draw_session_list(
                     ui.add_space(6.0);
                     let (rect, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+                    let heading = match state.flow {
+                        DataFlow::Render => "Saved, not playing",
+                        DataFlow::Capture => "Saved, not recording",
+                    };
                     let heading = line(
                         ui,
-                        "Saved, not playing",
+                        heading,
                         metrics::TYPE_CAPTION,
                         palette.ink_secondary,
                         rect.width() - 20.0,
@@ -2065,6 +2149,9 @@ fn paint_app_icon(
 struct RowContext<'a> {
     snapshot: &'a Snapshot,
     endpoint: &'a EndpointId,
+    /// Whether the row plays or records: a recording row has no output to
+    /// choose.
+    flow: DataFlow,
 }
 
 /// One application: icon, name, saved mark, lock and output, level, forget,
@@ -2086,7 +2173,7 @@ fn draw_session_row(
     let row_key = RulesRow::Session(session.instance.clone());
     let rules_open = has_rules && state.rules_are_open(&row_key);
     let card_height = if rules_open {
-        rules_card_height(row.snapshot, state.output_list_open) + RULES_CARD_GAP
+        rules_card_height(row.snapshot, state.output_list_open, row.flow) + RULES_CARD_GAP
     } else {
         0.0
     };
@@ -2112,9 +2199,10 @@ fn draw_session_row(
     let id = ("session", session.instance.as_ref());
     let name = display_name(&session.process);
     let locked = has_rules && row.snapshot.is_locked(endpoint, &session.process);
-    let route = row
-        .snapshot
-        .route_for(&session.process)
+    // Where the application plays is said on its playback rows only.
+    let route = (row.flow == DataFlow::Render)
+        .then(|| row.snapshot.route_for(&session.process))
+        .flatten()
         .and_then(|target| row.snapshot.endpoints.iter().find(|e| &e.id == target))
         .map(|target| tab_label(target, &row.snapshot.endpoints));
     let line_y = rect.top() + 8.0 + 12.0;
@@ -2144,7 +2232,16 @@ fn draw_session_row(
     };
     let mute_rect = button(rect.right() - 6.0);
     let mut right = mute_rect.left() - metrics::SPACE_ICON_GAP;
-    if mute_button(ui, palette, mute_rect, (id, "mute"), session.muted).clicked() {
+    if mute_button(
+        ui,
+        palette,
+        mute_rect,
+        (id, "mute"),
+        session.muted,
+        row.flow,
+    )
+    .clicked()
+    {
         state.send(UiCommand::SetSessionMute {
             endpoint: endpoint.clone(),
             process: session.process.clone(),
@@ -2235,10 +2332,11 @@ fn draw_session_row(
         }
     }
 
-    let mark_text = match mark {
-        SavedMark::Saved => "Saved for this device",
-        SavedMark::Unsaved => "Playing, not saved yet",
-        SavedMark::NoStableName => "No stable name, this run only",
+    let mark_text = match (mark, row.flow) {
+        (SavedMark::Saved, _) => "Saved for this device",
+        (SavedMark::Unsaved, DataFlow::Render) => "Playing, not saved yet",
+        (SavedMark::Unsaved, DataFlow::Capture) => "Recording, not saved yet",
+        (SavedMark::NoStableName, _) => "No stable name, this run only",
     };
     ui.interact(
         square(mark_center, 12.0),
@@ -2247,8 +2345,12 @@ fn draw_session_row(
     )
     .on_hover_text(mark_text);
     if session.state != SessionState::Active {
+        let idle = match row.flow {
+            DataFlow::Render => "This session is not currently playing",
+            DataFlow::Capture => "This session is not currently recording",
+        };
         ui.interact(name_rect, ui.id().with((id, "name")), Sense::hover())
-            .on_hover_text("This session is not currently playing");
+            .on_hover_text(idle);
     }
 
     // Slider.
@@ -2288,6 +2390,7 @@ fn draw_session_row(
             endpoint,
             process: &session.process,
             locked,
+            flow: row.flow,
             salt: ui.id().with(("rules", &row_key)),
         };
         draw_rules_card(ui, state, palette, &rules, card);
@@ -2326,8 +2429,12 @@ fn output_choices(snapshot: &Snapshot) -> Vec<(EndpointId, String)> {
 }
 
 /// Height of the open rules card: the lock line and the output line, the
-/// note when outputs cannot be chosen, or the list when it is open.
-fn rules_card_height(snapshot: &Snapshot, list_open: bool) -> f32 {
+/// note when outputs cannot be chosen, or the list when it is open. A
+/// recording row's card has the lock line alone.
+fn rules_card_height(snapshot: &Snapshot, list_open: bool, flow: DataFlow) -> f32 {
+    if flow == DataFlow::Capture {
+        return RULES_LINE;
+    }
     let lines = 2.0 * RULES_LINE + 1.0;
     let extra = if !snapshot.routing_available {
         RULES_NOTE + 4.0
@@ -2345,12 +2452,16 @@ struct RulesCard<'a> {
     endpoint: &'a EndpointId,
     process: &'a ProcessKey,
     locked: bool,
+    /// A recording row's card holds the lock only: an application's output
+    /// is chosen on its playback rows.
+    flow: DataFlow,
     /// Unique to the row, so two cards never share a control's id.
     salt: egui::Id,
 }
 
-/// The rules of one application on one device: "Lock volume", and "Play on"
-/// with the device it plays on, opening a list of the present outputs.
+/// The rules of one application on one device: "Lock volume", and on a
+/// playback row "Play on" with the device it plays on, opening a list of the
+/// present outputs.
 fn draw_rules_card(
     ui: &mut Ui,
     state: &mut OverlayState,
@@ -2403,6 +2514,9 @@ fn draw_rules_card(
             process: rules.process.clone(),
             locked: !rules.locked,
         });
+    }
+    if rules.flow == DataFlow::Capture {
+        return;
     }
     let rule_y = card.top() + RULES_LINE + 0.5;
     hline(ui.painter(), palette, left, card.right() - 10.0, rule_y);
@@ -2665,6 +2779,7 @@ fn mute_button(
     rect: Rect,
     id: impl std::hash::Hash + std::fmt::Debug,
     muted: bool,
+    flow: DataFlow,
 ) -> Response {
     let label = if muted { "Unmute" } else { "Mute" };
     let response = ui.interact(rect, ui.id().with(id), Sense::click());
@@ -2688,7 +2803,11 @@ fn mute_button(
     } else {
         palette.ink_secondary
     };
-    paint_speaker(ui.painter(), square(rect.center(), 14.0), ink, muted);
+    let glyph = square(rect.center(), 14.0);
+    match flow {
+        DataFlow::Render => paint_speaker(ui.painter(), glyph, ink, muted),
+        DataFlow::Capture => paint_mic(ui.painter(), glyph, ink, muted),
+    }
     focus_ring(ui, palette, &response, control_radius());
     response.on_hover_text(label)
 }
@@ -2754,9 +2873,19 @@ fn draw_empty_state(
         palette.ink_disabled,
     );
 
+    let (title, caption) = match state.flow {
+        DataFlow::Render => (
+            format!("Nothing playing on {device}"),
+            "Apps show up here as soon as they make a sound.",
+        ),
+        DataFlow::Capture => (
+            format!("Nothing recording from {device}"),
+            "Apps show up here as soon as they start recording.",
+        ),
+    };
     let title = line(
         ui,
-        &format!("Nothing playing on {device}"),
+        &title,
         metrics::TYPE_TITLE,
         palette.ink_primary,
         list.width() - 20.0,
@@ -2769,7 +2898,7 @@ fn draw_empty_state(
     );
     let caption = paragraph(
         ui,
-        "Apps show up here as soon as they make a sound.",
+        caption,
         metrics::TYPE_LABEL,
         palette.ink_secondary,
         list.width() - 28.0,
@@ -2835,7 +2964,7 @@ fn draw_saved_row(
     };
     let rules_open = state.rules_are_open(&row_key);
     let card_height = if rules_open {
-        rules_card_height(snapshot, state.output_list_open) + RULES_CARD_GAP
+        rules_card_height(snapshot, state.output_list_open, state.flow) + RULES_CARD_GAP
     } else {
         0.0
     };
@@ -2934,6 +3063,7 @@ fn draw_saved_row(
             endpoint: &entry.endpoint,
             process: &entry.process,
             locked: entry.locked,
+            flow: state.flow,
             salt: ui.id().with(("rules", &row_key)),
         };
         draw_rules_card(ui, state, palette, &rules, card);
@@ -6336,6 +6466,51 @@ mod tests {
         snap
     }
 
+    /// `rules_snapshot` with two microphones beside the outputs: Discord
+    /// and OBS recording from the first, the default input, OBS saved and
+    /// locked there, and Zoom saved but not recording.
+    fn input_snapshot() -> Snapshot {
+        let mut snap = rules_snapshot(true);
+        let microphone = |id: &str, name: &str| EndpointView {
+            flow: Some(DataFlow::Capture),
+            ..endpoint(id, name)
+        };
+        snap.capture_endpoints = Arc::from(vec![
+            microphone("m1", "Microphone (Realtek(R) Audio)"),
+            microphone("m2", "Headset Microphone (WH-1000XM4)"),
+        ]);
+        snap.capture_default = Some(Arc::from("m1"));
+        let mut sessions = snap.live_sessions.to_vec();
+        sessions.extend([
+            SessionView {
+                volume: 0.7,
+                pid: 200,
+                ..session("i1", "discord.exe", "m1")
+            },
+            SessionView {
+                volume: 0.55,
+                pid: 500,
+                ..session("i2", "obs64.exe", "m1")
+            },
+        ]);
+        snap.live_sessions = sessions.into();
+        let mut saved = snap.saved.to_vec();
+        let entry = |process: &str, volume: f32, locked: bool| SavedEntryView {
+            endpoint: Arc::from("m1"),
+            process: Arc::from(process),
+            volume,
+            muted: false,
+            locked,
+            seen_at: None,
+        };
+        saved.extend([
+            entry("obs64.exe", 0.55, true),
+            entry("zoom.exe", 0.9, false),
+        ]);
+        snap.saved = saved.into();
+        snap
+    }
+
     fn rules_state(routing: bool) -> (OverlayState, crossbeam_channel::Receiver<UiCommand>) {
         let (mut s, rx) = state_with_channel();
         s.set_snapshot(rules_snapshot(routing));
@@ -6349,6 +6524,116 @@ mod tests {
                 .iter()
                 .any(|label| label.starts_with(prefix))
         })
+    }
+
+    /// The switch in the title bar is reached by Tab like any control, and
+    /// moves the device tabs, the device line and the rows to the inputs;
+    /// each side keeps its own selected device.
+    #[test]
+    fn the_input_switch_shows_the_recording_devices_and_their_apps() {
+        let (mut s, rx) = state_with_channel();
+        s.set_snapshot(input_snapshot());
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        assert!(drawn_texts(&mut ui, &mut s).contains(&"Default output".to_owned()));
+
+        assert!(ui.tab_to(&mut s, "Input"));
+        ui.press(&mut s, egui::Key::Enter);
+        assert_eq!(s.flow, DataFlow::Capture);
+        let texts = drawn_texts(&mut ui, &mut s);
+        for expected in [
+            "Microphone",
+            "Headset Microphone",
+            "Default input",
+            "Discord",
+            "Obs64",
+        ] {
+            assert!(
+                texts.contains(&expected.to_owned()),
+                "{expected} in {texts:?}"
+            );
+        }
+        for absent in ["Speakers", "Spotify", "Firefox"] {
+            assert!(!texts.contains(&absent.to_owned()), "{absent} in {texts:?}");
+        }
+        assert_eq!(
+            s.resolved_selection(s.snapshot.as_ref().unwrap())
+                .as_deref(),
+            Some("m1"),
+            "the default input"
+        );
+
+        // Making the other microphone the default asks for it by id.
+        s.select(Arc::from("m2"));
+        ui.frame(&mut s, Vec::new());
+        assert!(drawn_texts(&mut ui, &mut s)
+            .contains(&"Nothing recording from Headset Microphone".to_owned()));
+        assert!(ui.tab_to(&mut s, "Make default"));
+        ui.press(&mut s, egui::Key::Enter);
+        let sent: Vec<UiCommand> = rx.try_iter().collect();
+        assert!(
+            sent.iter()
+                .any(|command| matches!(command, UiCommand::SwitchEndpoint(id) if &**id == "m2")),
+            "Make default sends the microphone"
+        );
+
+        // Back on the outputs, their own selection is untouched.
+        s.set_flow(DataFlow::Render);
+        assert_eq!(
+            s.resolved_selection(s.snapshot.as_ref().unwrap())
+                .as_deref(),
+            Some("a")
+        );
+        s.set_flow(DataFlow::Capture);
+        assert_eq!(
+            s.resolved_selection(s.snapshot.as_ref().unwrap())
+                .as_deref(),
+            Some("m2")
+        );
+    }
+
+    /// A level changed on an input row is sent for the microphone, and the
+    /// row's rules hold the lock alone: an output is chosen on the playback
+    /// rows.
+    #[test]
+    fn an_input_rows_rules_hold_the_lock_alone() {
+        let (mut s, rx) = state_with_channel();
+        s.set_snapshot(input_snapshot());
+        s.set_flow(DataFlow::Capture);
+        s.toggle_rules(RulesRow::Session(Arc::from("i1")));
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        let texts = drawn_texts(&mut ui, &mut s);
+        assert!(texts.contains(&"Lock volume".to_owned()));
+        assert!(!texts.contains(&"Play on".to_owned()), "{texts:?}");
+
+        assert!(ui.tab_to(&mut s, "Lock volume"));
+        ui.press(&mut s, egui::Key::Enter);
+        let sent: Vec<UiCommand> = rx.try_iter().collect();
+        assert!(sent.iter().any(|command| matches!(
+            command,
+            UiCommand::SetVolumeLock { endpoint, process, locked: true }
+                if &**endpoint == "m1" && &**process == "discord.exe"
+        )));
+
+        // Switching sides closes a card whose row is no longer shown.
+        s.set_flow(DataFlow::Render);
+        assert!(s.rules_open.is_none());
+    }
+
+    /// No microphone at all says so rather than showing an empty list.
+    #[test]
+    fn without_a_microphone_the_inputs_say_so() {
+        let (mut s, _rx) = rules_state(true);
+        s.set_flow(DataFlow::Capture);
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        let texts = drawn_texts(&mut ui, &mut s);
+        assert!(
+            texts.contains(&"No recording devices".to_owned()),
+            "{texts:?}"
+        );
+        assert!(texts.contains(&"Output".to_owned()) && texts.contains(&"Input".to_owned()));
     }
 
     #[test]
@@ -6612,15 +6897,23 @@ mod tests {
     }
 
     /// The open card fits its contents: the lock and output lines, the note
-    /// when routing is unavailable, one entry per output plus "Default".
+    /// when routing is unavailable, one entry per output plus "Default"; a
+    /// recording row's card, the lock line alone.
     #[test]
     fn the_rules_card_grows_with_what_it_shows() {
-        let closed = rules_card_height(&rules_snapshot(true), false);
-        let listed = rules_card_height(&rules_snapshot(true), true);
-        let unavailable = rules_card_height(&rules_snapshot(false), true);
+        let render = DataFlow::Render;
+        let closed = rules_card_height(&rules_snapshot(true), false, render);
+        let listed = rules_card_height(&rules_snapshot(true), true, render);
+        let unavailable = rules_card_height(&rules_snapshot(false), true, render);
         assert_eq!(closed, 2.0 * RULES_LINE + 1.0);
         assert_eq!(listed - closed, 1.0 + 8.0 + 4.0 * OUTPUT_ENTRY);
         assert_eq!(unavailable - closed, RULES_NOTE + 4.0);
+        for (routing, open) in [(true, true), (false, false)] {
+            assert_eq!(
+                rules_card_height(&rules_snapshot(routing), open, DataFlow::Capture),
+                RULES_LINE
+            );
+        }
     }
 
     /// Renders the apps view with the rules closed, open, with the list of
@@ -6674,6 +6967,20 @@ mod tests {
             s.toggle_rules(RulesRow::Session(Arc::from("s2")));
             s.set_snapshot(rules_snapshot(false));
             shot(&mut s, &mut preview, "rules-unavailable");
+
+            // The inputs: the default microphone with two apps recording,
+            // OBS's rules open, the other microphone with nothing on it,
+            // and a machine with no microphone at all.
+            s.set_snapshot(input_snapshot());
+            s.set_flow(DataFlow::Capture);
+            shot(&mut s, &mut preview, "input");
+            s.toggle_rules(RulesRow::Session(Arc::from("i2")));
+            shot(&mut s, &mut preview, "input-rules");
+            s.select(Arc::from("m2"));
+            shot(&mut s, &mut preview, "input-idle");
+            s.set_snapshot(rules_snapshot(true));
+            shot(&mut s, &mut preview, "input-none");
+            s.set_flow(DataFlow::Render);
         }
     }
 
