@@ -1277,6 +1277,19 @@ fn create_font(size: i32, face: PCWSTR) -> HFONT {
     }
 }
 
+/// Records what a `SelectObject` call replaced, keeping the first successful
+/// selection's previous object as the one to restore. Returns whether the
+/// selection succeeded: a null result means nothing was selected, and must
+/// never become the object put back afterwards — restoring it would fail and
+/// leave our font selected while it is being deleted.
+fn note_selection(previous: &mut Option<HGDIOBJ>, replaced: HGDIOBJ) -> bool {
+    if replaced.is_invalid() {
+        return false;
+    }
+    previous.get_or_insert(replaced);
+    true
+}
+
 /// Draws the frame's text onto the bitmap already selected into `dc`.
 fn draw_texts(dc: HDC, texts: &[TextRun]) {
     if texts.is_empty() {
@@ -1308,9 +1321,15 @@ fn draw_texts(dc: HDC, texts: &[TextRun]) {
         };
 
         // SAFETY: Selecting a font created above into the caller's context;
-        // the first selection's previous object is kept to restore below.
+        // the first successful selection's previous object is kept to
+        // restore below.
         let replaced = unsafe { SelectObject(dc, HGDIOBJ::from(font)) };
-        previous_font.get_or_insert(replaced);
+        if !note_selection(&mut previous_font, replaced) {
+            // Drawing now would use whatever font is selected, at the wrong
+            // size; the label is skipped instead.
+            tracing::warn!("could not select the widget's font; a label is skipped");
+            continue;
+        }
 
         let mut rect = run.rect;
         let mut text = run.text.clone();
@@ -2320,6 +2339,23 @@ mod tests {
             assert!(value >= previous, "step {progress} went backwards");
             previous = value;
         }
+    }
+
+    #[test]
+    fn a_failed_font_selection_is_never_restored() {
+        let stock = HGDIOBJ(0x1234 as *mut core::ffi::c_void);
+        let ours = HGDIOBJ(0x5678 as *mut core::ffi::c_void);
+        let mut previous = None;
+
+        // The first selection fails: nothing is recorded.
+        assert!(!note_selection(&mut previous, HGDIOBJ::default()));
+        assert_eq!(previous, None);
+
+        // The next one succeeds and replaces the context's own font, which is
+        // what gets put back; later selections replace only our own fonts.
+        assert!(note_selection(&mut previous, stock));
+        assert!(note_selection(&mut previous, ours));
+        assert_eq!(previous, Some(stock));
     }
 
     #[test]
