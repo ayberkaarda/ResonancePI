@@ -8,11 +8,20 @@
 //!
 //! The thread sleeps inside `GetMessageW` and is woken only by an actual user
 //! interaction, so it costs nothing while idle.
+//!
+//! The menu reads "Open Resonance (<shortcut>)", "Show corner icon", "Start
+//! with Windows" and "Quit Resonance". The two settings are check items whose
+//! marks are brought up to date from the shared settings whenever the pointer
+//! reaches the icon, since the overlay and the widget can change both while
+//! the menu is closed.
 
+use std::cell::RefCell;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use crossbeam_channel::Sender;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -20,12 +29,52 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PostThreadMessageW, TranslateMessage, MSG, WM_QUIT,
 };
 
+use crate::hotkey::{self, HotkeyControl};
 use crate::icon::tray_icon_rgba;
-use crate::{wake, UiSignal, Waker};
+use crate::{wake, SharedSettings, UiSignal, Waker};
 
 const TOGGLE_ITEM_ID: &str = "resonance.toggle-overlay";
 const SHOW_WIDGET_ITEM_ID: &str = "resonance.show-widget";
+const AUTOSTART_ITEM_ID: &str = "resonance.autostart";
 const QUIT_ITEM_ID: &str = "resonance.quit";
+
+/// The menu items whose label or mark changes while the application runs.
+/// They belong to the tray thread, so they live in its thread-local storage;
+/// the event handlers below run on that thread and reach them there.
+struct LiveItems {
+    open: MenuItem,
+    show_widget: CheckMenuItem,
+    autostart: CheckMenuItem,
+}
+
+thread_local! {
+    static LIVE_ITEMS: RefCell<Option<LiveItems>> = const { RefCell::new(None) };
+}
+
+/// "Open Resonance (Ctrl+Alt+V)", or without the shortcut while none is
+/// registered.
+fn open_label(hotkey: &HotkeyControl) -> String {
+    if hotkey.is_registered() {
+        format!("Open Resonance ({})", hotkey::describe(hotkey.config()))
+    } else {
+        "Open Resonance".to_owned()
+    }
+}
+
+/// Brings the live items up to date with the shared settings.
+fn sync_items(shared: &SharedSettings, hotkey: &HotkeyControl) {
+    LIVE_ITEMS.with(|items| {
+        if let Some(items) = items.borrow().as_ref() {
+            items.open.set_text(open_label(hotkey));
+            items
+                .show_widget
+                .set_checked(shared.widget_visible.load(Ordering::Relaxed));
+            items
+                .autostart
+                .set_checked(shared.autostart.load(Ordering::Relaxed));
+        }
+    });
+}
 
 /// A running tray icon. Dropping it stops the thread, which removes the icon
 /// from the notification area.
@@ -39,7 +88,12 @@ pub(crate) struct Tray {
 /// The icon and its menu are built inside the thread because they belong to
 /// the thread whose message queue serves them; they are never moved across a
 /// thread boundary.
-pub(crate) fn spawn(signal_tx: Sender<UiSignal>, waker: Waker) -> Result<Tray, String> {
+pub(crate) fn spawn(
+    signal_tx: Sender<UiSignal>,
+    waker: Waker,
+    shared: Arc<SharedSettings>,
+    hotkey: Arc<HotkeyControl>,
+) -> Result<Tray, String> {
     let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<u32, String>>(1);
 
     let handle = std::thread::Builder::new()
@@ -51,7 +105,7 @@ pub(crate) fn spawn(signal_tx: Sender<UiSignal>, waker: Waker) -> Result<Tray, S
 
             // Held for the lifetime of this thread; dropped when the pump ends,
             // which is what removes the icon.
-            let _tray = match build_icon() {
+            let _tray = match build_icon(&shared, &hotkey) {
                 Ok(tray) => {
                     if ready_tx.send(Ok(thread_id)).is_err() {
                         return;
@@ -64,8 +118,9 @@ pub(crate) fn spawn(signal_tx: Sender<UiSignal>, waker: Waker) -> Result<Tray, S
                 }
             };
 
-            install_handlers(signal_tx, waker);
+            install_handlers(signal_tx, waker, shared, hotkey);
             pump_messages();
+            LIVE_ITEMS.with(|items| items.borrow_mut().take());
         })
         .map_err(|e| e.to_string())?;
 
@@ -85,21 +140,46 @@ pub(crate) fn spawn(signal_tx: Sender<UiSignal>, waker: Waker) -> Result<Tray, S
     }
 }
 
-fn build_icon() -> Result<tray_icon::TrayIcon, String> {
-    let (rgba, width, height) = tray_icon_rgba();
+fn build_icon(
+    shared: &SharedSettings,
+    hotkey: &HotkeyControl,
+) -> Result<tray_icon::TrayIcon, String> {
+    // The taskbar defaults to dark, so that is the guess when the setting
+    // cannot be read.
+    let light_taskbar = crate::theme::taskbar_prefers_light().unwrap_or(false);
+    let (rgba, width, height) = tray_icon_rgba(light_taskbar);
     let icon = Icon::from_rgba(rgba, width, height).map_err(|e| e.to_string())?;
 
-    let toggle = MenuItem::with_id(TOGGLE_ITEM_ID, "Toggle overlay", true, None);
-    // The corner widget hides itself from its own menu, so this is the only
-    // way back. It is offered unconditionally rather than only while the
-    // widget is hidden: the menu is built once, here, and showing something
-    // already on screen does nothing.
-    let show_widget = MenuItem::with_id(SHOW_WIDGET_ITEM_ID, "Show icon", true, None);
-    let quit = MenuItem::with_id(QUIT_ITEM_ID, "Quit", true, None);
+    let open = MenuItem::with_id(TOGGLE_ITEM_ID, open_label(hotkey), true, None);
+    // The corner widget hides itself from its own menu, so this is the way
+    // back; it is a check item that also hides it.
+    let show_widget = CheckMenuItem::with_id(
+        SHOW_WIDGET_ITEM_ID,
+        "Show corner icon",
+        true,
+        shared.widget_visible.load(Ordering::Relaxed),
+        None,
+    );
+    let autostart = CheckMenuItem::with_id(
+        AUTOSTART_ITEM_ID,
+        "Start with Windows",
+        true,
+        shared.autostart.load(Ordering::Relaxed),
+        None,
+    );
+    let quit = MenuItem::with_id(QUIT_ITEM_ID, "Quit Resonance", true, None);
     let separator = PredefinedMenuItem::separator();
 
-    let menu =
-        Menu::with_items(&[&toggle, &show_widget, &separator, &quit]).map_err(|e| e.to_string())?;
+    let menu = Menu::with_items(&[&open, &show_widget, &autostart, &separator, &quit])
+        .map_err(|e| e.to_string())?;
+
+    LIVE_ITEMS.with(|items| {
+        *items.borrow_mut() = Some(LiveItems {
+            open,
+            show_widget,
+            autostart,
+        });
+    });
 
     TrayIconBuilder::new()
         .with_menu(Box::new(menu))
@@ -138,13 +218,43 @@ fn pump_messages() {
 ///
 /// These fire on this thread, from inside the pump above, so they do as little
 /// as possible: hand the signal over and wake the overlay if one is open.
-fn install_handlers(signal_tx: Sender<UiSignal>, waker: Waker) {
+fn install_handlers(
+    signal_tx: Sender<UiSignal>,
+    waker: Waker,
+    shared: Arc<SharedSettings>,
+    hotkey: Arc<HotkeyControl>,
+) {
     let menu_tx = signal_tx.clone();
     let menu_waker = waker.clone();
+    let menu_shared = Arc::clone(&shared);
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        // The check items flip on the setting as it stands, not on the mark
+        // the menu showed, so the two can never drift apart for long; the
+        // mark is put right straight away, ahead of the loop that records it.
         let signal = match event.id.0.as_str() {
             TOGGLE_ITEM_ID => UiSignal::ToggleOverlay,
-            SHOW_WIDGET_ITEM_ID => UiSignal::ShowWidget,
+            SHOW_WIDGET_ITEM_ID => {
+                let show = !menu_shared.widget_visible.load(Ordering::Relaxed);
+                LIVE_ITEMS.with(|items| {
+                    if let Some(items) = items.borrow().as_ref() {
+                        items.show_widget.set_checked(show);
+                    }
+                });
+                if show {
+                    UiSignal::ShowWidget
+                } else {
+                    UiSignal::HideWidget
+                }
+            }
+            AUTOSTART_ITEM_ID => {
+                let enabled = !menu_shared.autostart.load(Ordering::Relaxed);
+                LIVE_ITEMS.with(|items| {
+                    if let Some(items) = items.borrow().as_ref() {
+                        items.autostart.set_checked(enabled);
+                    }
+                });
+                UiSignal::SetAutostart(enabled)
+            }
             QUIT_ITEM_ID => UiSignal::Quit,
             other => {
                 tracing::trace!(id = other, "ignoring unknown tray menu item");
@@ -156,6 +266,12 @@ fn install_handlers(signal_tx: Sender<UiSignal>, waker: Waker) {
     }));
 
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        // The pointer reaching the icon comes before any right-click on it,
+        // so this is where the menu is brought up to date.
+        if matches!(event, TrayIconEvent::Enter { .. }) {
+            sync_items(&shared, &hotkey);
+        }
+
         // Only a completed left click toggles; the right button belongs to the
         // context menu, and reacting on button-down would fire twice.
         if let TrayIconEvent::Click {

@@ -1,71 +1,35 @@
-//! The icon bitmaps: one for the notification area, one for the corner widget.
+//! The icon bitmaps: the notification-area icon and the corner widget's
+//! drawings.
 //!
-//! Both images are generated in code rather than decoded from an embedded file
-//! so that the crate does not need an image decoding dependency for two small
-//! glyphs. The artwork is deliberately plain: it only has to be recognisable.
-//!
-//! The two share a visual language — three bars of increasing height,
-//! suggesting a level meter — but not a bitmap, because they sit on very
-//! different grounds. The notification area gives the system tray icon a
-//! background the shell already guarantees contrast against; the corner widget
-//! floats over whatever the user's desktop happens to be, so it carries its own
-//! backdrop.
+//! Both are generated in code rather than decoded from an embedded file, so
+//! the crate needs no image decoder. They share one mark — a dot and two sound
+//! waves, the brand mark of the redesign — drawn from the design's 20-unit
+//! icon grid with coverage-based anti-aliasing, so it stays crisp at the
+//! tray's size and at the widget's.
 
-use crate::theme;
+use crate::theme::{metrics, Palette};
 
 /// Tray icon edge length in pixels.
 const SIZE: u32 = 32;
 
-/// Corner widget edge length at rest, in pixels.
-///
-/// Larger than the tray icon on purpose. The tray icon is drawn into a slot the
-/// shell sizes for it, whereas this one is a free-standing click target on the
-/// desktop: at 32 px it would be smaller than any other control on screen and
-/// awkward to hit, and the glyph inside it would have to shrink further to
-/// leave room for the backdrop. 56 px leaves a legible glyph inside a
-/// comfortable target while still being small enough to sit in a corner
-/// unobtrusively.
-pub(crate) const WIDGET_SIZE: u32 = 56;
+/// The brand mark for the notification area: the dot in the accent and the
+/// waves in an ink that reads on the taskbar. `light_taskbar` picks a dark
+/// ink for a light taskbar and a light one otherwise.
+pub(crate) fn tray_icon_rgba(light_taskbar: bool) -> (Vec<u8>, u32, u32) {
+    let mut canvas = Canvas::new(SIZE, SIZE);
+    let (dot, waves) = if light_taskbar {
+        ([0x6B, 0x5B, 0xFF, 0xFF], [0x16, 0x16, 0x1A, 0xFF])
+    } else {
+        ([0x9A, 0x8C, 0xFF, 0xFF], [0xF4, 0xF4, 0xF6, 0xFF])
+    };
+    // A touch heavier than the design's stroke: the shell shows this at 16 or
+    // 20 pixels, where a 1.6 unit line would thin out to almost nothing.
+    canvas.draw_brand(0.0, 0.0, SIZE as f32, dot, waves, 2.2);
+    (canvas.pixels, SIZE, SIZE)
+}
 
-/// Opacity of the resting badge's backdrop. Not fully opaque: the badge should
-/// read as laid over the desktop rather than punched into it, which is the same
-/// reasoning behind the overlay panel's own translucent surface.
-pub(crate) const BACKDROP_ALPHA: f32 = 235.0;
-
-/// The level glyph's proportions, as fractions of the square it is drawn into.
-///
-/// Kept as fractions rather than pixel offsets so the same drawing serves the
-/// resting badge and the much smaller per-row markers in the endpoint list
-/// without being retuned — and without the blur that scaling one finished
-/// bitmap to another size would bring.
-const GLYPH_BOX_WIDTH: f32 = 24.0 / 56.0;
-const GLYPH_BOX_HEIGHT: f32 = 23.0 / 56.0;
-
-/// Bar heights as fractions of the glyph box, shortest first.
-const GLYPH_BAR_HEIGHTS: [f32; 3] = [8.0 / 23.0, 15.0 / 23.0, 1.0];
-
-/// Three bars of increasing height, suggesting a level meter, drawn light on a
-/// transparent background so the icon reads on both light and dark taskbars.
-pub(crate) fn tray_icon_rgba() -> (Vec<u8>, u32, u32) {
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-
-    // Bar geometry in pixels: (x start, x end exclusive, y start).
-    let bars: [(u32, u32, u32); 3] = [(6, 11, 18), (13, 18, 10), (20, 25, 4)];
-    let bottom = SIZE - 4;
-
-    for (x0, x1, y0) in bars {
-        for y in y0..bottom {
-            for x in x0..x1 {
-                let idx = ((y * SIZE + x) * 4) as usize;
-                rgba[idx] = 0xF5;
-                rgba[idx + 1] = 0xF5;
-                rgba[idx + 2] = 0xF3;
-                rgba[idx + 3] = 0xFF;
-            }
-        }
-    }
-
-    (rgba, SIZE, SIZE)
+fn rgba(colour: egui::Color32) -> [u8; 4] {
+    colour.to_srgba_unmultiplied()
 }
 
 /// A straight-alpha RGBA image the widget composes its frames into.
@@ -170,6 +134,32 @@ impl Canvas {
         }
     }
 
+    /// Lays a filled rounded rectangle over whatever is already there.
+    pub(crate) fn fill_rounded_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        colour: [u8; 4],
+    ) {
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        let (hw, hh) = (w / 2.0, h / 2.0);
+        let radius = radius.clamp(0.0, hw.min(hh));
+        self.paint(
+            (x - 1.0, y - 1.0, x + w + 1.0, y + h + 1.0),
+            colour,
+            |px, py| {
+                let dx = (px - cx).abs() - (hw - radius);
+                let dy = (py - cy).abs() - (hh - radius);
+                let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
+                let sdf = outside + dx.max(dy).min(0.0) - radius;
+                (0.5 - sdf).clamp(0.0, 1.0)
+            },
+        );
+    }
+
     /// Lays a flat rectangle over whatever is already there.
     pub(crate) fn fill_rect(&mut self, x: i32, y: i32, width: u32, height: u32, colour: [u8; 4]) {
         for row in 0..height {
@@ -183,83 +173,224 @@ impl Canvas {
         }
     }
 
-    /// Draws the three-bar level glyph inside the square box at `(x, y)`.
-    ///
-    /// The bars, their gaps and their heights are all fractions of the box, so
-    /// this reads correctly at the resting badge's size and at the much smaller
-    /// size each list row uses.
-    pub(crate) fn draw_level_glyph(&mut self, x: i32, y: i32, size: u32, colour: [u8; 4]) {
-        let box_width = (size as f32 * GLYPH_BOX_WIDTH).round().max(3.0);
-        let box_height = (size as f32 * GLYPH_BOX_HEIGHT).round().max(3.0);
-
-        // Three bars and two gaps: a bar is a quarter of the box, which leaves
-        // an eighth for each gap.
-        let bar_width = (box_width / 4.0).round().max(1.0);
-        let gap = ((box_width - bar_width * 3.0) / 2.0).round().max(1.0);
-
-        // Centre the glyph box inside the square it was given.
-        let left = x + ((size as f32 - box_width) / 2.0).floor() as i32;
-        let top = y + ((size as f32 - box_height) / 2.0).floor() as i32;
-        let bottom = top + box_height as i32;
-
-        for (bar, fraction) in GLYPH_BAR_HEIGHTS.iter().enumerate() {
-            let height = (box_height * fraction).round().max(1.0);
-            let bar_x = left + (bar as f32 * (bar_width + gap)) as i32;
-            let bar_y = bottom - height as i32;
-            self.fill_rect(bar_x, bar_y, bar_width as u32, height as u32, colour);
+    /// Lays `colour` over every pixel of the box `(x0, y0)..(x1, y1)` by the
+    /// coverage `shape` reports for the pixel's centre: 1 inside, 0 outside,
+    /// a fraction across the anti-aliased edge.
+    fn paint(
+        &mut self,
+        bounds: (f32, f32, f32, f32),
+        colour: [u8; 4],
+        shape: impl Fn(f32, f32) -> f32,
+    ) {
+        let (x0, y0, x1, y1) = bounds;
+        let left = x0.floor().max(0.0) as u32;
+        let top = y0.floor().max(0.0) as u32;
+        let right = (x1.ceil().max(0.0) as u32).min(self.width);
+        let bottom = (y1.ceil().max(0.0) as u32).min(self.height);
+        for y in top..bottom {
+            for x in left..right {
+                let coverage = shape(x as f32 + 0.5, y as f32 + 0.5);
+                if coverage > 0.0 {
+                    self.blend(x, y, colour, coverage);
+                }
+            }
         }
+    }
+
+    /// A filled, anti-aliased disc.
+    pub(crate) fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, colour: [u8; 4]) {
+        let bounds = (
+            cx - radius - 1.0,
+            cy - radius - 1.0,
+            cx + radius + 1.0,
+            cy + radius + 1.0,
+        );
+        self.paint(bounds, colour, |x, y| {
+            let distance = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
+            (radius - distance + 0.5).clamp(0.0, 1.0)
+        });
+    }
+
+    /// A stroked circular arc with round ends. Angles are in radians, measured
+    /// clockwise on screen from the positive x axis, `from` below `to`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stroke_arc(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        from: f32,
+        to: f32,
+        width: f32,
+        colour: [u8; 4],
+    ) {
+        let reach = radius + width;
+        let bounds = (cx - reach, cy - reach, cx + reach, cy + reach);
+        let ends = [
+            (cx + radius * from.cos(), cy + radius * from.sin()),
+            (cx + radius * to.cos(), cy + radius * to.sin()),
+        ];
+        let full = to - from >= std::f32::consts::TAU - 1e-3;
+        self.paint(bounds, colour, |x, y| {
+            let angle = (y - cy).atan2(x - cx);
+            let within = full
+                || [
+                    angle,
+                    angle + std::f32::consts::TAU,
+                    angle - std::f32::consts::TAU,
+                ]
+                .iter()
+                .any(|a| *a >= from && *a <= to);
+            let distance = if within {
+                (((x - cx).powi(2) + (y - cy).powi(2)).sqrt() - radius).abs()
+            } else {
+                ends.iter()
+                    .map(|(ex, ey)| ((x - ex).powi(2) + (y - ey).powi(2)).sqrt())
+                    .fold(f32::MAX, f32::min)
+            };
+            (width / 2.0 - distance + 0.5).clamp(0.0, 1.0)
+        });
+    }
+
+    /// The outline of a rounded rectangle.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stroke_rounded_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        width: f32,
+        colour: [u8; 4],
+    ) {
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        let (hw, hh) = (w / 2.0, h / 2.0);
+        let bounds = (x - width, y - width, x + w + width, y + h + width);
+        self.paint(bounds, colour, |px, py| {
+            let dx = (px - cx).abs() - (hw - radius);
+            let dy = (py - cy).abs() - (hh - radius);
+            let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
+            let sdf = outside + dx.max(dy).min(0.0) - radius;
+            (width / 2.0 - sdf.abs() + 0.5).clamp(0.0, 1.0)
+        });
+    }
+
+    /// The brand mark — a dot and two sound waves — inside the square at
+    /// `(x, y)` with edge `size`, drawn from the design's 20-unit grid.
+    pub(crate) fn draw_brand(
+        &mut self,
+        x: f32,
+        y: f32,
+        size: f32,
+        dot: [u8; 4],
+        waves: [u8; 4],
+        weight: f32,
+    ) {
+        let unit = size / 20.0;
+        let at = |gx: f32, gy: f32| (x + gx * unit, y + gy * unit);
+        let quarter = std::f32::consts::FRAC_PI_4;
+
+        let (dx, dy) = at(6.0, 10.0);
+        self.fill_circle(dx, dy, 2.4 * unit, dot);
+        let (ax, ay) = at(6.6, 10.0);
+        self.stroke_arc(ax, ay, 4.8 * unit, -quarter, quarter, weight * unit, waves);
+        let (bx, by) = at(6.9, 10.0);
+        self.stroke_arc(bx, by, 8.6 * unit, -quarter, quarter, weight * unit, waves);
+    }
+
+    /// A speaker cabinet: a rounded box with a cone and a tweeter, the glyph
+    /// that marks each device in the widget's list.
+    pub(crate) fn draw_device_glyph(&mut self, x: f32, y: f32, size: f32, colour: [u8; 4]) {
+        let unit = size / 20.0;
+        self.stroke_rounded_rect(
+            x + 4.5 * unit,
+            y + 2.5 * unit,
+            11.0 * unit,
+            15.0 * unit,
+            2.0 * unit,
+            1.4 * unit,
+            colour,
+        );
+        self.stroke_arc(
+            x + 10.0 * unit,
+            y + 12.0 * unit,
+            2.6 * unit,
+            -std::f32::consts::PI,
+            std::f32::consts::PI,
+            1.4 * unit,
+            colour,
+        );
+        self.fill_circle(x + 10.0 * unit, y + 6.0 * unit, 0.9 * unit, colour);
     }
 }
 
-/// The resting badge — the three bars on a filled circular backdrop in the
-/// overlay's own surface colour, so the glyph reads against any desktop — and
-/// every intermediate shape between it and the endpoint list's panel.
+/// The widget's backdrop at any point of its grow animation, with the brand
+/// mark faded by `mark_opacity`.
 ///
-/// The backdrop is drawn with coverage-based smoothing at its edge; a hard
-/// edge at this size reads as visibly stepped, and the window it ends up in is
-/// alpha-blended against the desktop, so the smoothing is not wasted.
-///
-/// `width`/`height`, `radius` and `backdrop_alpha` are what the grow animation
-/// moves: at rest they are the resting size with a radius of half that (which
-/// makes the rounded rectangle a circle), and they travel towards the panel's
-/// size, its much smaller corner radius and full opacity. `glyph_opacity`
-/// fades the bars out as that happens, since the grown state shows rows
-/// instead.
+/// At rest the backdrop is a circle (a rounded rectangle whose radius is half
+/// its edge), so growing into the list is a continuous morph from badge to
+/// panel rather than a swap between two drawings. The ground is the palette's
+/// surface, solid: a layered GDI window cannot blur what is behind it, and a
+/// solid ground is what lets GDI's text come out exactly right on the panel.
 pub(crate) fn widget_badge(
+    palette: &Palette,
     width: u32,
     height: u32,
     radius: f32,
-    backdrop_alpha: f32,
-    glyph_opacity: f32,
+    mark_opacity: f32,
+    hover_ring: bool,
 ) -> Canvas {
     let mut canvas = Canvas::new(width, height);
+    canvas.fill_rounded(radius, rgba(palette.surface.to_opaque()));
 
-    let surface = theme::SURFACE.to_srgba_unmultiplied();
-    canvas.fill_rounded(
-        radius,
-        [
-            surface[0],
-            surface[1],
-            surface[2],
-            backdrop_alpha.round().clamp(0.0, 255.0) as u8,
-        ],
+    // The hairline edge, so a dark badge still separates from a dark desktop
+    // and a light one from a light desktop.
+    let edge = rgba(palette.hairline);
+    canvas.stroke_rounded_rect(
+        0.5,
+        0.5,
+        width as f32 - 1.0,
+        height as f32 - 1.0,
+        (radius - 0.5).max(0.0),
+        1.0,
+        edge,
     );
 
-    if glyph_opacity > 0.0 {
-        // The glyph keeps its resting size throughout the morph and only
-        // fades; scaling it up into the panel would draw attention to a shape
-        // that is on its way out.
-        let glyph = theme::TEXT_PRIMARY.to_srgba_unmultiplied();
-        canvas.draw_level_glyph(
-            (width as i32 - WIDGET_SIZE as i32) / 2,
-            (height as i32 - WIDGET_SIZE as i32) / 2,
-            WIDGET_SIZE,
+    let rest = metrics::WIDGET_REST as f32;
+    if hover_ring && width as f32 <= rest + 0.5 {
+        // A quarter of the rim lit in the accent while the pointer rests on
+        // the badge, ahead of the list opening.
+        let r = rest / 2.0 - 1.5;
+        canvas.stroke_arc(
+            rest / 2.0,
+            rest / 2.0,
+            r,
+            -std::f32::consts::FRAC_PI_2,
+            0.0,
+            2.0,
+            rgba(palette.accent),
+        );
+    }
+
+    if mark_opacity > 0.0 {
+        let fade = |colour: egui::Color32| {
+            let [r, g, b, a] = rgba(colour);
             [
-                glyph[0],
-                glyph[1],
-                glyph[2],
-                (glyph_opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
-            ],
+                r,
+                g,
+                b,
+                (f32::from(a) * mark_opacity.clamp(0.0, 1.0)).round() as u8,
+            ]
+        };
+        let mark = 22.0;
+        canvas.draw_brand(
+            (width as f32 - mark) / 2.0,
+            (height as f32 - mark) / 2.0,
+            mark,
+            fade(palette.accent),
+            fade(palette.ink_primary),
+            1.6,
         );
     }
 
@@ -269,46 +400,49 @@ pub(crate) fn widget_badge(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::{ThemeId, Variant};
+
+    fn palette() -> &'static Palette {
+        ThemeId::Violet.palette(Variant::Dark)
+    }
+
+    fn rest() -> u32 {
+        metrics::WIDGET_REST as u32
+    }
 
     /// The badge exactly as the widget composes it when nothing is hovering
-    /// it: the resting size, a radius of half that — which makes the rounded
-    /// rectangle a circle — and the glyph at full strength.
+    /// it: the resting size, a radius of half that, the mark at full strength.
     fn resting_badge() -> Canvas {
-        widget_badge(
-            WIDGET_SIZE,
-            WIDGET_SIZE,
-            WIDGET_SIZE as f32 / 2.0,
-            BACKDROP_ALPHA,
-            1.0,
-        )
+        widget_badge(palette(), rest(), rest(), rest() as f32 / 2.0, 1.0, false)
+    }
+
+    fn alpha_at(canvas: &Canvas, x: u32, y: u32) -> u8 {
+        canvas.pixels[canvas.index(x, y) + 3]
     }
 
     #[test]
     fn icon_has_one_rgba_quad_per_pixel() {
-        let (rgba, w, h) = tray_icon_rgba();
-        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        for light in [false, true] {
+            let (rgba, w, h) = tray_icon_rgba(light);
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
+            assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] != 0));
+        }
     }
 
     #[test]
-    fn icon_is_not_entirely_blank() {
-        let (rgba, _, _) = tray_icon_rgba();
-        assert!(
-            rgba.as_chunks::<4>().0.iter().any(|px| px[3] != 0),
-            "icon must have at least one opaque pixel"
-        );
+    fn the_tray_mark_changes_ink_with_the_taskbar() {
+        let (dark, _, _) = tray_icon_rgba(false);
+        let (light, _, _) = tray_icon_rgba(true);
+        assert_ne!(dark, light);
     }
 
     #[test]
-    fn widget_icon_has_one_rgba_quad_per_pixel() {
+    fn the_resting_badge_is_the_designed_size() {
         let canvas = resting_badge();
+        assert_eq!((canvas.width, canvas.height), (48, 48));
         assert_eq!(
             canvas.pixels.len(),
             (canvas.width * canvas.height * 4) as usize
-        );
-        assert_eq!(canvas.width, canvas.height);
-        assert!(
-            canvas.width > SIZE,
-            "the widget icon must be larger than the tray one"
         );
     }
 
@@ -316,112 +450,63 @@ mod tests {
     fn widget_icon_corners_are_clear_and_its_centre_is_not() {
         let canvas = resting_badge();
         let w = canvas.width;
-        let alpha_at = |x: u32, y: u32| canvas.pixels[canvas.index(x, y) + 3];
 
-        // Outside the circle: the window is the size of the whole square, so
-        // the corners have to be transparent or the widget shows as a box.
-        assert_eq!(alpha_at(0, 0), 0);
-        assert_eq!(alpha_at(w - 1, 0), 0);
-        assert_eq!(alpha_at(0, w - 1), 0);
-        assert_eq!(alpha_at(w - 1, w - 1), 0);
+        // Outside the circle: the window is the whole square, so the corners
+        // have to be transparent or the widget shows as a box.
+        assert_eq!(alpha_at(&canvas, 0, 0), 0);
+        assert_eq!(alpha_at(&canvas, w - 1, 0), 0);
+        assert_eq!(alpha_at(&canvas, 0, w - 1), 0);
+        assert_eq!(alpha_at(&canvas, w - 1, w - 1), 0);
 
-        // Inside it.
-        assert!(alpha_at(w / 2, w / 2) > 0);
+        // Inside it the ground is solid.
+        assert_eq!(alpha_at(&canvas, w / 2, w / 2), 0xFF);
     }
 
     #[test]
-    fn widget_icon_draws_the_glyph_over_the_backdrop() {
+    fn the_badge_carries_the_brand_mark_in_the_accent() {
         let canvas = resting_badge();
-        let pixel_at = |x: u32, y: u32| {
-            let idx = canvas.index(x, y);
-            [
-                canvas.pixels[idx],
-                canvas.pixels[idx + 1],
-                canvas.pixels[idx + 2],
-                canvas.pixels[idx + 3],
-            ]
+        let accent = palette().accent.to_srgba_unmultiplied();
+
+        // The dot sits at (6, 10) of the mark's 20-unit grid; the 22 px mark
+        // is centred in the 48 px badge.
+        let unit = 22.0 / 20.0;
+        let origin = (48.0 - 22.0) / 2.0;
+        let x = (origin + 6.0 * unit) as u32;
+        let y = (origin + 10.0 * unit) as u32;
+        let idx = canvas.index(x, y);
+        assert_eq!(&canvas.pixels[idx..idx + 3], &accent[..3]);
+    }
+
+    #[test]
+    fn the_hover_ring_lights_only_part_of_the_rim() {
+        let plain = resting_badge();
+        let ringed = widget_badge(palette(), rest(), rest(), rest() as f32 / 2.0, 1.0, true);
+        // The accent is far bluer than the dark surface, so the blue channel
+        // alone tells a lit pixel from an unlit one.
+        let blue = |c: &Canvas, x: u32, y: u32| c.pixels[c.index(x, y) + 2];
+
+        let r = 48.0 / 2.0 - 1.5;
+        let at = |angle: f32| {
+            (
+                (24.0 + r * angle.cos()).round() as u32,
+                (24.0 + r * angle.sin()).round() as u32,
+            )
         };
 
-        let glyph = theme::TEXT_PRIMARY.to_srgba_unmultiplied();
-        // Inside the tallest bar.
-        assert_eq!(pixel_at(36, 20), [glyph[0], glyph[1], glyph[2], 0xFF]);
+        // Lit in the top-right quarter of the rim...
+        let (x, y) = at(-std::f32::consts::FRAC_PI_4);
+        assert!(blue(&ringed, x, y) > 150);
+        assert!(blue(&plain, x, y) < 100);
 
-        // Between two bars: backdrop, not glyph.
-        let surface = theme::SURFACE.to_srgba_unmultiplied();
-        let gap = pixel_at(23, 35);
-        assert_eq!(
-            [gap[0], gap[1], gap[2]],
-            [surface[0], surface[1], surface[2]]
-        );
-        assert!(gap[3] > 0 && gap[3] < 0xFF);
+        // ...and nowhere in the bottom-left one.
+        let (x, y) = at(3.0 * std::f32::consts::FRAC_PI_4);
+        assert!(blue(&ringed, x, y) < 100);
     }
 
-    /// The glyph is laid out from fractions, so it has to keep its proportions
-    /// at a row-marker size as well as at the badge size — the whole reason it
-    /// is redrawn per size instead of being scaled from one bitmap.
-    #[test]
-    fn the_level_glyph_keeps_its_proportions_at_any_size() {
-        for size in [16u32, 24, 56, 96] {
-            let mut canvas = Canvas::new(size, size);
-            canvas.draw_level_glyph(0, 0, size, [0xFF, 0xFF, 0xFF, 0xFF]);
-
-            let column_has_ink =
-                |x: u32| (0..size).any(|y| canvas.pixels[canvas.index(x, y) + 3] > 0);
-            let row_has_ink = |y: u32| (0..size).any(|x| canvas.pixels[canvas.index(x, y) + 3] > 0);
-
-            let inked_columns = (0..size).filter(|x| column_has_ink(*x)).count();
-            let inked_rows = (0..size).filter(|y| row_has_ink(*y)).count();
-
-            // Three bars plus two gaps never fill the whole box, and the
-            // tallest bar spans the box's full height.
-            assert!(
-                inked_columns > 0 && inked_columns < size as usize,
-                "size {size}"
-            );
-            assert!(inked_rows > 0 && inked_rows < size as usize, "size {size}");
-
-            // The bars ascend: the rightmost inked column reaches higher than
-            // the leftmost one.
-            let first = (0..size).find(|x| column_has_ink(*x)).expect("ink");
-            let last = (0..size).rev().find(|x| column_has_ink(*x)).expect("ink");
-            let top_of = |x: u32| (0..size).find(|y| canvas.pixels[canvas.index(x, *y) + 3] > 0);
-            assert!(
-                top_of(last) < top_of(first),
-                "size {size}: bars must ascend"
-            );
-        }
-    }
-
-    /// At the resting size the backdrop's radius is half its edge, which makes
-    /// the rounded rectangle a circle — that equivalence is what lets the grow
-    /// animation morph one shape into the other.
-    #[test]
-    fn a_full_radius_rounded_rectangle_is_the_circular_badge() {
-        let canvas = widget_badge(
-            WIDGET_SIZE,
-            WIDGET_SIZE,
-            WIDGET_SIZE as f32 / 2.0,
-            BACKDROP_ALPHA,
-            1.0,
-        );
-        let alpha_at = |x: u32, y: u32| canvas.pixels[canvas.index(x, y) + 3];
-
-        assert_eq!(alpha_at(0, 0), 0);
-        assert_eq!(alpha_at(WIDGET_SIZE - 1, WIDGET_SIZE - 1), 0);
-        assert!(
-            alpha_at(WIDGET_SIZE / 2, 1) > 0,
-            "the circle touches the edge midpoints"
-        );
-        assert!(alpha_at(1, WIDGET_SIZE / 2) > 0);
-    }
-
-    /// A small radius keeps the corners, which is the panel the list is drawn
-    /// on; only the very corner pixels are cut away.
     #[test]
     fn a_small_radius_keeps_a_panel_shape() {
         let mut canvas = Canvas::new(200, 80);
         canvas.fill_rounded(12.0, [10, 10, 10, 0xFF]);
-        let alpha_at = |c: &Canvas, x: u32, y: u32| c.pixels[c.index(x, y) + 3];
 
         assert_eq!(alpha_at(&canvas, 0, 0), 0, "the corner is rounded away");
         assert_eq!(alpha_at(&canvas, 100, 40), 0xFF, "the middle is solid");
@@ -430,14 +515,36 @@ mod tests {
     }
 
     #[test]
-    fn the_alpha_mask_matches_the_canvas_alpha_channel() {
-        let canvas = widget_badge(
-            WIDGET_SIZE,
-            WIDGET_SIZE,
-            WIDGET_SIZE as f32 / 2.0,
-            BACKDROP_ALPHA,
-            1.0,
+    fn an_arc_is_drawn_only_between_its_angles() {
+        let mut canvas = Canvas::new(40, 40);
+        canvas.stroke_arc(
+            20.0,
+            20.0,
+            12.0,
+            -std::f32::consts::FRAC_PI_4,
+            std::f32::consts::FRAC_PI_4,
+            2.0,
+            [255, 255, 255, 255],
         );
+
+        assert!(alpha_at(&canvas, 32, 20) > 200, "on the arc, at 0 degrees");
+        assert_eq!(alpha_at(&canvas, 8, 20), 0, "the far side stays clear");
+        assert_eq!(alpha_at(&canvas, 20, 20), 0, "the centre stays clear");
+    }
+
+    #[test]
+    fn the_device_glyph_is_an_outline() {
+        let mut canvas = Canvas::new(20, 20);
+        canvas.draw_device_glyph(0.0, 0.0, 20.0, [255, 255, 255, 255]);
+
+        assert!(alpha_at(&canvas, 4, 10) > 0, "the cabinet's left side");
+        assert_eq!(alpha_at(&canvas, 7, 15), 0, "inside the cabinet is clear");
+        assert!(alpha_at(&canvas, 10, 6) > 0, "the tweeter");
+    }
+
+    #[test]
+    fn the_alpha_mask_matches_the_canvas_alpha_channel() {
+        let canvas = resting_badge();
         let mask = canvas.alpha_mask();
 
         assert_eq!(mask.len(), (canvas.width * canvas.height) as usize);

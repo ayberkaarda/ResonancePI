@@ -7,63 +7,46 @@
 //!
 //! # Shape of the thing
 //!
-//! A single translucent pane, inset from the window edge so a soft shadow has
-//! somewhere to fall, holding three stacked groups: the device list, the
-//! per-application mixer, and — when asked for — the settings. Groups are
-//! separated by their headings rather than by rules, surfaces are told apart
-//! by a hairline and a barely-there fill, and colour appears only where it
-//! carries meaning. Every colour and radius used here is named in
-//! [`crate::theme`].
+//! One fixed-size pane with two views. The apps view carries a title bar, a
+//! row of device tabs, a line naming the selected device and whether it is
+//! the Windows default, one row per application playing on it, and a footer.
+//! The settings view replaces it behind a back arrow rather than stacking
+//! under the list. Every colour comes from the active [`Palette`] and every
+//! size from [`metrics`]; layout is done with explicit rectangles so the pane
+//! keeps the designed geometry whichever font ends up drawing it.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crossbeam_channel::Sender;
+use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
-    Align, Color32, CornerRadius, Label, Layout, Painter, PointerButton, Pos2, Rect, Response,
-    RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, ViewportBuilder, ViewportCommand,
+    pos2, vec2, Color32, CornerRadius, FontId, Galley, Painter, PointerButton, Pos2, Rect,
+    Response, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, ViewportBuilder,
+    ViewportCommand, WidgetInfo, WidgetType,
 };
 use resonance_core::messages::{
-    EndpointId, EndpointState, HotkeyConfig, SessionState, SessionView, Snapshot, UiCommand,
+    EndpointId, EndpointState, EndpointView, HotkeyConfig, ProcessKey, SavedEntryView,
+    SessionState, SessionView, Snapshot, ThemeMode, UiCommand,
 };
 
+use crate::app_icon::IconLoader;
 use crate::hotkey::{self, HotkeyControl};
-use crate::theme;
+use crate::theme::{self, metrics, Palette};
+use crate::SharedSettings;
 
-/// Fixed overlay size. The window is not resizable: a compact widget with a
-/// predictable footprint is the point of the overlay, and a fixed size keeps
-/// the transparent surface small.
-pub(crate) const OVERLAY_SIZE: Vec2 = Vec2::new(340.0, 400.0);
+/// Transparent border left around the panel in transparent mode, for its
+/// shadow to fall into. Nothing can be drawn outside the window.
+pub(crate) const PANEL_MARGIN: f32 = 8.0;
 
 /// Lowest backdrop opacity the user can dial in. Below this the controls
-/// become genuinely hard to hit against a busy desktop, so the slider stops
-/// here instead of allowing a fully invisible window.
+/// become genuinely hard to hit against a busy desktop.
 pub(crate) const MIN_OPACITY: f32 = 0.25;
 
 /// Default backdrop opacity for a fresh session.
 pub(crate) const DEFAULT_OPACITY: f32 = 0.88;
 
-/// Height of the drag handle and the two buttons that sit in it.
-const TITLE_STRIP_HEIGHT: f32 = 26.0;
-
-/// Height of one device row.
-const TAB_ROW_HEIGHT: f32 = 30.0;
-
-/// Floor on the height the mixer list is given, so that opening the settings
-/// on a short window still leaves a usable strip of the list rather than
-/// collapsing it to nothing.
-const MIN_LIST_HEIGHT: f32 = 80.0;
-
-/// Height reserved at the bottom of the panel while the settings are open.
-///
-/// The mixer list is capped to whatever is left, so that opening the settings
-/// shortens the list instead of pushing it off the bottom of the window. The
-/// settings block has fixed contents — four rows, a hint, and room for the
-/// one line of feedback the shortcut recorder can show — so a constant is
-/// enough; it is set a little generously, and erring high only leaves a small
-/// gap.
-const SETTINGS_BLOCK_HEIGHT: f32 = 196.0;
-
-/// Shown while the settings panel is waiting for a combination to be pressed.
+/// Shown while the settings view is waiting for a combination to be pressed.
 const RECORDING_PROMPT: &str = "Press a combination…";
 
 /// Shown when the key pressed while recording cannot be stored in a shortcut.
@@ -77,16 +60,23 @@ const MODIFIER_REQUIRED: &str = "Hold Ctrl, Alt or Shift as well.";
 /// not be registered at startup.
 const SHORTCUT_UNAVAILABLE: &str = "Could not register that shortcut; it may be in use.";
 
-/// Side length of the square icon buttons in the title strip.
-const ICON_BUTTON_SIZE: Vec2 = Vec2::splat(22.0);
+/// The window's inner size. In transparent mode it carries a margin around
+/// the panel for the shadow; in opaque mode the panel fills it.
+pub(crate) fn window_size(opaque: bool) -> Vec2 {
+    let panel = vec2(metrics::PANEL_WIDTH, metrics::PANEL_HEIGHT);
+    if opaque {
+        panel
+    } else {
+        panel + Vec2::splat(PANEL_MARGIN * 2.0)
+    }
+}
 
-/// Diameter of the area holding the default-endpoint marker dot. Larger than
-/// the dot itself so the device rows share a left margin with everything else;
-/// the marker is never clicked.
-const DEFAULT_MARKER_SIZE: f32 = 14.0;
-
-/// Size of the pill-shaped on/off switches.
-const SWITCH_SIZE: Vec2 = Vec2::new(30.0, 17.0);
+/// Which of the two views fills the panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Apps,
+    Settings,
+}
 
 /// Presentation state that survives the overlay window being destroyed and
 /// recreated, but not a process restart.
@@ -96,24 +86,19 @@ pub(crate) struct OverlayState {
     /// overlay is closed. Recording a new combination registers it here, so the
     /// change takes hold immediately rather than on the next start.
     hotkey: Arc<HotkeyControl>,
+    /// Settings shared with the tray icon and the corner widget.
+    shared: Arc<SharedSettings>,
     snapshot: Option<Snapshot>,
     selected_endpoint: Option<EndpointId>,
     opacity: f32,
     opaque_mode: bool,
-    /// Whether Resonance should launch automatically with Windows. Toggling
-    /// this in the settings panel sends the change to the backend, which is
-    /// responsible for storing it and for the actual registry write.
-    autostart: bool,
-    settings_open: bool,
-    /// Set while the settings panel is listening for the combination to store.
+    view: View,
+    /// Set while the settings view is listening for the combination to store.
     recording_hotkey: bool,
-    /// One line of feedback about the shortcut, shown under its row. Cleared
-    /// as soon as a combination is stored.
+    /// One line of feedback about the shortcut, shown under its row.
     hotkey_notice: Option<&'static str>,
-    /// Last known top-left corner of the overlay window, used to put it back
-    /// where the user left it when it is recreated.
+    /// Last known top-left corner of the overlay window.
     position: Option<Pos2>,
-    /// Set from inside the overlay when the user closes it.
     close_requested: bool,
     /// Set when a setting changed that only takes effect on a freshly created
     /// window, asking for the overlay to be rebuilt immediately.
@@ -121,16 +106,20 @@ pub(crate) struct OverlayState {
 }
 
 impl OverlayState {
-    pub(crate) fn new(tx: Sender<UiCommand>, hotkey: Arc<HotkeyControl>, autostart: bool) -> Self {
+    pub(crate) fn new(
+        tx: Sender<UiCommand>,
+        hotkey: Arc<HotkeyControl>,
+        shared: Arc<SharedSettings>,
+    ) -> Self {
         Self {
             tx,
             hotkey,
+            shared,
             snapshot: None,
             selected_endpoint: None,
             opacity: DEFAULT_OPACITY,
             opaque_mode: false,
-            autostart,
-            settings_open: false,
+            view: View::Apps,
             recording_hotkey: false,
             hotkey_notice: None,
             position: None,
@@ -145,6 +134,10 @@ impl OverlayState {
 
     pub(crate) fn opaque_mode(&self) -> bool {
         self.opaque_mode
+    }
+
+    pub(crate) fn shared(&self) -> &Arc<SharedSettings> {
+        &self.shared
     }
 
     pub(crate) fn take_close_request(&mut self) -> bool {
@@ -163,11 +156,9 @@ impl OverlayState {
 
     /// Alpha actually painted behind the controls.
     ///
-    /// In opaque mode the backdrop is fully solid: that is the whole point of
-    /// the mode, because on some GPU drivers a per-pixel transparent window
-    /// composites as solid black instead of blending with the desktop. Filling
-    /// every pixel with a solid colour makes the overlay readable no matter how
-    /// the driver treats the alpha channel.
+    /// In opaque mode the backdrop is fully solid: on some GPU drivers a
+    /// per-pixel transparent window composites as solid black instead of
+    /// blending, and a solid fill keeps the overlay readable regardless.
     pub(crate) fn backdrop_alpha(&self) -> u8 {
         if self.opaque_mode {
             255
@@ -176,22 +167,17 @@ impl OverlayState {
         }
     }
 
+    pub(crate) fn palette(&self) -> &'static Palette {
+        self.shared.appearance.palette()
+    }
+
     fn backdrop_color(&self) -> Color32 {
-        let surface = theme::SURFACE;
-        Color32::from_rgba_unmultiplied(
-            surface.r(),
-            surface.g(),
-            surface.b(),
-            self.backdrop_alpha(),
-        )
+        self.palette().surface_at(self.backdrop_alpha())
     }
 
     /// The endpoint whose sessions are listed, resolved against the current
-    /// snapshot.
-    ///
-    /// An explicit selection wins, but only while that endpoint still exists.
-    /// Otherwise the system default is shown, falling back to the first
-    /// endpoint so the overlay is never blank while endpoints exist.
+    /// snapshot: an explicit selection while that endpoint still exists, else
+    /// the system default, else the first endpoint.
     fn resolved_selection(&self, snapshot: &Snapshot) -> Option<EndpointId> {
         if let Some(selected) = &self.selected_endpoint {
             if snapshot.endpoints.iter().any(|e| &e.id == selected) {
@@ -208,13 +194,11 @@ impl OverlayState {
         snapshot.endpoints.first().map(|e| e.id.clone())
     }
 
-    /// Starts listening for the combination to store.
     fn start_recording_hotkey(&mut self) {
         self.recording_hotkey = true;
         self.hotkey_notice = None;
     }
 
-    /// Stops listening, leaving the shortcut as it was.
     fn cancel_recording_hotkey(&mut self) {
         self.recording_hotkey = false;
         self.hotkey_notice = None;
@@ -222,11 +206,9 @@ impl OverlayState {
 
     /// Puts a recorded combination into effect and asks the backend to keep it.
     ///
-    /// Registration is what decides whether the change happened: the command
-    /// is only sent once the system has accepted the combination, so a
-    /// shortcut that does not work is never saved. A refusal leaves the panel
-    /// recording, so the user can go straight to another combination rather
-    /// than having to press the button again.
+    /// The command is only sent once the system has accepted the combination,
+    /// so a shortcut that does not work is never saved. A refusal leaves the
+    /// recorder listening.
     fn store_recorded_hotkey(&mut self, config: HotkeyConfig) {
         if !hotkey::has_modifier(config) {
             self.hotkey_notice = Some(MODIFIER_REQUIRED);
@@ -243,15 +225,31 @@ impl OverlayState {
         self.send(UiCommand::SetHotkey(config));
     }
 
-    /// The line shown under the shortcut row, if there is one.
-    ///
-    /// A shortcut the system never accepted is reported even when the user has
-    /// not touched the recorder, because otherwise the row would name a
-    /// combination that does nothing.
+    /// The line shown under the shortcut row, if there is one. A shortcut the
+    /// system never accepted is reported even when the recorder is closed.
     fn hotkey_notice(&self) -> Option<&'static str> {
         self.hotkey_notice.or_else(|| {
             (!self.recording_hotkey && !self.hotkey.is_registered()).then_some(SHORTCUT_UNAVAILABLE)
         })
+    }
+
+    /// Records the "start with Windows" choice, made here or from the tray.
+    pub(crate) fn set_autostart(&self, enabled: bool) {
+        self.shared.autostart.store(enabled, Ordering::Relaxed);
+        self.send(UiCommand::SetAutostart(enabled));
+    }
+
+    /// Records the corner widget's visibility. The widget itself is off screen
+    /// while the panel is open; the loop that closes the panel puts it back
+    /// according to this.
+    pub(crate) fn set_widget_visible(&self, visible: bool) {
+        self.shared.widget_visible.store(visible, Ordering::Relaxed);
+        self.send(UiCommand::SetWidgetVisible(visible));
+    }
+
+    fn set_theme_mode(&self, mode: ThemeMode) {
+        self.shared.appearance.set_mode(mode);
+        self.send(UiCommand::SetThemeMode(mode));
     }
 
     fn send(&self, command: UiCommand) {
@@ -260,6 +258,8 @@ impl OverlayState {
         }
     }
 }
+
+// ------------------------------------------------------------ read model
 
 /// Sessions belonging to one endpoint, in snapshot order.
 fn sessions_for<'a>(snapshot: &'a Snapshot, endpoint: &EndpointId) -> Vec<&'a SessionView> {
@@ -270,15 +270,153 @@ fn sessions_for<'a>(snapshot: &'a Snapshot, endpoint: &EndpointId) -> Vec<&'a Se
         .collect()
 }
 
-/// Describes the overlay window.
-///
-/// Whether a window has a per-pixel alpha surface is fixed when it is created,
-/// which is why switching to opaque mode asks for the window to be rebuilt
-/// rather than trying to change it in place.
+/// Whether a process has a saved entry on an endpoint.
+fn is_saved(snapshot: &Snapshot, endpoint: &EndpointId, process: &ProcessKey) -> bool {
+    snapshot
+        .saved
+        .iter()
+        .any(|e| &e.endpoint == endpoint && &e.process == process)
+}
+
+/// Whether a process key names a program rather than standing in for one
+/// with its pid: only a named program can be saved.
+fn has_stable_name(process: &str) -> bool {
+    !process.starts_with("pid:")
+}
+
+/// How an application is named in a row: `spotify.exe` becomes `Spotify`,
+/// and a pid placeholder becomes `Process 1234`.
+fn display_name(process: &str) -> String {
+    if let Some(pid) = process.strip_prefix("pid:") {
+        return format!("Process {pid}");
+    }
+
+    let stem = match process.len().checked_sub(4) {
+        Some(at) if process.is_char_boundary(at) && process[at..].eq_ignore_ascii_case(".exe") => {
+            &process[..at]
+        }
+        _ => process,
+    };
+
+    let mut chars = stem.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => process.to_owned(),
+    }
+}
+
+/// The first letter of a display name, for the tile shown when there is no
+/// icon.
+fn initial(name: &str) -> String {
+    name.chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_else(|| "?".to_owned())
+}
+
+/// The part of a device's friendly name before its parenthesised driver or
+/// hardware name: `Speakers (Realtek(R) Audio)` becomes `Speakers`.
+fn base_name(name: &str) -> &str {
+    name.find(" (").map_or(name, |at| &name[..at]).trim()
+}
+
+/// The parenthesised tail of a friendly name, without its parentheses.
+fn qualifier(name: &str) -> Option<&str> {
+    let at = name.find(" (")?;
+    let inner = name[at + 2..].trim_end();
+    let inner = inner.strip_suffix(')').unwrap_or(inner);
+    (!inner.is_empty()).then_some(inner)
+}
+
+/// The label a device's tab carries: its base name — `Speakers`, `Headset`.
+/// When several devices share a base name, the first one in the list keeps it
+/// and each later one is named by its qualifier instead (`THX Spatial`), so
+/// no two tabs read the same; the full name is the last resort.
+fn tab_label(endpoint: &EndpointView, all: &[EndpointView]) -> String {
+    let name = endpoint.friendly_name.as_ref();
+    let base = base_name(name);
+
+    let first_with_base = all
+        .iter()
+        .find(|other| base_name(&other.friendly_name) == base)
+        .map(|other| &other.id);
+    if first_with_base == Some(&endpoint.id) {
+        return base.to_owned();
+    }
+
+    let taken = |label: &str| {
+        all.iter()
+            .any(|other| other.id != endpoint.id && base_name(&other.friendly_name) == label)
+    };
+    match qualifier(name) {
+        Some(q) if !taken(q) => q.to_owned(),
+        _ => name.to_owned(),
+    }
+}
+
+/// Which tabs fit on the row, given each tab's width, the row's width, the gap
+/// between tabs and the width of the overflow button. The selected tab is
+/// always among them, taking the last visible place if it would not otherwise
+/// fit.
+fn visible_tabs(
+    widths: &[f32],
+    selected: Option<usize>,
+    available: f32,
+    gap: f32,
+    overflow_width: f32,
+) -> Vec<usize> {
+    let fits = |indices: &[usize], overflow: bool| {
+        let tabs: f32 = indices.iter().map(|i| widths[*i]).sum::<f32>()
+            + gap * indices.len().saturating_sub(1) as f32;
+        let extra = if overflow { gap + overflow_width } else { 0.0 };
+        tabs + extra <= available
+    };
+
+    let all: Vec<usize> = (0..widths.len()).collect();
+    if fits(&all, false) {
+        return all;
+    }
+
+    let mut shown: Vec<usize> = Vec::new();
+    for index in 0..widths.len() {
+        shown.push(index);
+        if !fits(&shown, true) {
+            shown.pop();
+            break;
+        }
+    }
+
+    if let Some(selected) = selected {
+        if !shown.contains(&selected) {
+            shown.push(selected);
+            while shown.len() > 1 && !fits(&shown, true) {
+                let drop_at = shown.len() - 2;
+                shown.remove(drop_at);
+            }
+        }
+    }
+
+    shown
+}
+
+/// The footer's left-hand line for the apps view.
+fn footer_summary(live: usize, live_saved: usize, saved_total: usize, device: &str) -> String {
+    if live > 0 {
+        format!("{live_saved} of {live} saved on {device}")
+    } else if saved_total > 0 {
+        format!("{saved_total} saved on {device}")
+    } else {
+        format!("Nothing saved on {device}")
+    }
+}
+
+/// Describes the overlay window. Whether a window has a per-pixel alpha
+/// surface is fixed when it is created, which is why switching to opaque mode
+/// rebuilds the window.
 pub(crate) fn overlay_viewport(state: &OverlayState) -> ViewportBuilder {
     let mut builder = ViewportBuilder::default()
         .with_title("Resonance")
-        .with_inner_size(OVERLAY_SIZE)
+        .with_inner_size(window_size(state.opaque_mode))
         .with_decorations(false)
         .with_resizable(false)
         .with_transparent(!state.opaque_mode)
@@ -293,60 +431,47 @@ pub(crate) fn overlay_viewport(state: &OverlayState) -> ViewportBuilder {
     builder
 }
 
-/// Draws the whole overlay. Called by egui whenever the overlay window needs
-/// repainting.
-pub(crate) fn draw(ui: &mut Ui, state: &mut OverlayState) {
+// ---------------------------------------------------------------- drawing
+
+/// Draws the whole overlay. Called by egui whenever the window repaints.
+pub(crate) fn draw(ui: &mut Ui, state: &mut OverlayState, icons: &mut IconLoader) {
     remember_position(ui, state);
 
     if ui.ctx().input(|i| i.viewport().close_requested()) {
-        request_close(state);
+        state.close_requested = true;
     }
 
-    let panel = paint_panel(ui, state);
+    handle_escape(ui, state);
 
-    ui.scope_builder(
-        UiBuilder::new().max_rect(panel.shrink(theme::PANEL_PADDING)),
-        |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
+    let palette = state.palette();
+    let panel = paint_panel(ui, state, palette);
 
-            draw_title_strip(ui, state);
-            hairline(ui);
-
-            let Some(snapshot) = state.snapshot.clone() else {
-                placeholder(ui, "Waiting for the audio core…");
-                return;
-            };
-
-            if snapshot.endpoints.is_empty() {
-                placeholder(ui, "No active playback devices.");
-                return;
-            }
-
-            let selected = state.resolved_selection(&snapshot);
-
-            section_heading(ui, "OUTPUT");
-            draw_endpoint_tabs(ui, state, &snapshot, selected.as_ref());
-
-            if let Some(endpoint) = selected {
-                section_heading(ui, "APPS");
-                draw_session_rows(ui, state, &snapshot, &endpoint);
-            }
-
-            if state.settings_open {
-                draw_settings(ui, state);
-            }
-        },
-    );
+    match state.view {
+        View::Apps => draw_apps_view(ui, state, icons, palette, panel),
+        View::Settings => draw_settings_view(ui, state, palette, panel),
+    }
 }
 
-/// Paints the pane everything else is drawn on, and returns the rect it
-/// occupies.
+/// Escape steps back: out of settings, then closed. While the recorder is
+/// listening, Escape belongs to it.
+fn handle_escape(ui: &Ui, state: &mut OverlayState) {
+    if state.recording_hotkey || !ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        return;
+    }
+
+    match state.view {
+        View::Settings => state.view = View::Apps,
+        View::Apps => state.close_requested = true,
+    }
+}
+
+/// Paints the pane everything else is drawn on and returns its rect.
 ///
 /// In opaque mode the pane covers every pixel of the window with square
-/// corners and no shadow: rounded corners and a shadow both rely on the parts
-/// of the surface outside them staying transparent, which is exactly what a
-/// driver with broken transparency paints black.
-fn paint_panel(ui: &Ui, state: &OverlayState) -> Rect {
+/// corners and no shadow: both rely on the surface outside them staying
+/// transparent, which is exactly what a driver with broken transparency paints
+/// black.
+fn paint_panel(ui: &Ui, state: &OverlayState, palette: &Palette) -> Rect {
     let full = ui.max_rect();
 
     if state.opaque_mode {
@@ -355,413 +480,931 @@ fn paint_panel(ui: &Ui, state: &OverlayState) -> Rect {
         return full;
     }
 
-    let panel = full.shrink(theme::PANEL_MARGIN);
-    let radius = CornerRadius::same(theme::RADIUS_PANEL);
+    let panel = full.shrink(PANEL_MARGIN);
+    let radius = CornerRadius::same(metrics::RADIUS_PANEL);
+    let shadow = egui::Shadow {
+        offset: [0, 2],
+        blur: 12,
+        spread: 0,
+        color: Color32::from_black_alpha(match state.shared.appearance.variant() {
+            theme::Variant::Light => 26,
+            theme::Variant::Dark => 60,
+        }),
+    };
 
-    ui.painter()
-        .add(theme::PANEL_SHADOW.as_shape(panel, radius));
+    ui.painter().add(shadow.as_shape(panel, radius));
     ui.painter().rect(
         panel,
         radius,
         state.backdrop_color(),
-        theme::hairline(),
+        Stroke::new(1.0, palette.hairline),
         StrokeKind::Inside,
     );
 
     panel
 }
 
-/// Records where the user has dragged the window so it can be restored when
-/// the window is recreated.
 fn remember_position(ui: &Ui, state: &mut OverlayState) {
     if let Some(rect) = ui.ctx().input(|i| i.viewport().outer_rect) {
         state.position = Some(rect.min);
     }
 }
 
-fn request_close(state: &mut OverlayState) {
-    state.close_requested = true;
+// ------------------------------------------------------------ primitives
+
+/// Lays out one line of text, truncated with an ellipsis past `max_width`.
+fn line(ui: &Ui, text: &str, size: f32, color: Color32, max_width: f32) -> Arc<Galley> {
+    let format = TextFormat::simple(FontId::proportional(size), color);
+    let mut job = LayoutJob::single_section(text.to_owned(), format);
+    job.wrap = TextWrapping::truncate_at_width(max_width.max(1.0));
+    ui.painter().layout_job(job)
 }
 
-/// Reserves a full-width row of a given height and registers the row's own
-/// interaction, returning the rect to paint into and the row's response.
-///
-/// The row is made interactive *before* anything is put inside it, so that
-/// widgets added within it afterwards sit on top: a click landing on one of
-/// them is taken by that widget rather than by the row behind it.
-///
-/// The rect is reserved rather than allocated, because the layout space is
-/// claimed by [`fill_row`] instead. Claiming it in both places would leave the
-/// cursor wherever the second claim put it, which — the cursor being set
-/// outright rather than only ever moved forward — can pull the next row up
-/// into this one.
-fn begin_row(
+/// Lays out wrapped text within `width`.
+fn paragraph(ui: &Ui, text: &str, size: f32, color: Color32, width: f32) -> Arc<Galley> {
+    let format = TextFormat::simple(FontId::proportional(size), color);
+    let mut job = LayoutJob::single_section(text.to_owned(), format);
+    job.wrap = TextWrapping::wrap_at_width(width.max(1.0));
+    ui.painter().layout_job(job)
+}
+
+/// Draws a galley with its left edge at `x`, vertically centred on `center_y`.
+fn draw_left(painter: &Painter, galley: Arc<Galley>, x: f32, center_y: f32) -> Rect {
+    let rect = Rect::from_min_size(pos2(x, center_y - galley.size().y / 2.0), galley.size());
+    painter.galley(rect.min, galley, Color32::PLACEHOLDER);
+    rect
+}
+
+/// Draws a galley with its right edge at `x`, vertically centred on `center_y`.
+fn draw_right(painter: &Painter, galley: Arc<Galley>, x: f32, center_y: f32) -> Rect {
+    let size = galley.size();
+    let rect = Rect::from_min_size(pos2(x - size.x, center_y - size.y / 2.0), size);
+    painter.galley(rect.min, galley, Color32::PLACEHOLDER);
+    rect
+}
+
+fn draw_centered(painter: &Painter, galley: Arc<Galley>, center: Pos2) -> Rect {
+    let rect = Rect::from_center_size(center, galley.size());
+    painter.galley(rect.min, galley, Color32::PLACEHOLDER);
+    rect
+}
+
+fn hline(painter: &Painter, palette: &Palette, left: f32, right: f32, y: f32) {
+    painter.hline(left..=right, y, Stroke::new(1.0, palette.hairline));
+}
+
+/// Tags a painted control for screen readers.
+fn describe(response: &Response, kind: WidgetType, label: &str) {
+    let enabled = response.enabled();
+    response.widget_info(|| WidgetInfo::labeled(kind, enabled, label));
+}
+
+fn control_radius() -> CornerRadius {
+    CornerRadius::same(metrics::RADIUS_CONTROL)
+}
+
+fn square(center: Pos2, side: f32) -> Rect {
+    Rect::from_center_size(center, Vec2::splat(side))
+}
+
+// ---------------------------------------------------------------- glyphs
+
+/// Maps a point in the design's 20-unit icon grid into `rect`.
+fn grid(rect: Rect, x: f32, y: f32) -> Pos2 {
+    rect.min + vec2(x, y) * (rect.width() / 20.0)
+}
+
+fn grid_stroke(rect: Rect, width: f32, color: Color32) -> Stroke {
+    Stroke::new(width * rect.width() / 20.0, color)
+}
+
+/// Points along a circular arc, angles in radians from the positive x axis.
+fn arc(center: Pos2, radius: f32, from: f32, to: f32) -> Vec<Pos2> {
+    let steps = 12;
+    (0..=steps)
+        .map(|i| center + Vec2::angled(from + (to - from) * i as f32 / steps as f32) * radius)
+        .collect()
+}
+
+/// The two sound waves of the brand mark.
+fn paint_waves(painter: &Painter, rect: Rect, stroke: Stroke) {
+    let scale = rect.width() / 20.0;
+    let quarter = std::f32::consts::FRAC_PI_4;
+    painter.add(Shape::line(
+        arc(grid(rect, 6.6, 10.0), 4.8 * scale, -quarter, quarter),
+        stroke,
+    ));
+    painter.add(Shape::line(
+        arc(grid(rect, 6.9, 10.0), 8.6 * scale, -quarter, quarter),
+        stroke,
+    ));
+}
+
+/// The brand mark: a dot and two sound waves.
+fn paint_brand(painter: &Painter, rect: Rect, dot: Color32, waves: Color32, weight: f32) {
+    painter.circle_filled(grid(rect, 6.0, 10.0), 2.4 * rect.width() / 20.0, dot);
+    paint_waves(painter, rect, grid_stroke(rect, weight, waves));
+}
+
+/// The brand mark drawn as an outline, for the empty state.
+fn paint_brand_outline(painter: &Painter, rect: Rect, dot: Color32, waves: Color32) {
+    painter.circle_stroke(
+        grid(rect, 6.0, 10.0),
+        2.4 * rect.width() / 20.0,
+        grid_stroke(rect, 1.4, dot),
+    );
+    paint_waves(painter, rect, grid_stroke(rect, 1.4, waves));
+}
+
+fn paint_close(painter: &Painter, rect: Rect, color: Color32) {
+    let stroke = grid_stroke(rect, 1.5, color);
+    painter.line_segment([grid(rect, 5.0, 5.0), grid(rect, 15.0, 15.0)], stroke);
+    painter.line_segment([grid(rect, 15.0, 5.0), grid(rect, 5.0, 15.0)], stroke);
+}
+
+fn paint_back(painter: &Painter, rect: Rect, color: Color32) {
+    painter.add(Shape::line(
+        vec![
+            grid(rect, 12.5, 4.5),
+            grid(rect, 7.0, 10.0),
+            grid(rect, 12.5, 15.5),
+        ],
+        grid_stroke(rect, 1.6, color),
+    ));
+}
+
+/// A hub and a ring of teeth.
+fn paint_gear(painter: &Painter, rect: Rect, color: Color32) {
+    let scale = rect.width() / 20.0;
+    let center = grid(rect, 10.0, 10.0);
+    painter.circle_stroke(center, 2.6 * scale, grid_stroke(rect, 1.5, color));
+    let teeth = 8;
+    let span = 2.6 / 6.6;
+    for i in 0..teeth {
+        let middle = i as f32 * std::f32::consts::TAU / teeth as f32;
+        painter.add(Shape::line(
+            arc(
+                center,
+                6.6 * scale,
+                middle - span / 2.0,
+                middle + span / 2.0,
+            ),
+            grid_stroke(rect, 2.6, color),
+        ));
+    }
+}
+
+fn paint_speaker(painter: &Painter, rect: Rect, color: Color32, muted: bool) {
+    let stroke = grid_stroke(rect, 1.5, color);
+    painter.add(Shape::closed_line(
+        vec![
+            grid(rect, 3.0, 8.0),
+            grid(rect, 6.0, 8.0),
+            grid(rect, 10.0, 4.5),
+            grid(rect, 10.0, 15.5),
+            grid(rect, 6.0, 12.0),
+            grid(rect, 3.0, 12.0),
+        ],
+        stroke,
+    ));
+
+    if muted {
+        painter.line_segment([grid(rect, 13.5, 8.0), grid(rect, 17.5, 12.0)], stroke);
+        painter.line_segment([grid(rect, 17.5, 8.0), grid(rect, 13.5, 12.0)], stroke);
+    } else {
+        let scale = rect.width() / 20.0;
+        let center = grid(rect, 10.4, 10.0);
+        painter.add(Shape::line(arc(center, 3.6 * scale, -0.77, 0.77), stroke));
+        painter.add(Shape::line(arc(center, 7.0 * scale, -0.76, 0.76), stroke));
+    }
+}
+
+fn paint_trash(painter: &Painter, rect: Rect, color: Color32) {
+    let stroke = grid_stroke(rect, 1.5, color);
+    painter.line_segment([grid(rect, 4.5, 6.0), grid(rect, 15.5, 6.0)], stroke);
+    painter.add(Shape::line(
+        vec![
+            grid(rect, 8.0, 6.0),
+            grid(rect, 8.0, 4.2),
+            grid(rect, 12.0, 4.2),
+            grid(rect, 12.0, 6.0),
+        ],
+        stroke,
+    ));
+    painter.add(Shape::line(
+        vec![
+            grid(rect, 6.2, 6.0),
+            grid(rect, 7.0, 16.0),
+            grid(rect, 13.0, 16.0),
+            grid(rect, 13.8, 6.0),
+        ],
+        stroke,
+    ));
+}
+
+/// A ringed mark: an "i" for information, or an "!" for a problem.
+fn paint_ringed_mark(painter: &Painter, rect: Rect, color: Color32, alert: bool) {
+    let scale = rect.width() / 20.0;
+    painter.circle_stroke(
+        grid(rect, 10.0, 10.0),
+        7.2 * scale,
+        grid_stroke(rect, 1.5, color),
+    );
+    let (stem, dot) = if alert {
+        ((6.0, 11.0), 13.8)
+    } else {
+        ((9.0, 14.0), 6.4)
+    };
+    painter.line_segment(
+        [grid(rect, 10.0, stem.0), grid(rect, 10.0, stem.1)],
+        grid_stroke(rect, 1.5, color),
+    );
+    painter.circle_filled(grid(rect, 10.0, dot), 0.95 * scale, color);
+}
+
+// -------------------------------------------------------------- controls
+
+/// A square, frameless button that paints its own icon. A face appears only
+/// under the pointer.
+fn icon_button(
     ui: &mut Ui,
-    id_salt: impl std::hash::Hash + std::fmt::Debug,
-    height: f32,
-    sense: Sense,
-) -> (Rect, Response) {
-    let rect = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), height));
-    let response = ui.interact(rect, ui.make_persistent_id(id_salt), sense);
-    (rect, response)
+    palette: &Palette,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    paint: impl FnOnce(&Painter, Rect, Color32),
+) -> Response {
+    let response = ui.interact(rect, ui.id().with(id), Sense::click());
+    describe(&response, WidgetType::Button, label);
+
+    let fill = if response.is_pointer_button_down_on() {
+        palette.fill_pressed
+    } else if response.hovered() {
+        palette.fill_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, control_radius(), fill);
+
+    let color = if response.hovered() {
+        palette.ink_primary
+    } else {
+        palette.ink_secondary
+    };
+    paint(ui.painter(), square(rect.center(), 14.0), color);
+
+    response.on_hover_text(label)
 }
 
-/// Lays a row's contents out inside the rect [`begin_row`] reserved, centred
-/// vertically, and claims that full height from the layout.
-fn fill_row(ui: &mut Ui, rect: Rect, inset: f32, add_contents: impl FnOnce(&mut Ui)) {
-    ui.scope_builder(
-        UiBuilder::new().max_rect(rect.shrink2(Vec2::new(inset, 0.0))),
-        |ui| {
-            // Holds the row open to its full height even when its contents are
-            // shorter, which is what keeps every row the same size and the
-            // cursor where the next row expects it.
-            ui.set_min_height(rect.height());
-            ui.horizontal_centered(add_contents);
-        },
-    );
+/// A text button on a quiet face, 26 tall, laid out leftwards from `right`.
+fn text_button(
+    ui: &mut Ui,
+    palette: &Palette,
+    right: f32,
+    center_y: f32,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+) -> Response {
+    let galley = line(ui, label, metrics::TYPE_LABEL, palette.ink_primary, 200.0);
+    let size = vec2(galley.size().x + 20.0, 26.0);
+    let rect = Rect::from_min_size(pos2(right - size.x, center_y - size.y / 2.0), size);
+    let response = ui.interact(rect, ui.id().with(id), Sense::click());
+    describe(&response, WidgetType::Button, label);
+
+    let fill = if response.is_pointer_button_down_on() || response.hovered() {
+        palette.fill_pressed
+    } else {
+        palette.fill_hover
+    };
+    ui.painter().rect_filled(rect, control_radius(), fill);
+    draw_centered(ui.painter(), galley, rect.center());
+    response
 }
 
-/// A full-width rule, one pixel tall, in the same colour as every other edge.
-fn hairline(ui: &mut Ui) {
-    let (rect, _response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-    ui.painter()
-        .hline(rect.x_range(), rect.center().y, theme::hairline());
-}
+/// A pill-shaped on/off switch.
+fn switch(
+    ui: &mut Ui,
+    palette: &Palette,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    on: bool,
+) -> Response {
+    let response = ui.interact(rect, ui.id().with(id), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, on, label));
 
-/// The label that opens a group. Small, quiet and letter-spaced, so it reads
-/// as a heading without needing a heavier weight — which this single font cut
-/// cannot provide.
-fn section_heading(ui: &mut Ui, text: &str) {
-    ui.add_space(2.0);
-    ui.label(
-        RichText::new(text)
-            .small()
-            .color(theme::TEXT_SECONDARY)
-            .extra_letter_spacing(0.7),
-    );
-}
+    let how_on = ui.ctx().animate_bool_responsive(response.id, on);
+    let off = if response.hovered() {
+        palette.ink_disabled
+    } else {
+        palette.track
+    };
+    let track = off.lerp_to_gamma(palette.accent, how_on);
+    let radius = CornerRadius::same((rect.height() / 2.0) as u8);
+    ui.painter().rect_filled(rect, radius, track);
 
-/// Centred message shown in place of the contents when there are none.
-fn placeholder(ui: &mut Ui, text: &str) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(28.0);
-        ui.label(RichText::new(text).color(theme::TEXT_SECONDARY));
-    });
-}
-
-/// The drag handle plus the settings and close buttons.
-///
-/// The strip is made interactive *before* the buttons are added so that the
-/// buttons, being the later widgets, keep priority for clicks that land on
-/// them; only the bare strip starts a window drag.
-fn draw_title_strip(ui: &mut Ui, state: &mut OverlayState) {
-    let (strip_rect, strip_response) = begin_row(
-        ui,
-        "title-strip",
-        TITLE_STRIP_HEIGHT,
-        Sense::click_and_drag(),
-    );
-
-    if strip_response.drag_started_by(PointerButton::Primary) {
-        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-    }
-
-    fill_row(ui, strip_rect, 0.0, |ui| {
-        ui.label(
-            RichText::new("Resonance")
-                .heading()
-                .color(theme::TEXT_PRIMARY)
-                // A touch of negative tracking at this size tightens the title
-                // into a mark rather than a sentence.
-                .extra_letter_spacing(-0.2),
-        );
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if icon_button(ui, paint_close_icon)
-                .on_hover_text("Close overlay")
-                .clicked()
-            {
-                request_close(state);
-            }
-            if icon_button(ui, paint_settings_icon)
-                .on_hover_text("Settings")
-                .clicked()
-            {
-                state.settings_open = !state.settings_open;
-            }
-        });
-    });
-}
-
-/// A square button that paints its own icon rather than relying on a font
-/// glyph, so it renders correctly regardless of which glyphs the active font
-/// happens to contain.
-///
-/// It carries no frame at rest — a chip appears only under the pointer, which
-/// is what keeps two controls in the title strip from competing with the title
-/// itself. `paint_icon` receives the button's rect and the colour to draw with.
-fn icon_button(ui: &mut Ui, paint_icon: impl FnOnce(&Painter, Rect, Color32)) -> Response {
-    let (rect, response) = ui.allocate_exact_size(ICON_BUTTON_SIZE, Sense::click());
-
-    if ui.is_rect_visible(rect) {
-        let hovered = response.hovered();
-
-        let fill = if response.is_pointer_button_down_on() {
-            theme::FILL_PRESSED
-        } else if hovered {
-            theme::FILL_HOVER
-        } else {
-            Color32::TRANSPARENT
-        };
-
-        if fill != Color32::TRANSPARENT {
-            // Half the height, so the chip is a circle.
-            let radius = CornerRadius::same((rect.height() / 2.0) as u8);
-            ui.painter().rect_filled(rect, radius, fill);
-        }
-
-        let color = if hovered {
-            theme::TEXT_PRIMARY
-        } else {
-            theme::TEXT_SECONDARY
-        };
-        paint_icon(ui.painter(), rect, color);
-    }
+    let knob = (rect.height() - 4.0) / 2.0;
+    let travel = (rect.left() + 2.0 + knob)..=(rect.right() - 2.0 - knob);
+    let center = pos2(egui::lerp(travel, how_on), rect.center().y);
+    let face = theme::KNOB.lerp_to_gamma(palette.on_accent, how_on);
+    ui.painter().circle_filled(center, knob, face);
 
     response
 }
 
-/// The box every painted icon is drawn inside, so icons keep one optical size
-/// no matter how large the control around them is.
-fn glyph_rect(rect: Rect) -> Rect {
-    Rect::from_center_size(rect.center(), Vec2::splat(theme::GLYPH_SIZE))
+/// What a slider shows and how it may be changed.
+struct SliderSpec<'a> {
+    label: &'a str,
+    value: f32,
+    range: std::ops::RangeInclusive<f32>,
+    fill: Color32,
+    enabled: bool,
 }
 
-fn icon_stroke(color: Color32) -> Stroke {
-    Stroke::new(theme::ICON_STROKE_WIDTH, color)
-}
-
-/// Draws an "X" as two crossing diagonals, standing in for a close glyph.
-fn paint_close_icon(painter: &Painter, rect: Rect, color: Color32) {
-    // Inset slightly: a cross drawn to the full box reads larger than a round
-    // glyph of the same box, because its corners reach further.
-    let mark = glyph_rect(rect).shrink(1.4);
-    let stroke = icon_stroke(color);
-    painter.line_segment([mark.left_top(), mark.right_bottom()], stroke);
-    painter.line_segment([mark.right_top(), mark.left_bottom()], stroke);
-}
-
-/// Draws a small stroked hub with six radial teeth, standing in for a gear
-/// glyph. It only needs to read as "settings" at a glance, not reproduce a
-/// literal gear outline.
-fn paint_settings_icon(painter: &Painter, rect: Rect, color: Color32) {
-    let glyph = glyph_rect(rect);
-    let center = glyph.center();
-    let outer = glyph.width() / 2.0;
-    let stroke = icon_stroke(color);
-
-    painter.circle_stroke(center, outer * 0.58, stroke);
-
-    const TEETH: usize = 6;
-    for i in 0..TEETH {
-        let angle = i as f32 * std::f32::consts::TAU / TEETH as f32;
-        let direction = Vec2::angled(angle);
-        painter.line_segment(
-            [
-                center + direction * outer * 0.78,
-                center + direction * outer,
-            ],
-            stroke,
-        );
-    }
-}
-
-/// Draws the filled dot that marks the system default endpoint.
-fn draw_default_marker(ui: &mut Ui, is_default: bool) {
-    let (rect, _response) =
-        ui.allocate_exact_size(Vec2::splat(DEFAULT_MARKER_SIZE), Sense::hover());
-
-    if is_default && ui.is_rect_visible(rect) {
-        ui.painter()
-            .circle_filled(rect.center(), 3.0, theme::ACCENT);
-    }
-}
-
-/// A pill-shaped on/off switch, painted rather than assembled from a checkbox
-/// so that it matches the rounded, filled language of the sliders next to it.
-///
-/// `on_fill` is the colour the track takes once the switch is on, which is the
-/// only place a state colour appears in a row.
-fn switch(ui: &mut Ui, on: &mut bool, on_fill: Color32) -> Response {
-    let (rect, mut response) = ui.allocate_exact_size(SWITCH_SIZE, Sense::click());
-
-    if response.clicked() {
-        *on = !*on;
-        response.mark_changed();
-    }
-
-    if ui.is_rect_visible(rect) {
-        let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
-
-        let off_fill = if response.hovered() {
-            theme::FILL_PRESSED
-        } else {
-            theme::FILL_TRACK
-        };
-        let track = off_fill.lerp_to_gamma(on_fill, how_on);
-
-        let radius = CornerRadius::same((rect.height() / 2.0) as u8);
-        ui.painter().rect_filled(rect, radius, track);
-
-        let knob = rect.height() / 2.0 - 2.5;
-        let travel = (rect.left() + knob + 2.5)..=(rect.right() - knob - 2.5);
-        let center = Pos2::new(egui::lerp(travel, how_on), rect.center().y);
-        ui.painter()
-            .circle_filled(center, knob, theme::TEXT_PRIMARY);
-    }
-
-    response
-}
-
-/// Horizontal and vertical padding inside a row button.
-const ROW_BUTTON_PADDING: Vec2 = Vec2::new(9.0, 4.0);
-
-/// A small text button with a quiet face, used for the two actions that sit
-/// inside rows.
-///
-/// It is painted rather than built from a stock button because its face and
-/// its label both change together with its state, which a widget configured
-/// up front cannot do: `danger` turns the hover state red, marking the action
-/// that discards something, and a disabled button loses its face entirely
-/// instead of merely dimming.
-fn row_button(ui: &mut Ui, label: &str, enabled: bool, danger: bool) -> Response {
-    let galley = ui.painter().layout_no_wrap(
-        label.to_owned(),
-        egui::TextStyle::Small.resolve(ui.style()),
-        Color32::PLACEHOLDER,
-    );
-
-    // Still allocated when disabled, so a row's controls keep their positions
-    // whether or not the action is available, and so the reason can still be
-    // shown on hover.
+/// A rail with a round knob. Returns the new value while the user is changing
+/// it, by pointer or by the arrow keys once it has focus.
+fn slider(
+    ui: &mut Ui,
+    palette: &Palette,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    spec: SliderSpec<'_>,
+) -> Option<f32> {
+    let SliderSpec {
+        label,
+        value,
+        range,
+        fill,
+        enabled,
+    } = spec;
     let sense = if enabled {
-        Sense::click()
+        Sense::click_and_drag()
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(galley.size() + 2.0 * ROW_BUTTON_PADDING, sense);
+    let response = ui.interact(rect, ui.id().with(id), sense);
+    response.widget_info(|| WidgetInfo::slider(enabled, f64::from(value), label));
 
-    if ui.is_rect_visible(rect) {
-        let hovered = enabled && response.hovered();
+    let (min, max) = (*range.start(), *range.end());
+    let knob = metrics::SLIDER_KNOB / 2.0;
+    let left = rect.left() + knob;
+    let span = (rect.right() - knob - left).max(1.0);
 
-        let fill = if !enabled {
-            Color32::TRANSPARENT
-        } else if danger && hovered {
-            theme::DANGER_TINT
-        } else if response.is_pointer_button_down_on() {
-            theme::FILL_PRESSED
-        } else if hovered {
-            theme::FILL_HOVER
-        } else {
-            theme::FILL_RAISED
-        };
-
-        let text_color = if !enabled {
-            theme::TEXT_DISABLED
-        } else if danger && hovered {
-            theme::DANGER
-        } else {
-            theme::TEXT_PRIMARY
-        };
-
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(theme::RADIUS_CONTROL),
-            fill,
-            theme::hairline(),
-            StrokeKind::Inside,
-        );
-        ui.painter()
-            .galley(rect.center() - galley.size() / 2.0, galley, text_color);
-    }
-
-    response
-}
-
-fn draw_endpoint_tabs(
-    ui: &mut Ui,
-    state: &mut OverlayState,
-    snapshot: &Snapshot,
-    selected: Option<&EndpointId>,
-) {
-    ui.spacing_mut().item_spacing.y = 4.0;
-
-    for endpoint in snapshot.endpoints.iter() {
-        let is_selected = selected == Some(&endpoint.id);
-        let is_default = snapshot.default_endpoint.as_ref() == Some(&endpoint.id);
-
-        let (rect, response) = begin_row(
-            ui,
-            ("endpoint-row", endpoint.id.as_ref()),
-            TAB_ROW_HEIGHT,
-            Sense::click(),
-        );
-
-        if ui.is_rect_visible(rect) {
-            let (fill, stroke) = if is_selected {
-                (theme::ACCENT_TINT, Stroke::new(1.0, theme::ACCENT_EDGE))
-            } else if response.hovered() {
-                (theme::FILL_HOVER, Stroke::NONE)
-            } else {
-                (Color32::TRANSPARENT, Stroke::NONE)
-            };
-
-            ui.painter().rect(
-                rect,
-                CornerRadius::same(theme::RADIUS_CARD),
-                fill,
-                stroke,
-                StrokeKind::Inside,
-            );
+    let mut changed = None;
+    if enabled {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            if response.dragged() || response.clicked() || response.is_pointer_button_down_on() {
+                let t = ((pointer.x - left) / span).clamp(0.0, 1.0);
+                changed = Some(min + t * (max - min));
+            }
         }
 
-        fill_row(ui, rect, 8.0, |ui| {
-            // Laid out from the right so the button keeps its width and the
-            // device name takes whatever is left, truncating instead of
-            // pushing the button off the row.
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let can_switch = !is_default && endpoint.state == EndpointState::Active;
-                if row_button(ui, "Switch", can_switch, false)
-                    .on_hover_text("Make this the default playback device")
-                    .clicked()
-                {
-                    state.send(UiCommand::SwitchEndpoint(endpoint.id.clone()));
-                }
-
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    draw_default_marker(ui, is_default);
-
-                    let color = if endpoint.state == EndpointState::Active {
-                        theme::TEXT_PRIMARY
-                    } else {
-                        theme::TEXT_DISABLED
-                    };
-                    ui.add(
-                        Label::new(RichText::new(endpoint.friendly_name.as_ref()).color(color))
-                            .truncate(),
-                    )
-                    .on_hover_text(endpoint_state_text(endpoint.state));
-                });
+        if response.has_focus() {
+            let step = ui.ctx().input(|i| {
+                let size = if i.modifiers.shift { 0.1 } else { 0.01 };
+                let up = i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowUp);
+                let down =
+                    i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowDown);
+                (f32::from(u8::from(up)) - f32::from(u8::from(down))) * size
             });
+            if step != 0.0 {
+                changed = Some((value + step * (max - min)).clamp(min, max));
+            }
+        }
+    }
+
+    let shown = changed.unwrap_or(value).clamp(min, max);
+    let t = if max > min {
+        (shown - min) / (max - min)
+    } else {
+        0.0
+    };
+    let x = left + t * span;
+    let y = rect.center().y;
+    let half = metrics::SLIDER_TRACK / 2.0;
+    let track = Rect::from_min_max(pos2(rect.left(), y - half), pos2(rect.right(), y + half));
+    let radius = CornerRadius::same(2);
+    ui.painter().rect_filled(track, radius, palette.track);
+    ui.painter().rect_filled(
+        Rect::from_min_max(track.min, pos2(x.max(track.left() + 4.0), track.max.y)),
+        radius,
+        if enabled { fill } else { palette.ink_disabled },
+    );
+
+    let knob_center = pos2(x, y);
+    ui.painter().circle_filled(
+        knob_center + vec2(0.0, 1.0),
+        knob + 0.5,
+        Color32::from_black_alpha(36),
+    );
+    let ring = if response.hovered() || response.dragged() || response.has_focus() {
+        Color32::from_black_alpha(70)
+    } else {
+        Color32::from_black_alpha(46)
+    };
+    ui.painter()
+        .circle(knob_center, knob, theme::KNOB, Stroke::new(1.0, ring));
+
+    changed.filter(|new| (new - value).abs() > f32::EPSILON)
+}
+
+// ----------------------------------------------------------- title bars
+
+/// The drag handle across the top of the panel. Registered first, so the
+/// buttons added over it afterwards keep priority for their own clicks.
+fn title_drag_area(ui: &mut Ui, rect: Rect) {
+    let response = ui.interact(rect, ui.id().with("title-bar"), Sense::click_and_drag());
+    if response.drag_started_by(PointerButton::Primary) {
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+}
+
+/// The square slot for a title-bar button, `index` places in from the right.
+fn title_button_rect(bar: Rect, index: usize) -> Rect {
+    let size = metrics::ICON_BUTTON;
+    let right = bar.right() - 6.0 - index as f32 * (size + 2.0);
+    Rect::from_min_size(
+        pos2(right - size, bar.center().y - size / 2.0),
+        Vec2::splat(size),
+    )
+}
+
+fn close_button(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, bar: Rect) {
+    let rect = title_button_rect(bar, 0);
+    if icon_button(ui, palette, rect, "close", "Close", paint_close).clicked() {
+        state.close_requested = true;
+    }
+}
+
+fn draw_apps_title(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, bar: Rect) {
+    title_drag_area(ui, bar);
+
+    let mark = Rect::from_min_size(
+        pos2(bar.left() + 14.0, bar.center().y - 8.0),
+        Vec2::splat(16.0),
+    );
+    paint_brand(ui.painter(), mark, palette.accent, palette.ink_primary, 1.6);
+    let title = line(
+        ui,
+        "Resonance",
+        metrics::TYPE_BODY,
+        palette.ink_primary,
+        200.0,
+    );
+    draw_left(ui.painter(), title, mark.right() + 8.0, bar.center().y);
+
+    close_button(ui, state, palette, bar);
+    let gear = title_button_rect(bar, 1);
+    if icon_button(ui, palette, gear, "settings", "Settings", paint_gear).clicked() {
+        state.view = View::Settings;
+    }
+}
+
+fn draw_settings_title(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, bar: Rect) {
+    title_drag_area(ui, bar);
+
+    let back = Rect::from_min_size(
+        pos2(
+            bar.left() + 6.0,
+            bar.center().y - metrics::ICON_BUTTON / 2.0,
+        ),
+        Vec2::splat(metrics::ICON_BUTTON),
+    );
+    if icon_button(ui, palette, back, "back", "Back to apps", paint_back).clicked() {
+        state.cancel_recording_hotkey();
+        state.view = View::Apps;
+    }
+    let title = line(
+        ui,
+        "Settings",
+        metrics::TYPE_BODY,
+        palette.ink_primary,
+        200.0,
+    );
+    draw_left(ui.painter(), title, back.right() + 6.0, bar.center().y);
+
+    close_button(ui, state, palette, bar);
+}
+
+// ------------------------------------------------------------- apps view
+
+fn draw_apps_view(
+    ui: &mut Ui,
+    state: &mut OverlayState,
+    icons: &mut IconLoader,
+    palette: &Palette,
+    panel: Rect,
+) {
+    let bar = Rect::from_min_size(panel.min, vec2(panel.width(), metrics::TITLE_BAR));
+    draw_apps_title(ui, state, palette, bar);
+
+    let footer = Rect::from_min_max(
+        pos2(panel.left(), panel.bottom() - metrics::FOOTER),
+        panel.max,
+    );
+    let hotkey_text = if state.hotkey.is_registered() {
+        hotkey::describe(state.hotkey.config())
+    } else {
+        String::new()
+    };
+
+    let Some(snapshot) = state.snapshot.clone() else {
+        draw_message(
+            ui,
+            palette,
+            panel,
+            bar.bottom(),
+            "Starting",
+            "Waiting for the audio core…",
+        );
+        return;
+    };
+
+    if snapshot.endpoints.is_empty() {
+        draw_message(
+            ui,
+            palette,
+            panel,
+            bar.bottom(),
+            "No playback devices",
+            "Connect speakers or headphones and they appear here.",
+        );
+        return;
+    }
+
+    let mut y = bar.bottom();
+    if !snapshot.switching_available {
+        y = draw_profile_only_strip(ui, palette, panel, y);
+    }
+
+    let Some(selected) = state.resolved_selection(&snapshot) else {
+        return;
+    };
+    let Some(endpoint) = snapshot
+        .endpoints
+        .iter()
+        .find(|e| e.id == selected)
+        .cloned()
+    else {
+        return;
+    };
+    let label = tab_label(&endpoint, &snapshot.endpoints);
+
+    draw_device_tabs(ui, state, palette, &snapshot, &selected, panel, y);
+    y += metrics::DEVICE_TAB;
+
+    let device_line = Rect::from_min_size(
+        pos2(panel.left(), y),
+        vec2(panel.width(), metrics::DEVICE_LINE),
+    );
+    draw_device_line(ui, state, palette, &snapshot, &endpoint, device_line);
+
+    let list = Rect::from_min_max(
+        pos2(panel.left() + 8.0, device_line.bottom()),
+        pos2(panel.right() - 8.0, footer.top()),
+    );
+    let sessions = sessions_for(&snapshot, &selected);
+    let saved_here: Vec<&SavedEntryView> = snapshot
+        .saved
+        .iter()
+        .filter(|entry| entry.endpoint == selected)
+        .collect();
+
+    if sessions.is_empty() {
+        draw_empty_state(ui, state, palette, list, &label, &saved_here);
+    } else {
+        let rows = SessionRows {
+            snapshot: &snapshot,
+            endpoint: &selected,
+            sessions: &sessions,
+        };
+        draw_session_list(ui, state, icons, palette, &rows, list);
+    }
+
+    let live_saved = sessions
+        .iter()
+        .filter(|s| is_saved(&snapshot, &selected, &s.process))
+        .count();
+    let summary = footer_summary(sessions.len(), live_saved, saved_here.len(), &label);
+    draw_footer(ui, palette, footer, &summary, &hotkey_text, true);
+}
+
+/// A centred heading and caption in place of the content.
+fn draw_message(ui: &Ui, palette: &Palette, panel: Rect, top: f32, title: &str, body: &str) {
+    let center_x = panel.center().x;
+    let title = line(
+        ui,
+        title,
+        metrics::TYPE_TITLE,
+        palette.ink_primary,
+        panel.width() - 36.0,
+    );
+    let rect = draw_centered(ui.painter(), title, pos2(center_x, top + 60.0));
+    let body = paragraph(
+        ui,
+        body,
+        metrics::TYPE_LABEL,
+        palette.ink_secondary,
+        panel.width() - 48.0,
+    );
+    let size = body.size();
+    ui.painter().galley(
+        pos2(center_x - size.x / 2.0, rect.bottom() + 6.0),
+        body,
+        Color32::PLACEHOLDER,
+    );
+}
+
+/// The neutral note shown in profile-only mode. Returns the y below it.
+fn draw_profile_only_strip(ui: &Ui, palette: &Palette, panel: Rect, top: f32) -> f32 {
+    let left = panel.left() + 10.0;
+    let right = panel.right() - 10.0;
+    let text_left = left + 10.0 + 16.0 + 10.0;
+    let caption = paragraph(
+        ui,
+        "Windows did not allow switching devices from here. \
+         Levels still follow when you switch in Windows.",
+        metrics::TYPE_CAPTION,
+        palette.ink_secondary,
+        right - 10.0 - text_left,
+    );
+    let heading = line(
+        ui,
+        "Profile-only mode",
+        metrics::TYPE_LABEL,
+        palette.ink_primary,
+        right - text_left,
+    );
+
+    let heading_height = heading.size().y;
+    let height = 8.0 + heading_height + 2.0 + caption.size().y + 8.0;
+    let rect = Rect::from_min_max(pos2(left, top), pos2(right, top + height));
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(metrics::RADIUS_CARD),
+        palette.fill_hover,
+        Stroke::new(1.0, palette.hairline),
+        StrokeKind::Inside,
+    );
+    paint_ringed_mark(
+        painter,
+        Rect::from_min_size(pos2(left + 10.0, top + 9.0), Vec2::splat(16.0)),
+        palette.ink_secondary,
+        false,
+    );
+    painter.galley(pos2(text_left, top + 8.0), heading, Color32::PLACEHOLDER);
+    painter.galley(
+        pos2(text_left, top + 8.0 + heading_height + 2.0),
+        caption,
+        Color32::PLACEHOLDER,
+    );
+
+    rect.bottom() + 10.0
+}
+
+/// One tab per device; the Windows default carries the brand mark in the
+/// accent. Devices that do not fit go behind a "+N" menu.
+fn draw_device_tabs(
+    ui: &mut Ui,
+    state: &mut OverlayState,
+    palette: &Palette,
+    snapshot: &Snapshot,
+    selected: &EndpointId,
+    panel: Rect,
+    top: f32,
+) {
+    const GAP: f32 = 4.0;
+    const MARK: f32 = 12.0;
+    const MAX_LABEL: f32 = 130.0;
+
+    let left = panel.left() + 10.0;
+    let available = panel.width() - 20.0;
+    let is_default =
+        |endpoint: &EndpointView| snapshot.default_endpoint.as_ref() == Some(&endpoint.id);
+
+    let labels: Vec<String> = snapshot
+        .endpoints
+        .iter()
+        .map(|e| tab_label(e, &snapshot.endpoints))
+        .collect();
+    let widths: Vec<f32> = snapshot
+        .endpoints
+        .iter()
+        .zip(&labels)
+        .map(|(endpoint, label)| {
+            let text = line(
+                ui,
+                label,
+                metrics::TYPE_LABEL,
+                palette.ink_primary,
+                MAX_LABEL,
+            );
+            let mark = if is_default(endpoint) {
+                MARK + 6.0
+            } else {
+                0.0
+            };
+            20.0 + mark + text.size().x
+        })
+        .collect();
+    let overflow_width = |count: usize| {
+        let text = line(
+            ui,
+            &format!("+{count}"),
+            metrics::TYPE_LABEL,
+            palette.ink_secondary,
+            60.0,
+        );
+        text.size().x + 16.0
+    };
+    let selected_index = snapshot.endpoints.iter().position(|e| &e.id == selected);
+    let shown = visible_tabs(&widths, selected_index, available, GAP, overflow_width(9));
+
+    let mut x = left;
+    for &index in &shown {
+        let endpoint = &snapshot.endpoints[index];
+        let is_selected = &endpoint.id == selected;
+        let rect = Rect::from_min_size(pos2(x, top), vec2(widths[index], metrics::DEVICE_TAB));
+        x = rect.right() + GAP;
+
+        let response = ui.interact(
+            rect,
+            ui.id().with(("tab", endpoint.id.as_ref())),
+            Sense::click(),
+        );
+        response.widget_info(|| {
+            WidgetInfo::selected(
+                WidgetType::SelectableLabel,
+                true,
+                is_selected,
+                &labels[index],
+            )
         });
 
-        if response.clicked() {
+        if is_selected {
+            ui.painter().rect(
+                rect,
+                control_radius(),
+                palette.surface_raised,
+                Stroke::new(1.0, palette.hairline),
+                StrokeKind::Inside,
+            );
+        } else if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, control_radius(), palette.fill_hover);
+        }
+
+        let ink = if endpoint.state != EndpointState::Active {
+            palette.ink_disabled
+        } else if is_selected || response.hovered() {
+            palette.ink_primary
+        } else {
+            palette.ink_secondary
+        };
+
+        let mut text_left = rect.left() + 10.0;
+        if is_default(endpoint) {
+            let mark = Rect::from_min_size(
+                pos2(text_left, rect.center().y - MARK / 2.0),
+                Vec2::splat(MARK),
+            );
+            paint_brand(ui.painter(), mark, palette.accent, palette.accent, 1.8);
+            text_left = mark.right() + 6.0;
+        }
+        let text = line(ui, &labels[index], metrics::TYPE_LABEL, ink, MAX_LABEL);
+        draw_left(ui.painter(), text, text_left, rect.center().y);
+
+        let hint = if is_default(endpoint) {
+            format!("{} (default)", endpoint.friendly_name)
+        } else {
+            endpoint.friendly_name.to_string()
+        };
+        if response.on_hover_text(hint).clicked() {
             state.selected_endpoint = Some(endpoint.id.clone());
         }
     }
 
-    ui.spacing_mut().item_spacing.y = 8.0;
+    let hidden: Vec<usize> = (0..snapshot.endpoints.len())
+        .filter(|i| !shown.contains(i))
+        .collect();
+    if hidden.is_empty() {
+        return;
+    }
+
+    let rect = Rect::from_min_size(
+        pos2(x, top),
+        vec2(overflow_width(hidden.len()), metrics::DEVICE_TAB),
+    );
+    let response = ui.interact(rect, ui.id().with("more-devices"), Sense::click());
+    describe(&response, WidgetType::Button, "More devices");
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, control_radius(), palette.fill_hover);
+    }
+    let more = line(
+        ui,
+        &format!("+{}", hidden.len()),
+        metrics::TYPE_LABEL,
+        palette.ink_secondary,
+        60.0,
+    );
+    draw_centered(ui.painter(), more, rect.center());
+
+    egui::Popup::menu(&response).width(220.0).show(|ui| {
+        for index in hidden {
+            let endpoint = &snapshot.endpoints[index];
+            let text = if is_default(endpoint) {
+                format!("{} (default)", endpoint.friendly_name)
+            } else {
+                endpoint.friendly_name.to_string()
+            };
+            let button =
+                egui::Button::new(egui::RichText::new(text).size(metrics::TYPE_LABEL)).frame(false);
+            if ui.add(button).clicked() {
+                state.selected_endpoint = Some(endpoint.id.clone());
+            }
+        }
+    });
+}
+
+/// The selected device's full name, and either its default status or the
+/// action that makes it the default.
+fn draw_device_line(
+    ui: &mut Ui,
+    state: &mut OverlayState,
+    palette: &Palette,
+    snapshot: &Snapshot,
+    endpoint: &EndpointView,
+    rect: Rect,
+) {
+    let is_default = snapshot.default_endpoint.as_ref() == Some(&endpoint.id);
+    let y = rect.center().y;
+
+    let mut right = rect.right() - 14.0;
+    if is_default {
+        let status = if snapshot.switching_available {
+            "Default output"
+        } else {
+            "Default, set in Windows"
+        };
+        let text = line(
+            ui,
+            status,
+            metrics::TYPE_CAPTION,
+            palette.ink_secondary,
+            160.0,
+        );
+        right = draw_right(ui.painter(), text, right, y).left() - 8.0;
+    } else if endpoint.state != EndpointState::Active {
+        let text = line(
+            ui,
+            endpoint_state_text(endpoint.state),
+            metrics::TYPE_CAPTION,
+            palette.ink_disabled,
+            120.0,
+        );
+        right = draw_right(ui.painter(), text, right, y).left() - 8.0;
+    } else if snapshot.switching_available {
+        let text = line(
+            ui,
+            "Make default",
+            metrics::TYPE_LABEL,
+            palette.accent,
+            160.0,
+        );
+        let size = vec2(text.size().x + 16.0, 24.0);
+        let button = Rect::from_min_size(pos2(rect.right() - 8.0 - size.x, y - size.y / 2.0), size);
+        let response = ui.interact(button, ui.id().with("make-default"), Sense::click());
+        describe(&response, WidgetType::Button, "Make default");
+        let fill = if response.hovered() || response.is_pointer_button_down_on() {
+            theme::with_alpha(
+                palette.accent,
+                f32::from(palette.accent_tint.a()) / 255.0 * 1.6,
+            )
+        } else {
+            palette.accent_tint
+        };
+        ui.painter().rect_filled(button, control_radius(), fill);
+        draw_centered(ui.painter(), text, button.center());
+        if response
+            .on_hover_text("Make this the default playback device")
+            .clicked()
+        {
+            state.send(UiCommand::SwitchEndpoint(endpoint.id.clone()));
+        }
+        right = button.left() - 8.0;
+    }
+
+    let name_left = rect.left() + 14.0;
+    let name = line(
+        ui,
+        &endpoint.friendly_name,
+        metrics::TYPE_CAPTION,
+        palette.ink_secondary,
+        right - name_left,
+    );
+    draw_left(ui.painter(), name, name_left, y);
 }
 
 fn endpoint_state_text(state: EndpointState) -> &'static str {
@@ -773,278 +1416,845 @@ fn endpoint_state_text(state: EndpointState) -> &'static str {
     }
 }
 
-fn draw_session_rows(
+/// The sessions to list and what they are read against.
+struct SessionRows<'a> {
+    snapshot: &'a Snapshot,
+    endpoint: &'a EndpointId,
+    sessions: &'a [&'a SessionView],
+}
+
+fn draw_session_list(
     ui: &mut Ui,
     state: &mut OverlayState,
-    snapshot: &Snapshot,
-    endpoint: &EndpointId,
+    icons: &mut IconLoader,
+    palette: &Palette,
+    rows: &SessionRows<'_>,
+    list: Rect,
 ) {
-    let sessions = sessions_for(snapshot, endpoint);
+    ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .max_height(list.height())
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for session in rows.sessions {
+                    let saved = is_saved(rows.snapshot, rows.endpoint, &session.process);
+                    draw_session_row(ui, state, icons, palette, rows.endpoint, session, saved);
+                }
+            });
+    });
+}
 
-    if sessions.is_empty() {
-        ui.label(
-            RichText::new("No applications are playing on this device.")
-                .color(theme::TEXT_SECONDARY),
-        );
+/// What the small mark after an application's name says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SavedMark {
+    Saved,
+    Unsaved,
+    NoStableName,
+}
+
+fn saved_mark(process: &str, saved: bool) -> SavedMark {
+    if !has_stable_name(process) {
+        SavedMark::NoStableName
+    } else if saved {
+        SavedMark::Saved
+    } else {
+        SavedMark::Unsaved
+    }
+}
+
+fn paint_saved_mark(painter: &Painter, palette: &Palette, center: Pos2, mark: SavedMark) {
+    match mark {
+        SavedMark::Saved => {
+            painter.circle_filled(center, 3.5, palette.accent);
+        }
+        SavedMark::Unsaved => {
+            painter.circle_stroke(center, 2.75, Stroke::new(1.5, palette.ink_secondary));
+        }
+        SavedMark::NoStableName => {
+            painter.rect_filled(
+                Rect::from_center_size(center, vec2(7.0, 1.5)),
+                CornerRadius::same(1),
+                palette.ink_disabled,
+            );
+        }
+    }
+}
+
+/// An application's icon, or its initial on a tile.
+fn paint_app_icon(
+    ui: &Ui,
+    palette: &Palette,
+    rect: Rect,
+    texture: Option<egui::TextureId>,
+    name: &str,
+) {
+    if let Some(texture) = texture {
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        ui.painter().image(texture, rect, uv, Color32::WHITE);
         return;
     }
 
-    // While the settings are open they take the bottom of the panel, so the
-    // list gets what remains rather than growing under them.
-    let reserved = if state.settings_open {
-        SETTINGS_BLOCK_HEIGHT
-    } else {
-        0.0
-    };
-    let height = (ui.available_height() - reserved).max(MIN_LIST_HEIGHT);
-
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .max_height(height)
-        .show(ui, |ui| {
-            for session in sessions {
-                draw_session_card(ui, state, endpoint, session);
-            }
-        });
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(metrics::RADIUS_TILE),
+        palette.surface_raised,
+        Stroke::new(1.0, palette.hairline),
+        StrokeKind::Inside,
+    );
+    let letter = line(
+        ui,
+        &initial(name),
+        (rect.height() * 0.55).round(),
+        palette.ink_secondary,
+        rect.width(),
+    );
+    draw_centered(ui.painter(), letter, rect.center());
 }
 
-/// One application: its name and current level on the first line, its controls
-/// on the second.
-fn draw_session_card(
+/// One application: icon, name, saved mark, level, forget and mute on the
+/// first line; the level slider on the second.
+fn draw_session_row(
     ui: &mut Ui,
     state: &mut OverlayState,
+    icons: &mut IconLoader,
+    palette: &Palette,
     endpoint: &EndpointId,
     session: &SessionView,
+    saved: bool,
 ) {
-    // The card takes its height from what it holds rather than from a constant,
-    // so a change to a control's size or to the text size cannot leave content
-    // hanging over the edge of its own background.
-    egui::Frame::new()
-        .fill(theme::FILL_RAISED)
-        .stroke(theme::hairline())
-        .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
-        .inner_margin(egui::Margin::same(theme::CARD_PADDING))
-        .show(ui, |ui| {
-            // Cards span the list rather than shrinking to their own contents, so
-            // their right edges line up.
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 6.0;
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), metrics::APP_ROW), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
 
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if row_button(ui, "Forget", true, true)
-                        .on_hover_text("Drop this application's saved entry for this device")
-                        .clicked()
-                    {
-                        state.send(UiCommand::ForgetProfileEntry {
-                            endpoint: endpoint.clone(),
-                            process: session.process.clone(),
-                        });
-                    }
+    let hovered = ui.rect_contains_pointer(rect);
+    if hovered {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(metrics::RADIUS_CARD),
+            palette.fill_hover,
+        );
+    }
 
-                    ui.label(
-                        RichText::new(format!("{:.0}%", session.volume * 100.0))
-                            .small()
-                            .color(theme::TEXT_SECONDARY),
-                    );
+    let id = ("session", session.instance.as_ref());
+    let name = display_name(&session.process);
+    let mark = saved_mark(&session.process, saved);
+    let line_y = rect.top() + 8.0 + 12.0;
 
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        let color = if session.state == SessionState::Active {
-                            theme::TEXT_PRIMARY
-                        } else {
-                            theme::TEXT_DISABLED
-                        };
-                        let name = ui.add(
-                            Label::new(RichText::new(session.process.as_ref()).color(color))
-                                .truncate(),
-                        );
-                        if session.state != SessionState::Active {
-                            name.on_hover_text("This session is not currently playing");
-                        }
-                    });
-                });
-            });
-
-            ui.horizontal(|ui| {
-                let mut muted = session.muted;
-                let hint = if muted { "Unmute" } else { "Mute" };
-                if switch(ui, &mut muted, theme::DANGER)
-                    .on_hover_text(hint)
-                    .changed()
-                {
-                    state.send(UiCommand::SetSessionMute {
-                        endpoint: endpoint.clone(),
-                        process: session.process.clone(),
-                        muted,
-                    });
-                }
-
-                // The rail takes whatever the switch left, so every card's slider
-                // ends on the same line down the right edge. A point is held back
-                // so a rounding difference cannot push it past the card's edge.
-                ui.spacing_mut().slider_width = (ui.available_width() - 1.0).max(40.0);
-
-                let mut volume = session.volume;
-                let slider = ui.add(
-                    egui::Slider::new(&mut volume, 0.0..=1.0)
-                        .show_value(false)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                );
-                if slider.changed() {
-                    state.send(UiCommand::SetSessionVolume {
-                        endpoint: endpoint.clone(),
-                        process: session.process.clone(),
-                        volume,
-                    });
-                }
-            });
-        });
-}
-
-fn draw_settings(ui: &mut Ui, state: &mut OverlayState) {
-    hairline(ui);
-    section_heading(ui, "SETTINGS");
-
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Opacity").color(theme::TEXT_PRIMARY));
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(60.0);
-
-            let mut opacity = state.opacity;
-            if ui
-                .add(
-                    egui::Slider::new(&mut opacity, MIN_OPACITY..=1.0)
-                        .show_value(false)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                )
-                .changed()
-            {
-                state.set_opacity(opacity);
-            }
-        });
-    });
-
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Opaque mode").color(theme::TEXT_PRIMARY));
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let mut opaque_mode = state.opaque_mode;
-            if switch(ui, &mut opaque_mode, theme::ACCENT)
-                .on_hover_text(
-                    "Draw a solid background instead of blending with the desktop. \
-                     Use this if the overlay appears as a black rectangle.",
-                )
-                .changed()
-            {
-                state.opaque_mode = opaque_mode;
-                // Per-pixel transparency is decided when the window is created,
-                // so the change only takes effect on a rebuilt window.
-                state.restart_requested = true;
-            }
-        });
-    });
-
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Start with Windows").color(theme::TEXT_PRIMARY));
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let mut autostart = state.autostart;
-            if switch(ui, &mut autostart, theme::ACCENT)
-                .on_hover_text("Launch Resonance automatically when you sign in.")
-                .changed()
-            {
-                state.autostart = autostart;
-                state.send(UiCommand::SetAutostart(autostart));
-            }
-        });
-    });
-
-    draw_hotkey_row(ui, state);
-
-    ui.add_space(2.0);
-    ui.label(
-        RichText::new("Drag the title bar to move the overlay.")
-            .small()
-            .color(theme::TEXT_SECONDARY),
+    // Icon.
+    let icon_rect = Rect::from_min_size(
+        pos2(rect.left() + 10.0, line_y - metrics::APP_ICON / 2.0),
+        Vec2::splat(metrics::APP_ICON),
     );
+    let texture = icons.icon(session.pid, ui.ctx().pixels_per_point(), metrics::APP_ICON);
+    paint_app_icon(ui, palette, icon_rect, texture, &name);
+
+    // Right-hand controls, from the edge inwards.
+    let button = |right: f32| {
+        Rect::from_min_size(
+            pos2(
+                right - metrics::ROW_BUTTON,
+                line_y - metrics::ROW_BUTTON / 2.0,
+            ),
+            Vec2::splat(metrics::ROW_BUTTON),
+        )
+    };
+    let mute_rect = button(rect.right() - 6.0);
+    let mut right = mute_rect.left() - metrics::SPACE_ICON_GAP;
+    if mute_button(ui, palette, mute_rect, (id, "mute"), session.muted).clicked() {
+        state.send(UiCommand::SetSessionMute {
+            endpoint: endpoint.clone(),
+            process: session.process.clone(),
+            muted: !session.muted,
+        });
+    }
+
+    if hovered && mark == SavedMark::Saved {
+        let forget_rect = button(right);
+        right = forget_rect.left() - metrics::SPACE_ICON_GAP;
+        if forget_button(ui, palette, forget_rect, (id, "forget"), true).clicked() {
+            state.send(UiCommand::ForgetProfileEntry {
+                endpoint: endpoint.clone(),
+                process: session.process.clone(),
+            });
+        }
+    }
+
+    // Readout.
+    let readout = level_readout(ui, palette, session.volume, session.muted);
+    let readout_rect = draw_right(ui.painter(), readout, right - 4.0, line_y);
+
+    // Name and its mark.
+    let name_left = icon_rect.right() + 8.0;
+    let name_ink = if mark == SavedMark::NoStableName || session.state != SessionState::Active {
+        palette.ink_secondary
+    } else {
+        palette.ink_primary
+    };
+    let name_max = (readout_rect.left() - 8.0 - 7.0 - 8.0 - name_left).max(20.0);
+    let text = line(ui, &name, metrics::TYPE_BODY, name_ink, name_max);
+    let name_rect = draw_left(ui.painter(), text, name_left, line_y);
+    let mark_center = pos2(name_rect.right() + 8.0 + 3.5, line_y);
+    paint_saved_mark(ui.painter(), palette, mark_center, mark);
+
+    let mark_text = match mark {
+        SavedMark::Saved => "Saved for this device",
+        SavedMark::Unsaved => "Playing, not saved yet",
+        SavedMark::NoStableName => "No stable name, this run only",
+    };
+    ui.interact(
+        square(mark_center, 12.0),
+        ui.id().with((id, "mark")),
+        Sense::hover(),
+    )
+    .on_hover_text(mark_text);
+    if session.state != SessionState::Active {
+        ui.interact(name_rect, ui.id().with((id, "name")), Sense::hover())
+            .on_hover_text("This session is not currently playing");
+    }
+
+    // Slider.
+    let slider_top = line_y + 12.0 + 6.0;
+    let slider_rect = Rect::from_min_max(
+        pos2(name_left, slider_top),
+        pos2(rect.right() - 12.0, slider_top + metrics::SLIDER_KNOB),
+    );
+    let fill = if session.muted {
+        palette.ink_disabled
+    } else {
+        palette.accent
+    };
+    let label = format!("{name} volume");
+    let spec = SliderSpec {
+        label: &label,
+        value: session.volume,
+        range: 0.0..=1.0,
+        fill,
+        enabled: true,
+    };
+    if let Some(volume) = slider(ui, palette, slider_rect, (id, "volume"), spec) {
+        state.send(UiCommand::SetSessionVolume {
+            endpoint: endpoint.clone(),
+            process: session.process.clone(),
+            volume,
+        });
+    }
 }
 
-/// The shortcut row: what is registered now, and the control that records
-/// something else.
-///
-/// While recording, the row shows what it is waiting for instead of the
-/// current combination, and the button cancels — so the recorder can always be
-/// left the way it was entered.
-fn draw_hotkey_row(ui: &mut Ui, state: &mut OverlayState) {
+/// "64%", or "Muted" in the muted colour.
+fn level_readout(ui: &Ui, palette: &Palette, volume: f32, muted: bool) -> Arc<Galley> {
+    if muted {
+        line(ui, "Muted", metrics::TYPE_LABEL, palette.danger, 60.0)
+    } else {
+        line(
+            ui,
+            &format!("{:.0}%", volume * 100.0),
+            metrics::TYPE_LABEL,
+            palette.ink_secondary,
+            60.0,
+        )
+    }
+}
+
+fn mute_button(
+    ui: &mut Ui,
+    palette: &Palette,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    muted: bool,
+) -> Response {
+    let label = if muted { "Unmute" } else { "Mute" };
+    let response = ui.interact(rect, ui.id().with(id), Sense::click());
+    describe(&response, WidgetType::Button, label);
+
+    let fill = if muted {
+        palette.danger_tint()
+    } else if response.is_pointer_button_down_on() {
+        palette.fill_pressed
+    } else if response.hovered() {
+        palette.fill_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, control_radius(), fill);
+
+    let ink = if muted {
+        palette.danger
+    } else if response.hovered() {
+        palette.ink_primary
+    } else {
+        palette.ink_secondary
+    };
+    paint_speaker(ui.painter(), square(rect.center(), 14.0), ink, muted);
+    response.on_hover_text(label)
+}
+
+/// The control that drops a saved level. `raised` gives it a face at rest,
+/// for rows where it only appears under the pointer anyway.
+fn forget_button(
+    ui: &mut Ui,
+    palette: &Palette,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    raised: bool,
+) -> Response {
+    let response = ui.interact(rect, ui.id().with(id), Sense::click());
+    describe(&response, WidgetType::Button, "Forget saved level");
+    let (fill, ink) = if response.hovered() {
+        (palette.danger_tint(), palette.danger)
+    } else if raised {
+        (palette.fill_hover, palette.ink_secondary)
+    } else {
+        (Color32::TRANSPARENT, palette.ink_disabled)
+    };
+    ui.painter().rect_filled(rect, control_radius(), fill);
+    paint_trash(ui.painter(), square(rect.center(), 13.0), ink);
+    response.on_hover_text("Forget the saved level for this device")
+}
+
+/// Nothing is playing on the device: say so, and list the saved levels that
+/// will apply when those applications start.
+fn draw_empty_state(
+    ui: &mut Ui,
+    state: &mut OverlayState,
+    palette: &Palette,
+    list: Rect,
+    device: &str,
+    saved: &[&SavedEntryView],
+) {
+    let center_x = list.center().x;
+    let circle_center = pos2(center_x, list.top() + 22.0 + 26.0);
+    ui.painter()
+        .circle_filled(circle_center, 26.0, palette.fill_hover);
+    paint_brand_outline(
+        ui.painter(),
+        square(circle_center, 24.0),
+        palette.ink_secondary,
+        palette.ink_disabled,
+    );
+
+    let title = line(
+        ui,
+        &format!("Nothing playing on {device}"),
+        metrics::TYPE_TITLE,
+        palette.ink_primary,
+        list.width() - 20.0,
+    );
+    let title_height = title.size().y;
+    let title_rect = draw_centered(
+        ui.painter(),
+        title,
+        pos2(center_x, circle_center.y + 26.0 + 14.0 + title_height / 2.0),
+    );
+    let caption = paragraph(
+        ui,
+        "Apps show up here as soon as they make a sound.",
+        metrics::TYPE_LABEL,
+        palette.ink_secondary,
+        list.width() - 28.0,
+    );
+    let caption_size = caption.size();
+    ui.painter().galley(
+        pos2(center_x - caption_size.x / 2.0, title_rect.bottom() + 4.0),
+        caption,
+        Color32::PLACEHOLDER,
+    );
+
+    if saved.is_empty() {
+        return;
+    }
+
+    let top = title_rect.bottom() + 4.0 + caption_size.y + 22.0;
+    let left = list.left() + 10.0;
+    let right = list.right() - 10.0;
+    let heading = line(
+        ui,
+        "Saved levels that apply when these start",
+        metrics::TYPE_CAPTION,
+        palette.ink_secondary,
+        right - left - 8.0,
+    );
+    let heading_rect = draw_left(ui.painter(), heading, left + 4.0, top + 8.0);
+
+    let rows = Rect::from_min_max(
+        pos2(left, heading_rect.bottom() + 6.0),
+        pos2(right, list.bottom()),
+    );
+    if rows.height() < 30.0 {
+        return;
+    }
+
+    ui.scope_builder(UiBuilder::new().max_rect(rows), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("saved-levels")
+            .auto_shrink([false, false])
+            .max_height(rows.height())
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for entry in saved {
+                    draw_saved_row(ui, state, palette, entry);
+                }
+            });
+    });
+}
+
+fn draw_saved_row(
+    ui: &mut Ui,
+    state: &mut OverlayState,
+    palette: &Palette,
+    entry: &SavedEntryView,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let y = rect.center().y;
+    let name = display_name(&entry.process);
+
+    let tile = Rect::from_min_size(pos2(rect.left() + 4.0, y - 8.0), Vec2::splat(16.0));
+    paint_app_icon(ui, palette, tile, None, &name);
+
+    let forget = Rect::from_min_size(
+        pos2(
+            rect.right() - 4.0 - metrics::ROW_BUTTON,
+            y - metrics::ROW_BUTTON / 2.0,
+        ),
+        Vec2::splat(metrics::ROW_BUTTON),
+    );
+    if forget_button(
+        ui,
+        palette,
+        forget,
+        ("saved", entry.process.as_ref()),
+        false,
+    )
+    .clicked()
+    {
+        state.send(UiCommand::ForgetProfileEntry {
+            endpoint: entry.endpoint.clone(),
+            process: entry.process.clone(),
+        });
+    }
+
+    let readout = level_readout(ui, palette, entry.volume, entry.muted);
+    let readout_rect = draw_right(ui.painter(), readout, forget.left() - 8.0, y);
+
+    let name_left = tile.right() + 8.0;
+    let text = line(
+        ui,
+        &name,
+        metrics::TYPE_BODY,
+        palette.ink_secondary,
+        readout_rect.left() - 8.0 - name_left,
+    );
+    draw_left(ui.painter(), text, name_left, y);
+}
+
+fn draw_footer(ui: &Ui, palette: &Palette, rect: Rect, left: &str, right: &str, rule: bool) {
+    let painter = ui.painter();
+    if rule {
+        hline(
+            painter,
+            palette,
+            rect.left(),
+            rect.right(),
+            rect.top() + 0.5,
+        );
+    }
+    let y = rect.center().y;
+    let mut limit = rect.right() - 14.0;
+    if !right.is_empty() {
+        let text = line(
+            ui,
+            right,
+            metrics::TYPE_CAPTION,
+            palette.ink_secondary,
+            120.0,
+        );
+        limit = draw_right(painter, text, limit, y).left() - 12.0;
+    }
+    let text = line(
+        ui,
+        left,
+        metrics::TYPE_CAPTION,
+        palette.ink_secondary,
+        limit - (rect.left() + 14.0),
+    );
+    draw_left(painter, text, rect.left() + 14.0, y);
+}
+
+// --------------------------------------------------------- settings view
+
+fn draw_settings_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, panel: Rect) {
+    let bar = Rect::from_min_size(panel.min, vec2(panel.width(), metrics::TITLE_BAR));
+    draw_settings_title(ui, state, palette, bar);
+
     if state.recording_hotkey {
         read_recorded_hotkey(ui, state);
     }
 
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Shortcut").color(theme::TEXT_PRIMARY));
+    let left = panel.left() + 10.0;
+    let right = panel.right() - 10.0;
 
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let recording = state.recording_hotkey;
-            let label = if recording { "Cancel" } else { "Change" };
+    // Shortcut.
+    let y = section_label(ui, palette, left, bar.bottom(), "Shortcut");
+    let notice = state.hotkey_notice();
+    let card_height = 42.0 + if notice.is_some() { 22.0 } else { 0.0 };
+    let card = Rect::from_min_max(pos2(left, y), pos2(right, y + card_height));
+    paint_card(ui, palette, state, card, 0);
+    draw_shortcut_row(ui, state, palette, card, notice);
 
-            if row_button(ui, label, true, false)
-                .on_hover_text(if recording {
-                    "Keep the current shortcut"
-                } else {
-                    "Record a new combination for showing and hiding the overlay"
-                })
-                .clicked()
-            {
-                if recording {
-                    state.cancel_recording_hotkey();
-                } else {
-                    state.start_recording_hotkey();
-                    // A widget still holding keyboard focus would act on the
-                    // keys being recorded — an arrow key would move a slider
-                    // the recorder is reading at the same time.
-                    surrender_keyboard_focus(ui);
-                }
-            }
+    // Startup.
+    let y = section_label(ui, palette, left, card.bottom() + 12.0, "Startup");
+    let card = Rect::from_min_max(pos2(left, y), pos2(right, y + 80.0));
+    paint_card(ui, palette, state, card, 2);
+    let rows = card_rows(card, 2);
+    let autostart = state.shared.autostart.load(Ordering::Relaxed);
+    if setting_switch(
+        ui,
+        palette,
+        rows[0],
+        "autostart",
+        "Start with Windows",
+        autostart,
+    ) {
+        state.set_autostart(!autostart);
+    }
+    let widget_visible = state.shared.widget_visible.load(Ordering::Relaxed);
+    if setting_switch(
+        ui,
+        palette,
+        rows[1],
+        "corner-icon",
+        "Show corner icon",
+        widget_visible,
+    ) {
+        state.set_widget_visible(!widget_visible);
+    }
 
-            let (text, color) = if recording {
-                (RECORDING_PROMPT.to_owned(), theme::ACCENT)
-            } else {
-                (
-                    hotkey::describe(state.hotkey.config()),
-                    theme::TEXT_SECONDARY,
-                )
-            };
-            ui.add(Label::new(RichText::new(text).small().color(color)).truncate());
-        });
-    });
+    // Appearance.
+    let y = section_label(ui, palette, left, card.bottom() + 12.0, "Appearance");
+    let card = Rect::from_min_max(pos2(left, y), pos2(right, y + 120.0));
+    paint_card(ui, palette, state, card, 3);
+    let rows = card_rows(card, 3);
+    draw_theme_row(ui, state, palette, rows[0]);
+    draw_opacity_row(ui, state, palette, rows[1]);
+    let opaque = state.opaque_mode;
+    if setting_switch(ui, palette, rows[2], "opaque", "Opaque mode", opaque) {
+        state.opaque_mode = !opaque;
+        // Per-pixel transparency is decided when the window is created.
+        state.restart_requested = true;
+    }
 
-    if let Some(notice) = state.hotkey_notice() {
-        ui.add(
-            Label::new(
-                RichText::new(notice)
-                    .small()
-                    .color(if state.recording_hotkey {
-                        theme::DANGER
-                    } else {
-                        theme::TEXT_SECONDARY
-                    }),
+    let footer = Rect::from_min_max(
+        pos2(panel.left(), panel.bottom() - metrics::FOOTER),
+        panel.max,
+    );
+    draw_footer(
+        ui,
+        palette,
+        footer,
+        "Drag the title bar to move the panel.",
+        "",
+        false,
+    );
+}
+
+/// Splits a card into `count` rows of 40.
+fn card_rows(card: Rect, count: usize) -> Vec<Rect> {
+    (0..count)
+        .map(|i| {
+            Rect::from_min_size(
+                pos2(card.left(), card.top() + 40.0 * i as f32),
+                vec2(card.width(), 40.0),
             )
-            .truncate(),
+        })
+        .collect()
+}
+
+fn section_label(ui: &Ui, palette: &Palette, left: f32, top: f32, text: &str) -> f32 {
+    let text = line(
+        ui,
+        text,
+        metrics::TYPE_CAPTION,
+        palette.ink_secondary,
+        200.0,
+    );
+    let height = text.size().y;
+    ui.painter()
+        .galley(pos2(left + 4.0, top), text, Color32::PLACEHOLDER);
+    top + height + 6.0
+}
+
+/// A grouped settings card, with a rule under each of its first `rows - 1`
+/// rows of 40.
+fn paint_card(ui: &Ui, palette: &Palette, state: &OverlayState, rect: Rect, rows: usize) {
+    let [r, g, b, _] = palette.surface_raised.to_srgba_unmultiplied();
+    let fill = Color32::from_rgba_unmultiplied(r, g, b, state.backdrop_alpha());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(metrics::RADIUS_CARD),
+        fill,
+        Stroke::new(1.0, palette.hairline),
+        StrokeKind::Inside,
+    );
+    for row in 1..rows {
+        let y = rect.top() + 40.0 * row as f32 - 0.5;
+        hline(
+            ui.painter(),
+            palette,
+            rect.left() + 12.0,
+            rect.right() - 12.0,
+            y,
         );
+    }
+}
+
+/// A labelled row with a switch at its right. Returns whether it was clicked.
+fn setting_switch(
+    ui: &mut Ui,
+    palette: &Palette,
+    row: Rect,
+    id: &str,
+    label: &str,
+    on: bool,
+) -> bool {
+    let text = line(
+        ui,
+        label,
+        metrics::TYPE_BODY,
+        palette.ink_primary,
+        row.width() - 80.0,
+    );
+    draw_left(
+        ui.painter(),
+        text,
+        row.left() + metrics::SPACE_CARD_PAD,
+        row.center().y,
+    );
+    let rect = Rect::from_min_size(
+        pos2(
+            row.right() - metrics::SPACE_CARD_PAD - metrics::SWITCH_WIDTH,
+            row.center().y - metrics::SWITCH_HEIGHT / 2.0,
+        ),
+        vec2(metrics::SWITCH_WIDTH, metrics::SWITCH_HEIGHT),
+    );
+    switch(ui, palette, rect, id, label, on).clicked()
+}
+
+fn draw_shortcut_row(
+    ui: &mut Ui,
+    state: &mut OverlayState,
+    palette: &Palette,
+    card: Rect,
+    notice: Option<&'static str>,
+) {
+    let row = Rect::from_min_size(card.min, vec2(card.width(), 42.0));
+    let y = row.center().y;
+    let label = line(
+        ui,
+        "Show or hide",
+        metrics::TYPE_BODY,
+        palette.ink_primary,
+        120.0,
+    );
+    draw_left(ui.painter(), label, row.left() + metrics::SPACE_CARD_PAD, y);
+
+    let recording = state.recording_hotkey;
+    let button = text_button(
+        ui,
+        palette,
+        row.right() - 8.0,
+        y,
+        "shortcut-button",
+        if recording { "Cancel" } else { "Change" },
+    );
+    let button_left = button.rect.left();
+    let hint = if recording {
+        "Keep the current shortcut"
+    } else {
+        "Record a new combination for showing and hiding the panel"
+    };
+    if button.on_hover_text(hint).clicked() {
+        if recording {
+            state.cancel_recording_hotkey();
+        } else {
+            state.start_recording_hotkey();
+            surrender_keyboard_focus(ui);
+        }
+    }
+
+    if state.recording_hotkey {
+        let text = line(
+            ui,
+            RECORDING_PROMPT,
+            metrics::TYPE_LABEL,
+            palette.accent,
+            160.0,
+        );
+        let size = vec2(text.size().x + 20.0, 26.0);
+        let field = Rect::from_min_size(pos2(button_left - 8.0 - size.x, y - 13.0), size);
+        ui.painter().rect(
+            field,
+            control_radius(),
+            palette.accent_tint,
+            Stroke::new(1.5, palette.accent),
+            StrokeKind::Inside,
+        );
+        draw_centered(ui.painter(), text, field.center());
+    } else {
+        let combination = hotkey::describe(state.hotkey.config());
+        let mut right = button_left - 8.0;
+        for key in combination.split('+').rev() {
+            let text = line(ui, key, metrics::TYPE_LABEL, palette.ink_primary, 80.0);
+            let size = vec2(text.size().x + 12.0, text.size().y + 2.0);
+            let cap = Rect::from_min_size(pos2(right - size.x, y - size.y / 2.0), size);
+            ui.painter().rect(
+                cap,
+                CornerRadius::same(4),
+                Color32::TRANSPARENT,
+                Stroke::new(1.0, theme::with_alpha(palette.ink_secondary, 0.35)),
+                StrokeKind::Inside,
+            );
+            draw_centered(ui.painter(), text, cap.center());
+            right = cap.left() - 4.0;
+        }
+    }
+
+    if let Some(notice) = notice {
+        let color = if state.recording_hotkey {
+            palette.danger
+        } else {
+            palette.ink_secondary
+        };
+        let notice_y = row.bottom() + 5.0;
+        paint_ringed_mark(
+            ui.painter(),
+            Rect::from_min_size(
+                pos2(row.left() + metrics::SPACE_CARD_PAD, notice_y),
+                Vec2::splat(12.0),
+            ),
+            color,
+            true,
+        );
+        let text = line(ui, notice, metrics::TYPE_CAPTION, color, row.width() - 42.0);
+        draw_left(ui.painter(), text, row.left() + 30.0, notice_y + 6.0);
+    }
+}
+
+fn draw_theme_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, row: Rect) {
+    let y = row.center().y;
+    let label = line(ui, "Theme", metrics::TYPE_BODY, palette.ink_primary, 100.0);
+    draw_left(ui.painter(), label, row.left() + metrics::SPACE_CARD_PAD, y);
+
+    let options = [
+        (ThemeMode::System, "System"),
+        (ThemeMode::Light, "Light"),
+        (ThemeMode::Dark, "Dark"),
+    ];
+    let widths: Vec<f32> = options
+        .iter()
+        .map(|(_, text)| {
+            line(ui, text, metrics::TYPE_LABEL, palette.ink_primary, 80.0)
+                .size()
+                .x
+                + 16.0
+        })
+        .collect();
+    let total: f32 = widths.iter().sum::<f32>() + 4.0;
+    let group = Rect::from_min_size(
+        pos2(row.right() - metrics::SPACE_CARD_PAD - total, y - 13.0),
+        vec2(total, 26.0),
+    );
+    ui.painter()
+        .rect_filled(group, control_radius(), palette.fill_hover);
+
+    let current = state.shared.appearance.mode();
+    let mut x = group.left() + 2.0;
+    for ((mode, text), width) in options.iter().zip(widths) {
+        let rect = Rect::from_min_size(pos2(x, group.top() + 2.0), vec2(width, 22.0));
+        x = rect.right();
+        let selected = current == *mode;
+        let response = ui.interact(rect, ui.id().with(("theme", *text)), Sense::click());
+        response
+            .widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, selected, *text));
+        if selected {
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(4),
+                palette.surface_raised,
+                Stroke::new(1.0, palette.hairline),
+                StrokeKind::Inside,
+            );
+        } else if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(4), palette.fill_hover);
+        }
+        let ink = if selected || response.hovered() {
+            palette.ink_primary
+        } else {
+            palette.ink_secondary
+        };
+        let text = line(ui, text, metrics::TYPE_LABEL, ink, 80.0);
+        draw_centered(ui.painter(), text, rect.center());
+        if response.clicked() && !selected {
+            state.set_theme_mode(*mode);
+        }
+    }
+}
+
+fn draw_opacity_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, row: Rect) {
+    let y = row.center().y;
+    let enabled = !state.opaque_mode;
+    let (ink, quiet) = if enabled {
+        (palette.ink_primary, palette.ink_secondary)
+    } else {
+        (palette.ink_disabled, palette.ink_disabled)
+    };
+    let label = line(ui, "Opacity", metrics::TYPE_BODY, ink, 100.0);
+    let label_rect = draw_left(ui.painter(), label, row.left() + metrics::SPACE_CARD_PAD, y);
+
+    let readout = line(
+        ui,
+        &format!("{:.0}%", state.opacity * 100.0),
+        metrics::TYPE_LABEL,
+        quiet,
+        40.0,
+    );
+    draw_right(
+        ui.painter(),
+        readout,
+        row.right() - metrics::SPACE_CARD_PAD,
+        y,
+    );
+
+    let half = metrics::SLIDER_KNOB / 2.0;
+    let rail = Rect::from_min_max(
+        pos2(label_rect.right() + 12.0, y - half),
+        pos2(
+            row.right() - metrics::SPACE_CARD_PAD - 30.0 - 12.0,
+            y + half,
+        ),
+    );
+    let spec = SliderSpec {
+        label: "Opacity",
+        value: state.opacity,
+        range: MIN_OPACITY..=1.0,
+        fill: palette.accent,
+        enabled,
+    };
+    if let Some(opacity) = slider(ui, palette, rail, "opacity", spec) {
+        state.set_opacity(opacity);
     }
 }
 
 /// Turns this frame's key presses into a shortcut while the recorder is open.
 ///
-/// Only a key that is not a modifier arrives as a key event at all, so what is
-/// read here is always a complete combination: the key, plus whichever
-/// modifiers were held down with it.
-///
-/// The Windows key cannot be recorded, because the window system this overlay
-/// is drawn with does not report it as a modifier. A shortcut saved with it —
-/// by hand, or by a later version — still registers and is still shown
-/// correctly; it simply cannot be entered here.
+/// Only a key that is not a modifier arrives as a key event, so what is read
+/// here is always a complete combination. The Windows key cannot be recorded:
+/// the window system does not report it as a modifier.
 fn read_recorded_hotkey(ui: &Ui, state: &mut OverlayState) {
     let events = ui.ctx().input(|input| input.events.clone());
 
@@ -1080,7 +2290,8 @@ fn read_recorded_hotkey(ui: &Ui, state: &mut OverlayState) {
     }
 }
 
-/// Takes keyboard focus away from whichever widget holds it.
+/// Takes keyboard focus away from whichever widget holds it, so a focused
+/// slider does not act on the keys being recorded.
 fn surrender_keyboard_focus(ui: &Ui) {
     if let Some(id) = ui.ctx().memory(|memory| memory.focused()) {
         ui.ctx().memory_mut(|memory| memory.surrender_focus(id));
@@ -1091,8 +2302,6 @@ fn surrender_keyboard_focus(ui: &Ui) {
 mod tests {
     use super::*;
     use crossbeam_channel::unbounded;
-    use resonance_core::messages::SessionState;
-    use std::sync::Arc;
 
     /// A state whose shortcut control holds no registration, so the tests
     /// never touch the machine's real hotkey table.
@@ -1103,11 +2312,12 @@ mod tests {
     fn state_with_channel() -> (OverlayState, crossbeam_channel::Receiver<UiCommand>) {
         let (tx, rx) = unbounded();
         let hotkey = HotkeyControl::new(HotkeyConfig::default(), || {});
-        (OverlayState::new(tx, hotkey, false), rx)
+        let shared = Arc::new(SharedSettings::new(false, true, ThemeMode::Dark));
+        (OverlayState::new(tx, hotkey, shared), rx)
     }
 
-    fn endpoint(id: &str, name: &str) -> resonance_core::messages::EndpointView {
-        resonance_core::messages::EndpointView {
+    fn endpoint(id: &str, name: &str) -> EndpointView {
+        EndpointView {
             id: Arc::from(id),
             friendly_name: Arc::from(name),
             state: EndpointState::Active,
@@ -1127,7 +2337,7 @@ mod tests {
     }
 
     fn snapshot(
-        endpoints: Vec<resonance_core::messages::EndpointView>,
+        endpoints: Vec<EndpointView>,
         default: Option<&str>,
         sessions: Vec<SessionView>,
     ) -> Snapshot {
@@ -1177,10 +2387,31 @@ mod tests {
         let mut s = state();
         s.opaque_mode = true;
 
-        // In opaque mode the window's surface is cleared to `theme::SURFACE`
-        // and the panel is painted over every pixel of it, so the two have to
-        // be the same colour or they disagree along the panel's edge.
-        assert_eq!(s.backdrop_color(), theme::SURFACE);
+        // The window is cleared to the palette's surface in opaque mode and
+        // the panel is painted over every pixel of it, so the two must agree.
+        assert_eq!(s.backdrop_color(), s.palette().surface);
+    }
+
+    #[test]
+    fn the_backdrop_follows_the_theme() {
+        let mut s = state();
+        s.opaque_mode = true;
+        let dark = s.backdrop_color();
+
+        s.set_theme_mode(ThemeMode::Light);
+        assert_ne!(s.backdrop_color(), dark);
+    }
+
+    #[test]
+    fn picking_a_theme_is_shared_and_sent_to_the_backend() {
+        let (s, rx) = state_with_channel();
+        s.set_theme_mode(ThemeMode::Light);
+
+        assert_eq!(s.shared.appearance.mode(), ThemeMode::Light);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiCommand::SetThemeMode(ThemeMode::Light))
+        ));
     }
 
     #[test]
@@ -1200,6 +2431,15 @@ mod tests {
 
         s.opaque_mode = true;
         assert_eq!(overlay_viewport(&s).transparent, Some(false));
+    }
+
+    #[test]
+    fn the_panel_is_the_designed_size_in_both_modes() {
+        assert_eq!(window_size(true), vec2(340.0, 420.0));
+        assert_eq!(
+            window_size(false) - Vec2::splat(PANEL_MARGIN * 2.0),
+            vec2(340.0, 420.0)
+        );
     }
 
     #[test]
@@ -1270,6 +2510,93 @@ mod tests {
     }
 
     #[test]
+    fn saved_state_is_read_per_endpoint() {
+        let mut snap = snapshot(vec![endpoint("a", "Speakers")], Some("a"), vec![]);
+        snap.saved = Arc::from(vec![SavedEntryView {
+            endpoint: Arc::from("a"),
+            process: Arc::from("spotify.exe"),
+            volume: 0.4,
+            muted: false,
+        }]);
+
+        assert!(is_saved(&snap, &Arc::from("a"), &Arc::from("spotify.exe")));
+        assert!(!is_saved(&snap, &Arc::from("b"), &Arc::from("spotify.exe")));
+        assert!(!is_saved(&snap, &Arc::from("a"), &Arc::from("discord.exe")));
+    }
+
+    #[test]
+    fn the_mark_tells_saved_unsaved_and_unnamed_apart() {
+        assert_eq!(saved_mark("spotify.exe", true), SavedMark::Saved);
+        assert_eq!(saved_mark("spotify.exe", false), SavedMark::Unsaved);
+        assert_eq!(saved_mark("pid:14872", false), SavedMark::NoStableName);
+    }
+
+    #[test]
+    fn process_keys_read_as_application_names() {
+        assert_eq!(display_name("spotify.exe"), "Spotify");
+        assert_eq!(display_name("Discord.EXE"), "Discord");
+        assert_eq!(display_name("pid:14872"), "Process 14872");
+        assert_eq!(display_name("obs64"), "Obs64");
+        assert_eq!(display_name("çay.exe"), "Çay");
+        assert_eq!(initial("Spotify"), "S");
+        assert_eq!(initial(""), "?");
+    }
+
+    #[test]
+    fn device_tabs_use_short_names_and_disambiguate() {
+        let all = vec![
+            endpoint("1", "Speakers (Realtek(R) Audio)"),
+            endpoint("2", "Headset (USB Audio)"),
+            endpoint("3", "Speakers (THX Spatial)"),
+        ];
+
+        // Two devices share "Speakers": the first keeps it, the second is
+        // named by its qualifier.
+        assert_eq!(tab_label(&all[0], &all), "Speakers");
+        assert_eq!(tab_label(&all[1], &all), "Headset");
+        assert_eq!(tab_label(&all[2], &all), "THX Spatial");
+
+        let single = vec![endpoint("1", "Speakers (Realtek(R) Audio)")];
+        assert_eq!(tab_label(&single[0], &single), "Speakers");
+    }
+
+    #[test]
+    fn tabs_that_do_not_fit_overflow_but_keep_the_selection() {
+        let widths = [80.0, 80.0, 80.0, 80.0];
+
+        // Everything fits: no overflow.
+        assert_eq!(
+            visible_tabs(&widths, Some(0), 400.0, 4.0, 30.0),
+            vec![0, 1, 2, 3]
+        );
+
+        // Only some fit next to the overflow button.
+        assert_eq!(
+            visible_tabs(&widths, Some(0), 300.0, 4.0, 30.0),
+            vec![0, 1, 2]
+        );
+
+        // A selection past the cut takes the last visible place.
+        assert_eq!(
+            visible_tabs(&widths, Some(3), 300.0, 4.0, 30.0),
+            vec![0, 1, 3]
+        );
+    }
+
+    #[test]
+    fn the_footer_counts_saved_applications() {
+        assert_eq!(
+            footer_summary(4, 2, 3, "Speakers"),
+            "2 of 4 saved on Speakers"
+        );
+        assert_eq!(footer_summary(0, 0, 2, "Headset"), "2 saved on Headset");
+        assert_eq!(
+            footer_summary(0, 0, 0, "Headset"),
+            "Nothing saved on Headset"
+        );
+    }
+
+    #[test]
     fn recording_can_be_left_the_way_it_was_entered() {
         let mut s = state();
         assert!(!s.recording_hotkey);
@@ -1294,7 +2621,6 @@ mod tests {
             key: 0x56,
         });
 
-        // Still recording, so the next combination pressed is read as well.
         assert!(s.recording_hotkey);
         assert_eq!(s.hotkey_notice, Some(MODIFIER_REQUIRED));
         assert!(rx.try_recv().is_err(), "nothing may be saved");
@@ -1304,9 +2630,6 @@ mod tests {
     fn an_unregistered_shortcut_is_reported_without_recording() {
         let s = state();
 
-        // The control in these tests never registered anything, which is the
-        // same position the overlay is in when the system refuses the saved
-        // shortcut at startup.
         assert!(!s.hotkey.is_registered());
         assert_eq!(s.hotkey_notice(), Some(SHORTCUT_UNAVAILABLE));
     }
@@ -1316,8 +2639,6 @@ mod tests {
         let mut s = state();
         s.start_recording_hotkey();
 
-        // The startup notice is replaced by what the recorder has to say, so
-        // the row never carries two messages at once.
         assert_eq!(s.hotkey_notice(), None);
 
         s.hotkey_notice = Some(KEY_NOT_SUPPORTED);
@@ -1325,15 +2646,19 @@ mod tests {
     }
 
     #[test]
-    fn autostart_round_trips_from_the_constructor() {
-        let (tx, _rx) = unbounded();
-        let hotkey = HotkeyControl::new(HotkeyConfig::default(), || {});
+    fn startup_and_widget_switches_update_the_shared_settings() {
+        let (s, rx) = state_with_channel();
 
-        let s = OverlayState::new(tx.clone(), Arc::clone(&hotkey), true);
-        assert!(s.autostart);
+        s.set_autostart(true);
+        assert!(s.shared.autostart.load(Ordering::Relaxed));
+        assert!(matches!(rx.try_recv(), Ok(UiCommand::SetAutostart(true))));
 
-        let s = OverlayState::new(tx, hotkey, false);
-        assert!(!s.autostart);
+        s.set_widget_visible(false);
+        assert!(!s.shared.widget_visible.load(Ordering::Relaxed));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiCommand::SetWidgetVisible(false))
+        ));
     }
 
     #[test]

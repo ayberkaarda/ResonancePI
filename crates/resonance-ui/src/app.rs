@@ -11,8 +11,9 @@ use crossbeam_channel::{Receiver, Sender};
 use egui::{Color32, ViewportCommand};
 use resonance_core::messages::{Snapshot, UiCommand};
 
+use crate::app_icon::IconLoader;
 use crate::overlay::{self, OverlayState};
-use crate::theme;
+use crate::theme::{self, Variant};
 use crate::{ExitFlags, UiSignal, Waker};
 
 /// Upper bound placed on the font atlas texture's width and height.
@@ -23,24 +24,38 @@ use crate::{ExitFlags, UiSignal, Waker};
 /// hardware is far larger than this widget will ever need.
 const MAX_FONT_ATLAS_SIDE: usize = 2048;
 
-/// Name the embedded font is registered under.
-const FONT_NAME: &str = "inter-regular";
+/// Name the interface's one font is registered under.
+const FONT_NAME: &str = "interface";
 
-/// Embeds the overlay's own font instead of using egui's bundled set.
+/// The system face the design is drawn in, when Windows ships it (Windows 11).
+const SYSTEM_FONT_FILE: &str = "SegUIVar.ttf";
+
+/// Reads Segoe UI Variable from the Windows font folder, if it is there.
 ///
-/// The bundled set ships two Latin faces and two emoji faces so that a wide
-/// range of apps have something reasonable out of the box; this overlay
-/// draws a small, fixed set of English strings and its icons are painter
-/// shapes, not glyphs (see `overlay.rs`), so none of that range is needed.
-fn install_fonts(ctx: &egui::Context) {
+/// Read from disk rather than embedded: it is a system font, not ours to
+/// redistribute, and every machine that has it keeps it in the same place.
+fn system_font() -> Option<Vec<u8>> {
+    let windows = std::env::var_os("WINDIR")?;
+    let path = std::path::Path::new(&windows)
+        .join("Fonts")
+        .join(SYSTEM_FONT_FILE);
+    std::fs::read(path).ok()
+}
+
+/// Installs the interface's single font cut: Segoe UI Variable from the system
+/// when present, otherwise the embedded Latin face.
+///
+/// egui's bundled set ships two Latin faces and two emoji faces; this overlay
+/// draws a small, fixed set of English strings and paints its icons, so one
+/// face is all it needs and all it loads.
+pub(crate) fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::empty();
 
-    fonts.font_data.insert(
-        FONT_NAME.to_owned(),
-        Arc::new(egui::FontData::from_static(include_bytes!(
-            "../assets/Inter-Regular.ttf"
-        ))),
-    );
+    let data = match system_font() {
+        Some(bytes) => egui::FontData::from_owned(bytes),
+        None => egui::FontData::from_static(include_bytes!("../assets/Inter-Regular.ttf")),
+    };
+    fonts.font_data.insert(FONT_NAME.to_owned(), Arc::new(data));
 
     fonts
         .families
@@ -65,6 +80,11 @@ pub(crate) struct ResonanceApp {
     ui_cmd_tx: Sender<UiCommand>,
     waker: Waker,
     exit_flags: ExitFlags,
+    /// Application icons for this window's rows. Owned by the window, so the
+    /// textures are released with it.
+    icons: IconLoader,
+    /// The light/dark variant the egui style was last built for.
+    applied_variant: Option<Variant>,
 }
 
 impl ResonanceApp {
@@ -76,6 +96,7 @@ impl ResonanceApp {
         waker: Waker,
         exit_flags: ExitFlags,
     ) -> Self {
+        let icons = IconLoader::new(waker.clone());
         Self {
             state,
             latest_snapshot,
@@ -83,6 +104,8 @@ impl ResonanceApp {
             ui_cmd_tx,
             waker,
             exit_flags,
+            icons,
+            applied_variant: None,
         }
     }
 
@@ -90,9 +113,25 @@ impl ResonanceApp {
     /// shortcut and the snapshot bridge can ask it to repaint.
     pub(crate) fn attach(self, cc: &eframe::CreationContext<'_>) -> Self {
         install_fonts(&cc.egui_ctx);
-        theme::apply_legacy_style(&cc.egui_ctx);
+        // The system's light/dark setting may have changed while the panel
+        // was closed; nothing was listening then.
+        lock(&self.state).shared().appearance.refresh_system();
         *lock(&self.waker) = Some(cc.egui_ctx.clone());
         self
+    }
+
+    /// Rebuilds the egui style when the variant to draw has changed: the user
+    /// picked another mode, or Windows switched between light and dark.
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        let (variant, palette) = {
+            let state = self.state();
+            let appearance = &state.shared().appearance;
+            (appearance.variant(), appearance.palette())
+        };
+        if self.applied_variant != Some(variant) {
+            theme::apply_style(ctx, palette, variant);
+            self.applied_variant = Some(variant);
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, OverlayState> {
@@ -124,12 +163,12 @@ impl ResonanceApp {
                 // The overlay is already open, so toggling means dismiss it.
                 UiSignal::ToggleOverlay => Self::close(ctx),
                 // The corner widget's window belongs to the loop outside this
-                // one, which is blocked for as long as the overlay is up and
-                // so cannot act on these. They are dropped rather than held:
-                // the overlay the user is already looking at is the thing the
-                // widget opens, and both ways of raising these — the tray menu
-                // and the widget's own menu — are still there afterwards.
-                UiSignal::ShowWidget | UiSignal::HideWidget => {}
+                // one, which is blocked for as long as the overlay is up. The
+                // setting is recorded now; that loop puts the widget back (or
+                // leaves it hidden) according to it when the panel closes.
+                UiSignal::ShowWidget => self.state().set_widget_visible(true),
+                UiSignal::HideWidget => self.state().set_widget_visible(false),
+                UiSignal::SetAutostart(enabled) => self.state().set_autostart(enabled),
                 UiSignal::Quit => self.quit(ctx),
             }
         }
@@ -150,12 +189,14 @@ impl eframe::App for ResonanceApp {
 
         self.apply_pending_snapshot();
         self.handle_signals(ctx);
+        self.apply_theme(ctx);
+        self.icons.poll(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         {
-            let mut state = self.state();
-            overlay::draw(ui, &mut state);
+            let mut state = lock(&self.state);
+            overlay::draw(ui, &mut state, &mut self.icons);
         }
 
         let (close_requested, restart_requested) = {
@@ -179,8 +220,9 @@ impl eframe::App for ResonanceApp {
         // is cleared to the same solid colour the panel is filled with, and the
         // two cannot disagree at the edges. Otherwise it is cleared to fully
         // transparent, which is what lets the desktop show through.
-        if lock(&self.state).opaque_mode() {
-            theme::SURFACE.to_normalized_gamma_f32()
+        let state = lock(&self.state);
+        if state.opaque_mode() {
+            state.palette().surface.to_normalized_gamma_f32()
         } else {
             Color32::TRANSPARENT.to_normalized_gamma_f32()
         }

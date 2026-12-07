@@ -289,10 +289,13 @@ fn overlay_mode() -> ExitCode {
     let result = resonance_ui::run(
         handles.ui_cmd_tx.clone(),
         handles.snapshot_rx.clone(),
-        handles.initial_hotkey,
-        handles.initial_autostart,
-        handles.initial_widget_visible,
-        handles.initial_widget_position,
+        resonance_ui::InitialSettings {
+            hotkey: handles.initial_hotkey,
+            autostart: handles.initial_autostart,
+            widget_visible: handles.initial_widget_visible,
+            widget_position: handles.initial_widget_position,
+            theme_mode: handles.initial_theme_mode,
+        },
     );
     handles.shutdown();
 

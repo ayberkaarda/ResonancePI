@@ -28,6 +28,7 @@
 //! own visibility, neither of which belongs here.
 
 use std::cell::RefCell;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -41,8 +42,9 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GdiFlush,
     GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
     ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, FW_NORMAL, HDC, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    DEFAULT_CHARSET, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FW_NORMAL, HDC, HFONT, HGDIOBJ,
+    OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 // Declared with the common controls rather than with the other window
@@ -60,19 +62,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     UnregisterClassW, UpdateLayeredWindow, IDC_ARROW, MF_STRING, MSG, SPI_GETWORKAREA, SW_HIDE,
     SW_SHOWNA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA,
     WM_APP, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_QUIT, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::app::lock;
-use crate::icon::{widget_badge, Canvas, BACKDROP_ALPHA, WIDGET_SIZE};
-use crate::{theme, wake, UiSignal, Waker};
+use crate::hotkey::{self, HotkeyControl};
+use crate::icon::{widget_badge, Canvas};
+use crate::theme::{metrics, Palette};
+use crate::{wake, SharedSettings, UiSignal, Waker};
 
 /// Window class name. Only one widget ever exists, so the class is registered
 /// once when its thread starts and released when the thread ends.
 const CLASS_NAME: PCWSTR = w!("ResonanceCornerWidget");
 
 /// The badge's edge length at rest.
-const REST_SIZE: i32 = WIDGET_SIZE as i32;
+const REST_SIZE: i32 = metrics::WIDGET_REST;
 
 /// Distance from the work area's edges for the default docked position.
 const MARGIN: i32 = 16;
@@ -82,33 +87,45 @@ const MARGIN: i32 = 16;
 /// Endpoint names are long and unabbreviated — "Speakers (Realtek(R) Audio)"
 /// is a typical one — so the panel is wide enough to show a useful prefix of
 /// one, with the tail ellipsised, without becoming a second overlay window.
-const PANEL_WIDTH: i32 = 260;
+const PANEL_WIDTH: i32 = metrics::WIDGET_WIDTH;
 
-/// Height of one row. Tall enough that a 13 px font sits in it with clear air
-/// above and below, and comfortably past the ~24 px that makes a row awkward
-/// to hit with the mouse.
-const ROW_HEIGHT: i32 = 28;
+/// Height of one device row.
+const ROW_HEIGHT: i32 = metrics::WIDGET_ROW;
 
-/// Air between the panel's edge and its rows.
-const PANEL_PADDING: i32 = 8;
+/// Air between the panel's edge and its contents.
+const PANEL_PADDING: i32 = 6;
 
-/// The level glyph that marks each row.
-const ROW_GLYPH_SIZE: i32 = 20;
+/// Inset of a row's contents from the row's own edge.
+const ROW_INSET: i32 = 8;
+
+/// The device glyph that marks each row, and the brand mark on the default.
+const ROW_GLYPH_SIZE: i32 = 16;
 
 /// Where a row's text starts, measured from the panel's left edge.
-const ROW_TEXT_LEFT: i32 = PANEL_PADDING + ROW_GLYPH_SIZE + 10;
+const ROW_TEXT_LEFT: i32 = PANEL_PADDING + ROW_INSET + ROW_GLYPH_SIZE + 10;
+
+/// The "Output devices" line above the rows.
+const HEADER_HEIGHT: i32 = metrics::WIDGET_HEADER;
+
+/// Gap between the last row and the rule above the footer.
+const FOOTER_GAP: i32 = 4;
+
+/// The "Open panel" line below the rows.
+const FOOTER_HEIGHT: i32 = metrics::WIDGET_FOOTER;
+
+/// The profile-only note below the rows: two lines of caption text.
+const NOTE_HEIGHT: i32 = 42;
 
 /// Corner radius of the grown panel.
-const PANEL_RADIUS: f32 = 12.0;
+const PANEL_RADIUS: f32 = metrics::RADIUS_PANEL as f32;
+
+/// Corner radius of a row's hover and default washes.
+const ROW_RADIUS: f32 = metrics::RADIUS_CONTROL as f32;
 
 /// Rows past this are not shown. A machine with a dozen endpoints would
 /// otherwise grow a panel taller than the screen; the full panel lists them
 /// all, and this is a shortcut, not a replacement for it.
 const MAX_ROWS: usize = 8;
-
-/// Font cell height, in pixels, as `CreateFontW` takes it (negative asks for a
-/// character height rather than a cell height). Roughly 10 pt at 96 dpi.
-const FONT_HEIGHT: i32 = -13;
 
 /// How far the pointer may travel between press and release and still count as
 /// a click rather than a drag. Small enough that a deliberate drag is never
@@ -127,8 +144,8 @@ const HOVER_DWELL_MS: u32 = 250;
 /// Steps the grow/shrink animation takes, and the gap between them: about
 /// 125 ms end to end. Enough to read as a deliberate expansion rather than a
 /// glitch, far short of long enough to feel slow.
-const ANIMATION_STEPS: i32 = 5;
-const ANIMATION_TICK_MS: u32 = 25;
+const ANIMATION_STEPS: i32 = metrics::WIDGET_GROW_STEPS;
+const ANIMATION_TICK_MS: u32 = metrics::WIDGET_GROW_TICK_MS;
 
 const TIMER_DWELL: usize = 1;
 const TIMER_ANIMATION: usize = 2;
@@ -170,6 +187,24 @@ struct Context {
     ui_cmd_tx: Sender<UiCommand>,
     waker: Waker,
     snapshot: Arc<Mutex<Option<Snapshot>>>,
+    shared: Arc<SharedSettings>,
+    hotkey: Arc<HotkeyControl>,
+}
+
+/// Everything the widget thread is handed when it starts.
+pub(crate) struct WidgetContext {
+    pub(crate) signal_tx: Sender<UiSignal>,
+    pub(crate) ui_cmd_tx: Sender<UiCommand>,
+    pub(crate) waker: Waker,
+    /// The same shared latest-snapshot cell the overlay panel reads; this
+    /// thread only ever reads it.
+    pub(crate) snapshot: Arc<Mutex<Option<Snapshot>>>,
+    /// The theme, and whether the widget is meant to be on screen.
+    pub(crate) shared: Arc<SharedSettings>,
+    /// Named in the footer, next to "Open panel".
+    pub(crate) hotkey: Arc<HotkeyControl>,
+    /// Where the widget was last dragged to, or `None` for the default corner.
+    pub(crate) position: Option<(f32, f32)>,
 }
 
 /// One line of the grown list.
@@ -180,6 +215,23 @@ struct Row {
     id: Option<EndpointId>,
     name: String,
     is_default: bool,
+}
+
+/// What the grown list shows besides its rows.
+#[derive(Clone, Default)]
+struct ListInfo {
+    /// Switching is unavailable: the rows are read-only and the footer
+    /// explains where to change the device instead.
+    profile_only: bool,
+    /// The shortcut that opens the panel, if one is registered.
+    shortcut: Option<String>,
+}
+
+/// Which part of the grown panel a point falls in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Zone {
+    Row(usize),
+    Footer,
 }
 
 /// A drag in progress.
@@ -204,7 +256,11 @@ struct Runtime {
     /// from wherever it currently is rather than restarting.
     target: i32,
     rows: Vec<Row>,
-    hovered_row: Option<usize>,
+    info: ListInfo,
+    hovered: Option<Zone>,
+    /// The pointer is resting on the badge and the list is about to open; the
+    /// badge shows a lit arc on its rim for that moment.
+    dwelling: bool,
     drag: Option<Drag>,
     /// Whether `TrackMouseEvent` is currently armed, so it is asked for once
     /// per entry rather than once per mouse move.
@@ -223,7 +279,12 @@ impl Runtime {
             progress: 0,
             target: 0,
             rows: Vec::new(),
-            hovered_row: None,
+            info: ListInfo {
+                profile_only: false,
+                shortcut: None,
+            },
+            hovered: None,
+            dwelling: false,
             drag: None,
             tracking: false,
             menu_open: false,
@@ -334,19 +395,20 @@ impl Drop for Widget {
 /// messages are delivered to that thread's queue, which is what the loop below
 /// serves.
 ///
-/// `visible` and `position` are the saved settings. The window is always
-/// created — hiding is only a `ShowWindow` call away, and a hidden window costs
-/// a handle and nothing else — so the tray menu can bring it back without
-/// rebuilding it. `snapshot` is the same shared latest-snapshot cell the
-/// overlay panel reads; this thread only ever reads it.
-pub(crate) fn spawn(
-    signal_tx: Sender<UiSignal>,
-    ui_cmd_tx: Sender<UiCommand>,
-    waker: Waker,
-    snapshot: Arc<Mutex<Option<Snapshot>>>,
-    visible: bool,
-    position: Option<(f32, f32)>,
-) -> Result<Widget, String> {
+/// The window is always created, whatever the saved visibility says — hiding
+/// is only a `ShowWindow` call away, and a hidden window costs a handle and
+/// nothing else — so the tray menu can bring it back without rebuilding it.
+pub(crate) fn spawn(widget: WidgetContext) -> Result<Widget, String> {
+    let WidgetContext {
+        signal_tx,
+        ui_cmd_tx,
+        waker,
+        snapshot,
+        shared,
+        hotkey,
+        position,
+    } = widget;
+    let visible = shared.widget_visible.load(Ordering::Relaxed);
     let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<u32, String>>(1);
 
     let handle = std::thread::Builder::new()
@@ -359,7 +421,7 @@ pub(crate) fn spawn(
             let origin = initial_origin(position);
             with_runtime(|runtime| runtime.origin = origin);
 
-            let (instance, hwnd) = match build_window(origin) {
+            let (instance, hwnd) = match build_window(origin, shared.appearance.palette()) {
                 Ok(window) => window,
                 Err(err) => {
                     let _ = ready_tx.send(Err(err));
@@ -373,6 +435,8 @@ pub(crate) fn spawn(
                     ui_cmd_tx,
                     waker,
                     snapshot,
+                    shared,
+                    hotkey,
                 });
             });
 
@@ -463,10 +527,27 @@ fn initial_origin(position: Option<(f32, f32)>) -> (i32, i32) {
     }
 }
 
-/// How tall the panel is for a given number of rows.
-fn panel_height(rows: usize) -> i32 {
-    PANEL_PADDING * 2 + rows.clamp(1, MAX_ROWS) as i32 * ROW_HEIGHT
+/// Height of what sits under the rows: the "Open panel" line, or the
+/// profile-only note.
+fn footer_height(profile_only: bool) -> i32 {
+    FOOTER_GAP
+        + if profile_only {
+            NOTE_HEIGHT
+        } else {
+            FOOTER_HEIGHT
+        }
 }
+
+/// How tall the panel is for a given number of rows.
+fn panel_height(rows: usize, profile_only: bool) -> i32 {
+    PANEL_PADDING * 2
+        + HEADER_HEIGHT
+        + rows.clamp(1, MAX_ROWS) as i32 * ROW_HEIGHT
+        + footer_height(profile_only)
+}
+
+/// Top of the first row, from the panel's top edge.
+const ROWS_TOP: i32 = PANEL_PADDING + HEADER_HEIGHT;
 
 /// The panel's rectangle when fully grown.
 ///
@@ -474,9 +555,9 @@ fn panel_height(rows: usize) -> i32 {
 /// left out of the badge rather than shoving it sideways, and is then clamped
 /// into the work area for the case where the widget was dragged somewhere that
 /// leaves no room in that direction.
-fn grown_rect(origin: (i32, i32), rows: usize) -> (i32, i32, i32, i32) {
+fn grown_rect(origin: (i32, i32), rows: usize, profile_only: bool) -> (i32, i32, i32, i32) {
     let width = PANEL_WIDTH;
-    let height = panel_height(rows);
+    let height = panel_height(rows, profile_only);
     let (x, y) = clamp_to_work_area(
         origin.0 + REST_SIZE - width,
         origin.1 + REST_SIZE - height,
@@ -498,12 +579,17 @@ fn lerp(from: f32, to: f32, t: f32) -> f32 {
 }
 
 /// The window's rectangle at the current point in the animation.
-fn current_rect(origin: (i32, i32), rows: usize, progress: i32) -> (i32, i32, i32, i32) {
+fn current_rect(
+    origin: (i32, i32),
+    rows: usize,
+    profile_only: bool,
+    progress: i32,
+) -> (i32, i32, i32, i32) {
     if progress <= 0 {
         return (origin.0, origin.1, REST_SIZE, REST_SIZE);
     }
 
-    let (gx, gy, gw, gh) = grown_rect(origin, rows);
+    let (gx, gy, gw, gh) = grown_rect(origin, rows, profile_only);
     if progress >= ANIMATION_STEPS {
         return (gx, gy, gw, gh);
     }
@@ -517,29 +603,39 @@ fn current_rect(origin: (i32, i32), rows: usize, progress: i32) -> (i32, i32, i3
     )
 }
 
-/// Which row a point in the panel falls in, if any.
-fn row_at(rows: usize, height: i32, y: i32) -> Option<usize> {
-    if y < PANEL_PADDING || y >= height - PANEL_PADDING {
+/// Which part of the grown panel a point falls in, if any. In profile-only
+/// mode nothing is interactive: the rows are read-only and the note below
+/// them is just text.
+fn zone_at(rows: usize, profile_only: bool, y: i32) -> Option<Zone> {
+    if profile_only {
         return None;
     }
 
-    let index = ((y - PANEL_PADDING) / ROW_HEIGHT) as usize;
-    (index < rows).then_some(index)
+    let shown = rows.clamp(1, MAX_ROWS) as i32;
+    let rows_bottom = ROWS_TOP + shown * ROW_HEIGHT;
+    if y >= ROWS_TOP && y < rows_bottom {
+        let index = ((y - ROWS_TOP) / ROW_HEIGHT) as usize;
+        return (index < rows).then_some(Zone::Row(index));
+    }
+
+    let footer_top = rows_bottom + FOOTER_GAP;
+    (y >= footer_top && y < footer_top + FOOTER_HEIGHT).then_some(Zone::Footer)
 }
 
 // --------------------------------------------------------------- reading
 
-/// The endpoints to list, read from the shared snapshot.
+/// The endpoints to list, read from the shared snapshot, and what the list
+/// shows around them.
 ///
 /// Only the endpoints that are actually present are offered: switching to one
 /// that is unplugged or disabled would fail, and listing it invites exactly
 /// that. An empty list becomes one unclickable placeholder row, which is
 /// clearer than a panel with nothing in it.
-fn read_rows(snapshot: &Arc<Mutex<Option<Snapshot>>>) -> Vec<Row> {
+fn read_rows(context: &Context) -> (Vec<Row>, ListInfo) {
     // The guard is released at the end of this statement, before anything is
     // drawn: the snapshot is shared with the thread that produces it, and no
     // drawing or Win32 call happens while it is held.
-    let current = lock(snapshot).clone();
+    let current = lock(&context.snapshot).clone();
 
     let mut rows: Vec<Row> = current
         .as_ref()
@@ -566,16 +662,46 @@ fn read_rows(snapshot: &Arc<Mutex<Option<Snapshot>>>) -> Vec<Row> {
         });
     }
 
-    rows
+    let info = ListInfo {
+        // Until the first snapshot arrives nothing is known; offering the
+        // switch is the lesser surprise, since a click then does nothing.
+        profile_only: current.is_some_and(|snapshot| !snapshot.switching_available),
+        shortcut: context
+            .hotkey
+            .is_registered()
+            .then(|| hotkey::describe(context.hotkey.config())),
+    };
+
+    (rows, info)
 }
 
 // -------------------------------------------------------------- painting
 
-/// A line of text for GDI to draw, once the bitmap underneath it is in place.
+/// A piece of text for GDI to draw, once the bitmap underneath it is in place.
 struct TextRun {
     rect: RECT,
     text: Vec<u16>,
     colour: COLORREF,
+    /// Character height in pixels.
+    size: i32,
+    format: DRAW_TEXT_FORMAT,
+}
+
+impl TextRun {
+    fn new(rect: RECT, text: &str, colour: egui::Color32, size: f32) -> Self {
+        Self {
+            rect,
+            text: text.encode_utf16().collect(),
+            colour: colourref(colour),
+            size: size.round() as i32,
+            format: DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        }
+    }
+
+    fn with_format(mut self, format: DRAW_TEXT_FORMAT) -> Self {
+        self.format = format;
+        self
+    }
 }
 
 /// One composed frame: the pixels, the text still to be drawn over them, and
@@ -595,27 +721,43 @@ fn rgba(colour: egui::Color32) -> [u8; 4] {
     colour.to_srgba_unmultiplied()
 }
 
-/// Composes whatever the widget currently looks like.
-fn compose(origin: (i32, i32), rows: &[Row], hovered_row: Option<usize>, progress: i32) -> Frame {
-    let (x, y, width, height) = current_rect(origin, rows.len(), progress);
+/// What [`compose`] draws.
+struct View<'a> {
+    palette: &'a Palette,
+    origin: (i32, i32),
+    rows: &'a [Row],
+    info: &'a ListInfo,
+    hovered: Option<Zone>,
+    dwelling: bool,
+    progress: i32,
+}
 
-    if progress >= ANIMATION_STEPS {
-        return compose_panel(x, y, width, height, rows, hovered_row);
+/// Composes whatever the widget currently looks like.
+fn compose(view: &View<'_>) -> Frame {
+    let (x, y, width, height) = current_rect(
+        view.origin,
+        view.rows.len(),
+        view.info.profile_only,
+        view.progress,
+    );
+
+    if view.progress >= ANIMATION_STEPS {
+        return compose_panel(view, (x, y, width, height));
     }
 
     // Badge, or something on its way between badge and panel. The corner
     // radius travels from half the badge's edge — which makes the rounded
-    // rectangle a circle — down to the panel's, and the backdrop firms up to
-    // fully opaque as it goes, so the two ends meet without a visible jump.
-    let t = eased(progress);
+    // rectangle a circle — down to the panel's, and the mark fades out well
+    // before the panel arrives: it belongs to the badge, and lingering it
+    // would sit on top of the rows.
+    let t = eased(view.progress);
     let canvas = widget_badge(
+        view.palette,
         width as u32,
         height as u32,
         lerp(REST_SIZE as f32 / 2.0, PANEL_RADIUS, t),
-        lerp(BACKDROP_ALPHA, 255.0, t),
-        // Gone well before the panel arrives: the bars belong to the badge,
-        // and lingering they would sit on top of the rows.
         (1.0 - t * 2.0).clamp(0.0, 1.0),
+        view.dwelling && view.progress == 0,
     );
 
     Frame {
@@ -625,80 +767,240 @@ fn compose(origin: (i32, i32), rows: &[Row], hovered_row: Option<usize>, progres
     }
 }
 
-/// The grown panel: one row per endpoint.
+/// The grown panel: a header, one row per endpoint, and a footer.
 ///
-/// The backdrop is fully opaque here, unlike the badge. Text is drawn by GDI,
-/// which writes colour straight rather than multiplied by any alpha, so text
-/// over a partly transparent backdrop would come out too bright; an opaque
-/// panel makes GDI's output exactly right, and reads better under text anyway.
-fn compose_panel(
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    rows: &[Row],
-    hovered_row: Option<usize>,
-) -> Frame {
-    let mut canvas = Canvas::new(width as u32, height as u32);
-    canvas.fill_rounded(PANEL_RADIUS, rgba(theme::SURFACE.to_opaque()));
+/// The ground is fully opaque. Text is drawn by GDI, which writes colour
+/// straight rather than multiplied by any alpha, so text over a partly
+/// transparent ground would come out too bright; an opaque panel makes GDI's
+/// output exactly right.
+fn compose_panel(view: &View<'_>, rect: (i32, i32, i32, i32)) -> Frame {
+    let (x, y, width, height) = rect;
+    let p = view.palette;
+    let profile_only = view.info.profile_only;
 
-    let mut texts = Vec::with_capacity(rows.len());
+    let mut canvas = Canvas::new(width as u32, height as u32);
+    canvas.fill_rounded(PANEL_RADIUS, rgba(p.surface.to_opaque()));
+    canvas.stroke_rounded_rect(
+        0.5,
+        0.5,
+        width as f32 - 1.0,
+        height as f32 - 1.0,
+        PANEL_RADIUS - 0.5,
+        1.0,
+        rgba(p.hairline),
+    );
+
+    let mut texts = Vec::with_capacity(view.rows.len() + 3);
+    let inner_left = PANEL_PADDING + ROW_INSET;
+    let inner_right = width - PANEL_PADDING - ROW_INSET;
     let row_width = (width - PANEL_PADDING * 2).max(0) as u32;
 
-    for (index, row) in rows.iter().enumerate() {
-        let top = PANEL_PADDING + index as i32 * ROW_HEIGHT;
-
-        // The endpoint in use is marked with the same accent wash the full
-        // panel uses for a selected row, so the two read the same way.
-        if row.is_default {
-            canvas.fill_rect(
-                PANEL_PADDING,
-                top,
-                row_width,
-                ROW_HEIGHT as u32,
-                rgba(theme::ACCENT_TINT),
-            );
-        }
-
-        if hovered_row == Some(index) && row.id.is_some() {
-            canvas.fill_rect(
-                PANEL_PADDING,
-                top,
-                row_width,
-                ROW_HEIGHT as u32,
-                rgba(theme::HAIRLINE),
-            );
-        }
-
-        let glyph_colour = if row.is_default {
-            theme::ACCENT
-        } else if row.id.is_some() {
-            theme::TEXT_SECONDARY
-        } else {
-            theme::TEXT_DISABLED
+    // Header.
+    let header = RECT {
+        left: inner_left,
+        top: PANEL_PADDING,
+        right: inner_right,
+        bottom: ROWS_TOP,
+    };
+    texts.push(TextRun::new(
+        header,
+        "Output devices",
+        p.ink_secondary,
+        metrics::TYPE_CAPTION,
+    ));
+    if profile_only {
+        // A neutral chip: this is a fact about the machine, not a problem.
+        let chip_width = 74;
+        let chip = RECT {
+            left: inner_right - chip_width,
+            top: PANEL_PADDING + (HEADER_HEIGHT - 16) / 2,
+            right: inner_right,
+            bottom: PANEL_PADDING + (HEADER_HEIGHT - 16) / 2 + 16,
         };
-        canvas.draw_level_glyph(
-            PANEL_PADDING + 2,
-            top + (ROW_HEIGHT - ROW_GLYPH_SIZE) / 2,
-            ROW_GLYPH_SIZE as u32,
-            rgba(glyph_colour),
+        canvas.fill_rounded_rect(
+            chip.left as f32,
+            chip.top as f32,
+            chip_width as f32,
+            16.0,
+            8.0,
+            rgba(p.fill_pressed),
+        );
+        texts.push(
+            TextRun::new(chip, "Profile-only", p.ink_secondary, metrics::TYPE_CAPTION)
+                .with_format(DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX),
+        );
+    } else {
+        texts.push(
+            TextRun::new(
+                header,
+                "Click to switch",
+                p.ink_secondary,
+                metrics::TYPE_CAPTION,
+            )
+            .with_format(DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX),
+        );
+    }
+
+    // Rows.
+    for (index, row) in view.rows.iter().enumerate() {
+        let top = ROWS_TOP + index as i32 * ROW_HEIGHT;
+        let live = row.id.is_some();
+
+        if !profile_only {
+            // The default carries the accent wash; the row under the pointer
+            // lifts with the neutral hover fill.
+            if row.is_default {
+                canvas.fill_rounded_rect(
+                    PANEL_PADDING as f32,
+                    top as f32,
+                    row_width as f32,
+                    ROW_HEIGHT as f32,
+                    ROW_RADIUS,
+                    rgba(p.accent_tint),
+                );
+            }
+            if view.hovered == Some(Zone::Row(index)) && live {
+                canvas.fill_rounded_rect(
+                    PANEL_PADDING as f32,
+                    top as f32,
+                    row_width as f32,
+                    ROW_HEIGHT as f32,
+                    ROW_RADIUS,
+                    rgba(p.fill_hover),
+                );
+            }
+        }
+
+        let glyph = if !live || profile_only {
+            p.ink_disabled
+        } else if row.is_default {
+            p.accent
+        } else {
+            p.ink_secondary
+        };
+        let glyph_top = top + (ROW_HEIGHT - ROW_GLYPH_SIZE) / 2;
+        canvas.draw_device_glyph(
+            inner_left as f32,
+            glyph_top as f32,
+            ROW_GLYPH_SIZE as f32,
+            rgba(glyph),
         );
 
-        let text_colour = if row.id.is_some() {
-            theme::TEXT_PRIMARY
+        let mut text_right = inner_right;
+        if row.is_default {
+            if profile_only {
+                let label = RECT {
+                    left: inner_right - 50,
+                    top,
+                    right: inner_right,
+                    bottom: top + ROW_HEIGHT,
+                };
+                texts.push(
+                    TextRun::new(label, "Default", p.ink_secondary, metrics::TYPE_CAPTION)
+                        .with_format(DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX),
+                );
+                text_right = label.left - 8;
+            } else {
+                canvas.draw_brand(
+                    (inner_right - ROW_GLYPH_SIZE) as f32,
+                    glyph_top as f32,
+                    ROW_GLYPH_SIZE as f32,
+                    rgba(p.accent),
+                    rgba(p.accent),
+                    1.6,
+                );
+                text_right = inner_right - ROW_GLYPH_SIZE - 10;
+            }
+        }
+
+        let ink = if !live {
+            p.ink_disabled
+        } else if profile_only && !row.is_default {
+            p.ink_secondary
         } else {
-            theme::TEXT_DISABLED
+            p.ink_primary
         };
-        texts.push(TextRun {
-            rect: RECT {
+        texts.push(TextRun::new(
+            RECT {
                 left: ROW_TEXT_LEFT,
                 top,
-                right: width - PANEL_PADDING,
+                right: text_right,
                 bottom: top + ROW_HEIGHT,
             },
-            text: row.name.encode_utf16().collect(),
-            colour: colourref(text_colour),
-        });
+            &row.name,
+            ink,
+            metrics::TYPE_BODY,
+        ));
+    }
+
+    // Footer.
+    let rows_bottom = ROWS_TOP + view.rows.len().clamp(1, MAX_ROWS) as i32 * ROW_HEIGHT;
+    let rule = rows_bottom + FOOTER_GAP;
+    canvas.fill_rect(PANEL_PADDING, rule, row_width, 1, rgba(p.hairline));
+
+    if profile_only {
+        texts.push(
+            TextRun::new(
+                RECT {
+                    left: inner_left,
+                    top: rule + 8,
+                    right: inner_right,
+                    bottom: height - PANEL_PADDING,
+                },
+                "Change the device in Windows Settings. Levels still follow it.",
+                p.ink_secondary,
+                metrics::TYPE_CAPTION,
+            )
+            .with_format(DT_LEFT | DT_WORDBREAK | DT_NOPREFIX),
+        );
+    } else {
+        let footer = RECT {
+            left: inner_left,
+            top: rule + 1,
+            right: inner_right,
+            bottom: rule + 1 + FOOTER_HEIGHT - 1,
+        };
+        if view.hovered == Some(Zone::Footer) {
+            canvas.fill_rounded_rect(
+                PANEL_PADDING as f32,
+                footer.top as f32 + 1.0,
+                row_width as f32,
+                (FOOTER_HEIGHT - 2) as f32,
+                ROW_RADIUS,
+                rgba(p.fill_hover),
+            );
+        }
+        let ink = if view.hovered == Some(Zone::Footer) {
+            p.ink_primary
+        } else {
+            p.ink_secondary
+        };
+        texts.push(TextRun::new(footer, "Open panel", ink, metrics::TYPE_LABEL));
+
+        if let Some(shortcut) = &view.info.shortcut {
+            // A key-cap outline around the shortcut, sized to its text at
+            // roughly the width one character of this size takes.
+            let chip_width = (shortcut.chars().count() as i32 * 7 + 12).min(120);
+            let chip = RECT {
+                left: inner_right - chip_width,
+                top: footer.top + (FOOTER_HEIGHT - 20) / 2,
+                right: inner_right,
+                bottom: footer.top + (FOOTER_HEIGHT - 20) / 2 + 20,
+            };
+            canvas.stroke_rounded_rect(
+                chip.left as f32 + 0.5,
+                chip.top as f32 + 0.5,
+                chip_width as f32 - 1.0,
+                19.0,
+                4.0,
+                1.0,
+                rgba(p.hairline),
+            );
+            texts.push(
+                TextRun::new(chip, shortcut, p.ink_secondary, metrics::TYPE_LABEL)
+                    .with_format(DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX),
+            );
+        }
     }
 
     Frame {
@@ -710,16 +1012,31 @@ fn compose_panel(
 
 /// Recomposes and pushes a frame for whatever state the widget is in now.
 fn repaint(hwnd: HWND) {
-    let (origin, rows, hovered_row, progress) = with_runtime(|runtime| {
+    let Some(context) = context() else {
+        return;
+    };
+    let palette = context.shared.appearance.palette();
+
+    let (origin, rows, info, hovered, dwelling, progress) = with_runtime(|runtime| {
         (
             runtime.origin,
             runtime.rows.clone(),
-            runtime.hovered_row,
+            runtime.info.clone(),
+            runtime.hovered,
+            runtime.dwelling,
             runtime.progress,
         )
     });
 
-    let frame = compose(origin, &rows, hovered_row, progress);
+    let frame = compose(&View {
+        palette,
+        origin,
+        rows: &rows,
+        info: &info,
+        hovered,
+        dwelling,
+        progress,
+    });
     if let Err(err) = paint(hwnd, &frame) {
         tracing::warn!(error = %err, "could not redraw the widget");
     }
@@ -883,21 +1200,31 @@ fn paint_into(hwnd: HWND, screen_dc: HDC, frame: &Frame) -> Result<(), String> {
     updated.map_err(|e| e.to_string())
 }
 
-/// Draws each row's label onto the bitmap already selected into `dc`.
-fn draw_texts(dc: HDC, texts: &[TextRun]) {
-    if texts.is_empty() {
-        return;
+/// The face the widget's text is drawn in: Segoe UI Variable where Windows
+/// ships it, Segoe UI otherwise — the same choice the overlay panel makes.
+fn font_face() -> PCWSTR {
+    let has_variable = std::env::var_os("WINDIR").is_some_and(|windows| {
+        std::path::Path::new(&windows)
+            .join("Fonts")
+            .join("SegUIVar.ttf")
+            .exists()
+    });
+    if has_variable {
+        w!("Segoe UI Variable Text")
+    } else {
+        w!("Segoe UI")
     }
+}
 
-    // A face asked for by name, rather than the default GUI font, because the
-    // stock one is a small bitmap face that looks nothing like the rest of
-    // Windows. Grayscale antialiasing rather than subpixel: the panel is
-    // composed off screen, so there is no known subpixel geometry to match.
+fn create_font(size: i32, face: PCWSTR) -> HFONT {
+    // Grayscale antialiasing rather than subpixel: the panel is composed off
+    // screen, so there is no known subpixel geometry to match. A negative
+    // height asks for a character height rather than a cell height.
     // SAFETY: Every argument is a plain integer or one of this crate's
     // constants, and the face name is a static literal the call only reads.
-    let font = unsafe {
+    unsafe {
         CreateFontW(
-            FONT_HEIGHT,
+            -size,
             0,
             0,
             0,
@@ -910,23 +1237,46 @@ fn draw_texts(dc: HDC, texts: &[TextRun]) {
             CLIP_DEFAULT_PRECIS,
             ANTIALIASED_QUALITY,
             0,
-            w!("Segoe UI"),
+            face,
         )
-    };
+    }
+}
 
-    if font.is_invalid() {
-        tracing::warn!("could not create the widget's font; its rows will have no labels");
+/// Draws the frame's text onto the bitmap already selected into `dc`.
+fn draw_texts(dc: HDC, texts: &[TextRun]) {
+    if texts.is_empty() {
         return;
     }
 
-    // SAFETY: Selecting the font created above into the caller's context, and
-    // asking for text to be drawn over the bitmap rather than filling the
-    // cell behind each glyph, which would punch a rectangle through the panel.
-    let previous_font = unsafe { SelectObject(dc, HGDIOBJ::from(font)) };
-    // SAFETY: `dc` is a live memory context owned by this thread.
+    let face = font_face();
+    // A handful of sizes at most; each font is created once per frame.
+    let mut fonts: Vec<(i32, HFONT)> = Vec::new();
+    let mut previous_font: Option<HGDIOBJ> = None;
+
+    // SAFETY: `dc` is a live memory context owned by this thread; asking for
+    // text to be drawn over the bitmap rather than filling the cell behind
+    // each glyph, which would punch a rectangle through the panel.
     unsafe { SetBkMode(dc, TRANSPARENT) };
 
     for run in texts {
+        let font = match fonts.iter().find(|(size, _)| *size == run.size) {
+            Some((_, font)) => *font,
+            None => {
+                let font = create_font(run.size, face);
+                if font.is_invalid() {
+                    tracing::warn!("could not create the widget's font; a label is skipped");
+                    continue;
+                }
+                fonts.push((run.size, font));
+                font
+            }
+        };
+
+        // SAFETY: Selecting a font created above into the caller's context;
+        // the first selection's previous object is kept to restore below.
+        let replaced = unsafe { SelectObject(dc, HGDIOBJ::from(font)) };
+        previous_font.get_or_insert(replaced);
+
         let mut rect = run.rect;
         let mut text = run.text.clone();
 
@@ -935,20 +1285,19 @@ fn draw_texts(dc: HDC, texts: &[TextRun]) {
         // to read — the buffer is deliberately not null terminated.
         unsafe {
             SetTextColor(dc, run.colour);
-            DrawTextW(
-                dc,
-                &mut text,
-                &mut rect,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
+            DrawTextW(dc, &mut text, &mut rect, run.format);
         }
     }
 
-    // SAFETY: Putting the previous font back before deleting ours; a font
+    // SAFETY: Putting the original font back before deleting ours; a font
     // still selected into a context cannot be deleted.
     unsafe {
-        SelectObject(dc, previous_font);
-        let _ = DeleteObject(HGDIOBJ::from(font));
+        if let Some(previous) = previous_font {
+            SelectObject(dc, previous);
+        }
+        for (_, font) in fonts {
+            let _ = DeleteObject(HGDIOBJ::from(font));
+        }
     }
 }
 
@@ -1000,7 +1349,7 @@ fn premultiply(channel: u8, alpha: u8) -> u8 {
 // ---------------------------------------------------------------- window
 
 /// Registers the class, creates the window and paints it once.
-fn build_window(origin: (i32, i32)) -> Result<(HINSTANCE, HWND), String> {
+fn build_window(origin: (i32, i32), palette: &Palette) -> Result<(HINSTANCE, HWND), String> {
     // SAFETY: A null module name asks for the handle of this process's own
     // executable, which is always loaded, so no pointer is passed in and the
     // returned handle needs no release.
@@ -1050,7 +1399,15 @@ fn build_window(origin: (i32, i32)) -> Result<(HINSTANCE, HWND), String> {
     }
     .map_err(|e| e.to_string())?;
 
-    let frame = compose(origin, &[], None, 0);
+    let frame = compose(&View {
+        palette,
+        origin,
+        rows: &[],
+        info: &ListInfo::default(),
+        hovered: None,
+        dwelling: false,
+        progress: 0,
+    });
     if let Err(err) = paint(hwnd, &frame) {
         destroy_window(instance, hwnd);
         return Err(err);
@@ -1104,7 +1461,12 @@ fn pump_messages(hwnd: HWND) {
         }
 
         match msg.message {
-            WM_WIDGET_SHOW => set_visible(hwnd, true),
+            WM_WIDGET_SHOW => {
+                // The theme may have changed while the widget was hidden
+                // (the panel's settings are open while it is).
+                repaint(hwnd);
+                set_visible(hwnd, true);
+            }
             WM_WIDGET_HIDE => set_visible(hwnd, false),
             // SAFETY: `msg` was just filled in by a successful GetMessageW
             // call and stays valid and owned by this thread across both calls.
@@ -1239,12 +1601,19 @@ fn on_mouse_move(hwnd: HWND, lparam: LPARAM) {
         arm_mouse_tracking(hwnd);
         // The pointer has to settle before the list opens, so that crossing
         // the badge does not expand it and so a drag still has a moment to
-        // start in.
+        // start in. The rim lights for that moment.
         start_timer(hwnd, TIMER_DWELL, HOVER_DWELL_MS);
+        let lit = with_runtime(|runtime| {
+            runtime.dwelling = runtime.at_rest();
+            runtime.dwelling
+        });
+        if lit {
+            repaint(hwnd);
+        }
     }
 
-    // While the list is up, follow which row the pointer is over. This is the
-    // only mouse movement that redraws anything, and only when the answer
+    // While the list is up, follow which part the pointer is over. This is
+    // the only mouse movement that redraws anything, and only when the answer
     // actually changes.
     let (_, y) = client_point(lparam);
     let changed = with_runtime(|runtime| {
@@ -1252,14 +1621,16 @@ fn on_mouse_move(hwnd: HWND, lparam: LPARAM) {
             return false;
         }
 
-        let height = panel_height(runtime.rows.len());
         let hovered =
-            row_at(runtime.rows.len(), height, y).filter(|index| runtime.rows[*index].id.is_some());
+            zone_at(runtime.rows.len(), runtime.info.profile_only, y).filter(|zone| match zone {
+                Zone::Row(index) => runtime.rows[*index].id.is_some(),
+                Zone::Footer => true,
+            });
 
-        if hovered == runtime.hovered_row {
+        if hovered == runtime.hovered {
             return false;
         }
-        runtime.hovered_row = hovered;
+        runtime.hovered = hovered;
         true
     });
 
@@ -1271,7 +1642,8 @@ fn on_mouse_move(hwnd: HWND, lparam: LPARAM) {
 fn on_mouse_leave(hwnd: HWND) {
     let shrink = with_runtime(|runtime| {
         runtime.tracking = false;
-        runtime.hovered_row = None;
+        runtime.hovered = None;
+        runtime.dwelling = false;
         // A drag can take the pointer off the window; that is not a reason to
         // collapse anything, and the drag's own release will sort it out. The
         // context menu does the same thing for the same reason: the pointer
@@ -1297,14 +1669,16 @@ fn on_dwell_elapsed(hwnd: HWND) {
 
     // Read outside the borrow below: this takes another lock, and holding two
     // at once is how deadlocks are built.
-    let rows = read_rows(&context.snapshot);
+    let (rows, info) = read_rows(&context);
 
     let grow = with_runtime(|runtime| {
+        runtime.dwelling = false;
         if runtime.drag.is_some() {
             return false;
         }
         runtime.rows = rows;
-        runtime.hovered_row = None;
+        runtime.info = info;
+        runtime.hovered = None;
         true
     });
 
@@ -1348,6 +1722,7 @@ fn on_button_down(hwnd: HWND) {
             origin: runtime.origin,
             moved: false,
         });
+        runtime.dwelling = false;
         true
     });
 
@@ -1411,11 +1786,13 @@ fn on_button_up(lparam: LPARAM) {
         }
 
         if runtime.fully_grown() {
-            let height = panel_height(runtime.rows.len());
-            return match row_at(runtime.rows.len(), height, y)
-                .and_then(|index| runtime.rows[index].id.clone())
-            {
-                Some(id) => Outcome::Chose(id),
+            return match zone_at(runtime.rows.len(), runtime.info.profile_only, y) {
+                Some(Zone::Row(index)) => runtime.rows[index]
+                    .id
+                    .clone()
+                    .map_or(Outcome::Nothing, Outcome::Chose),
+                // "Open panel" does what clicking the badge does.
+                Some(Zone::Footer) => Outcome::Click,
                 None => Outcome::Nothing,
             };
         }
@@ -1490,6 +1867,11 @@ unsafe extern "system" fn window_proc(
             show_context_menu(hwnd);
             LRESULT(0)
         }
+        WM_SETTINGCHANGE => {
+            on_setting_change(hwnd);
+            // SAFETY: Passing the broadcast on unchanged, as received.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_DESTROY => {
             // SAFETY: Posting a quit to this thread's own queue. Nothing is
             // read after the pump stops, so this only matters if the window is
@@ -1503,9 +1885,23 @@ unsafe extern "system" fn window_proc(
     }
 }
 
+/// Windows broadcast a settings change; one of them may be the switch
+/// between light and dark mode. The widget is the one window of ours that is
+/// always there to hear it, so it refreshes the shared setting for the panel
+/// too, and nudges the panel to repaint if it is open.
+fn on_setting_change(hwnd: HWND) {
+    let Some(context) = context() else {
+        return;
+    };
+    if context.shared.appearance.refresh_system() {
+        repaint(hwnd);
+        wake(&context.waker);
+    }
+}
+
 /// Shows the one-item menu and reports the choice.
 ///
-/// Choosing "Hide" raises a signal rather than hiding the window here: the
+/// Choosing "Hide icon" raises a signal rather than hiding the window here: the
 /// visibility is a saved setting, and only the loop holding the command sender
 /// can record it. That loop hides the window as part of handling the signal.
 fn show_context_menu(hwnd: HWND) {
@@ -1525,7 +1921,7 @@ fn show_context_menu(hwnd: HWND) {
 
     // SAFETY: `menu` was just created, and the label is a static literal that
     // the system copies.
-    let appended = unsafe { AppendMenuW(menu, MF_STRING, HIDE_COMMAND_ID, w!("Hide")) };
+    let appended = unsafe { AppendMenuW(menu, MF_STRING, HIDE_COMMAND_ID, w!("Hide icon")) };
 
     if appended.is_err() {
         // SAFETY: Destroying the menu created just above, which is not on
@@ -1583,6 +1979,7 @@ fn show_context_menu(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::{ThemeId, Variant};
 
     // The window, its class and its message pump are not exercised here: they
     // need a real window station and a running pump, which is also how the
@@ -1600,21 +1997,42 @@ mod tests {
             .collect()
     }
 
+    fn info(profile_only: bool) -> ListInfo {
+        ListInfo {
+            profile_only,
+            shortcut: Some("Ctrl+Alt+V".to_owned()),
+        }
+    }
+
+    fn view<'a>(
+        rows: &'a [Row],
+        info: &'a ListInfo,
+        variant: Variant,
+        hovered: Option<Zone>,
+        progress: i32,
+    ) -> View<'a> {
+        View {
+            palette: ThemeId::Violet.palette(variant),
+            origin: (100, 100),
+            rows,
+            info,
+            hovered,
+            dwelling: false,
+            progress,
+        }
+    }
+
     #[test]
     fn an_opaque_pixel_only_changes_channel_order() {
-        // One opaque pixel, red.
         let bgra = premultiplied_bgra(&[0xFF, 0x00, 0x00, 0xFF]);
         assert_eq!(bgra, vec![0x00, 0x00, 0xFF, 0xFF]);
 
-        // ...and one opaque grey, where the order alone would hide a mistake.
         let bgra = premultiplied_bgra(&[0x10, 0x20, 0x30, 0xFF]);
         assert_eq!(bgra, vec![0x30, 0x20, 0x10, 0xFF]);
     }
 
     #[test]
     fn a_transparent_pixel_loses_its_colour_entirely() {
-        // White at zero alpha: every colour channel has to go to zero, or the
-        // window shows a white fringe where the icon is meant to be clear.
         let bgra = premultiplied_bgra(&[0xFF, 0xFF, 0xFF, 0x00]);
         assert_eq!(bgra, vec![0x00, 0x00, 0x00, 0x00]);
     }
@@ -1624,7 +2042,6 @@ mod tests {
         let bgra = premultiplied_bgra(&[0xFF, 0xFF, 0xFF, 0x80]);
         assert_eq!(bgra, vec![0x80, 0x80, 0x80, 0x80]);
 
-        // A quarter-opaque pure blue.
         let bgra = premultiplied_bgra(&[0x00, 0x00, 0xFF, 0x40]);
         assert_eq!(bgra, vec![0x40, 0x00, 0x00, 0x40]);
     }
@@ -1634,16 +2051,22 @@ mod tests {
         // The invariant a layered window relies on. A channel above its own
         // alpha is what a missed multiplication looks like, and it shows up as
         // a bright halo rather than as a failure.
-        for progress in 0..=ANIMATION_STEPS {
-            let frame = compose((100, 100), &rows(3), Some(1), progress);
-            let bgra = premultiplied_bgra(&frame.canvas.pixels);
+        let list = rows(3);
+        for variant in [Variant::Light, Variant::Dark] {
+            for profile_only in [false, true] {
+                let info = info(profile_only);
+                for progress in 0..=ANIMATION_STEPS {
+                    let frame = compose(&view(&list, &info, variant, Some(Zone::Row(1)), progress));
+                    let bgra = premultiplied_bgra(&frame.canvas.pixels);
 
-            for (index, pixel) in bgra.as_chunks::<4>().0.iter().enumerate() {
-                let alpha = pixel[3];
-                assert!(
-                    pixel[0] <= alpha && pixel[1] <= alpha && pixel[2] <= alpha,
-                    "step {progress}, pixel {index} is not premultiplied: {pixel:?}"
-                );
+                    for pixel in bgra.as_chunks::<4>().0 {
+                        let alpha = pixel[3];
+                        assert!(
+                            pixel[0] <= alpha && pixel[1] <= alpha && pixel[2] <= alpha,
+                            "{variant:?} step {progress}: {pixel:?}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -1651,20 +2074,17 @@ mod tests {
     #[test]
     fn the_widget_grows_from_a_square_badge_into_a_wider_panel() {
         let origin = (400, 400);
-        let list = rows(3);
 
-        let (_, _, rest_w, rest_h) = current_rect(origin, list.len(), 0);
-        assert_eq!((rest_w, rest_h), (REST_SIZE, REST_SIZE));
+        let (_, _, rest_w, rest_h) = current_rect(origin, 3, false, 0);
+        assert_eq!((rest_w, rest_h), (48, 48));
 
-        let (_, _, grown_w, grown_h) = current_rect(origin, list.len(), ANIMATION_STEPS);
+        let (_, _, grown_w, grown_h) = current_rect(origin, 3, false, ANIMATION_STEPS);
         assert_eq!(grown_w, PANEL_WIDTH);
-        assert_eq!(grown_h, panel_height(3));
+        assert_eq!(grown_h, panel_height(3, false));
 
-        // Every intermediate step lies between the two and never goes
-        // backwards, which is what keeps the animation from stuttering.
         let mut previous = rest_w;
         for progress in 1..ANIMATION_STEPS {
-            let (_, _, width, height) = current_rect(origin, list.len(), progress);
+            let (_, _, width, height) = current_rect(origin, 3, false, progress);
             assert!(width >= previous, "step {progress} shrank mid-grow");
             assert!(width <= grown_w && height <= grown_h);
             previous = width;
@@ -1672,11 +2092,15 @@ mod tests {
     }
 
     #[test]
+    fn rows_are_the_designed_height() {
+        assert_eq!(ROW_HEIGHT, 32);
+        assert_eq!(panel_height(4, false) - panel_height(3, false), ROW_HEIGHT);
+    }
+
+    #[test]
     fn the_panel_keeps_the_badges_bottom_right_corner() {
-        // Grown from a badge in open space, the panel unfolds up and left, so
-        // the corner the badge occupied stays put.
         let origin = (800, 700);
-        let (x, y, width, height) = grown_rect(origin, 3);
+        let (x, y, width, height) = grown_rect(origin, 3, false);
 
         assert_eq!(x + width, origin.0 + REST_SIZE);
         assert_eq!(y + height, origin.1 + REST_SIZE);
@@ -1684,48 +2108,118 @@ mod tests {
 
     #[test]
     fn a_panel_grown_from_a_corner_stays_on_screen() {
-        // Dragged hard into the top-left, there is no room up and to the left,
-        // so the panel has to give up the anchor rather than leave the screen.
-        let (x, y, _, _) = grown_rect((0, 0), 4);
+        let (x, y, _, _) = grown_rect((0, 0), 4, true);
 
         assert!(x >= 0, "the panel ran off the left edge");
         assert!(y >= 0, "the panel ran off the top edge");
     }
 
     #[test]
-    fn rows_are_found_by_where_they_are_on_the_panel() {
-        let height = panel_height(3);
+    fn rows_and_the_footer_are_found_by_where_they_are() {
+        // The header and the padding belong to nothing.
+        assert_eq!(zone_at(3, false, 0), None);
+        assert_eq!(zone_at(3, false, ROWS_TOP - 1), None);
 
-        // The padding above the first row and below the last belongs to no
-        // row: clicking it must not switch anything.
-        assert_eq!(row_at(3, height, 0), None);
-        assert_eq!(row_at(3, height, height - 1), None);
+        assert_eq!(zone_at(3, false, ROWS_TOP), Some(Zone::Row(0)));
+        assert_eq!(
+            zone_at(3, false, ROWS_TOP + ROW_HEIGHT - 1),
+            Some(Zone::Row(0))
+        );
+        assert_eq!(zone_at(3, false, ROWS_TOP + ROW_HEIGHT), Some(Zone::Row(1)));
+        assert_eq!(
+            zone_at(3, false, ROWS_TOP + 2 * ROW_HEIGHT),
+            Some(Zone::Row(2))
+        );
 
-        assert_eq!(row_at(3, height, PANEL_PADDING), Some(0));
-        assert_eq!(row_at(3, height, PANEL_PADDING + ROW_HEIGHT - 1), Some(0));
-        assert_eq!(row_at(3, height, PANEL_PADDING + ROW_HEIGHT), Some(1));
-        assert_eq!(row_at(3, height, PANEL_PADDING + 2 * ROW_HEIGHT), Some(2));
+        let footer_top = ROWS_TOP + 3 * ROW_HEIGHT + FOOTER_GAP;
+        assert_eq!(zone_at(3, false, footer_top - 1), None);
+        assert_eq!(zone_at(3, false, footer_top + 1), Some(Zone::Footer));
+    }
 
-        // A point past the last row of a panel sized for fewer rows.
-        assert_eq!(row_at(1, panel_height(1), PANEL_PADDING + ROW_HEIGHT), None);
+    #[test]
+    fn nothing_is_clickable_in_profile_only_mode() {
+        for y in 0..panel_height(3, true) {
+            assert_eq!(zone_at(3, true, y), None, "y = {y}");
+        }
     }
 
     #[test]
     fn every_row_gets_a_label_to_draw() {
         let list = rows(3);
-        let (x, y, width, height) = grown_rect((600, 600), list.len());
-        let frame = compose_panel(x, y, width, height, &list, None);
+        let info = info(false);
+        let frame = compose(&view(&list, &info, Variant::Dark, None, ANIMATION_STEPS));
+        let labels: Vec<String> = frame
+            .texts
+            .iter()
+            .map(|run| String::from_utf16(&run.text).expect("utf-16"))
+            .collect();
 
-        assert_eq!(frame.texts.len(), 3);
-        for (index, run) in frame.texts.iter().enumerate() {
-            let text = String::from_utf16(&run.text).expect("utf-16");
-            assert_eq!(text, format!("Device {index}"));
-
-            // The label sits clear of the row's marker and inside the panel.
+        for index in 0..3 {
+            let name = format!("Device {index}");
+            let run = frame
+                .texts
+                .iter()
+                .find(|run| String::from_utf16_lossy(&run.text) == name)
+                .expect("row label");
             assert_eq!(run.rect.left, ROW_TEXT_LEFT);
-            assert!(run.rect.right <= width - PANEL_PADDING);
+            assert!(run.rect.right <= PANEL_WIDTH - PANEL_PADDING);
             assert_eq!(run.rect.bottom - run.rect.top, ROW_HEIGHT);
         }
+        assert!(labels.contains(&"Output devices".to_owned()));
+        assert!(labels.contains(&"Open panel".to_owned()));
+        assert!(labels.contains(&"Ctrl+Alt+V".to_owned()));
+    }
+
+    #[test]
+    fn profile_only_mode_shows_the_chip_and_the_note() {
+        let list = rows(3);
+        let info = info(true);
+        let frame = compose(&view(&list, &info, Variant::Light, None, ANIMATION_STEPS));
+        let labels: Vec<String> = frame
+            .texts
+            .iter()
+            .map(|run| String::from_utf16_lossy(&run.text))
+            .collect();
+
+        assert!(labels.contains(&"Profile-only".to_owned()));
+        assert!(labels.contains(&"Default".to_owned()));
+        assert!(!labels.contains(&"Open panel".to_owned()));
+        assert!(labels.iter().any(|l| l.starts_with("Change the device")));
+    }
+
+    #[test]
+    fn the_default_row_is_washed_in_the_accent() {
+        let list = rows(3);
+        let info = info(false);
+        let palette = ThemeId::Violet.palette(Variant::Dark);
+        let frame = compose(&view(&list, &info, Variant::Dark, None, ANIMATION_STEPS));
+
+        let pixel = |x: u32, y: u32| {
+            let idx = ((y * frame.canvas.width + x) * 4) as usize;
+            [
+                frame.canvas.pixels[idx],
+                frame.canvas.pixels[idx + 1],
+                frame.canvas.pixels[idx + 2],
+            ]
+        };
+        // Middle of the default row's wash, clear of its glyph and text, and
+        // the same point on the next row.
+        let x = (PANEL_WIDTH - PANEL_PADDING - ROW_INSET - ROW_GLYPH_SIZE - 4) as u32;
+        let default_row = pixel(x, (ROWS_TOP + 2) as u32);
+        let plain_row = pixel(x, (ROWS_TOP + ROW_HEIGHT + 2) as u32);
+        let surface = palette.surface.to_srgba_unmultiplied();
+
+        assert_eq!(plain_row, [surface[0], surface[1], surface[2]]);
+        assert_ne!(default_row, plain_row);
+    }
+
+    #[test]
+    fn the_light_and_dark_widgets_differ() {
+        let list = rows(2);
+        let info = info(false);
+        let dark = compose(&view(&list, &info, Variant::Dark, None, 0));
+        let light = compose(&view(&list, &info, Variant::Light, None, 0));
+        assert_ne!(dark.canvas.pixels, light.canvas.pixels);
     }
 
     #[test]
@@ -1736,10 +2230,7 @@ mod tests {
         let mut previous = 0.0;
         for progress in 0..=ANIMATION_STEPS {
             let value = eased(progress);
-            assert!(
-                (0.0..=1.0).contains(&value),
-                "step {progress} left the range"
-            );
+            assert!((0.0..=1.0).contains(&value));
             assert!(value >= previous, "step {progress} went backwards");
             previous = value;
         }
@@ -1747,9 +2238,10 @@ mod tests {
 
     #[test]
     fn a_panel_never_grows_past_the_row_cap() {
-        // A machine with more endpoints than the shortcut shows must still
-        // produce a panel of a bounded height.
-        assert_eq!(panel_height(MAX_ROWS + 5), panel_height(MAX_ROWS));
-        assert_eq!(panel_height(0), panel_height(1));
+        assert_eq!(
+            panel_height(MAX_ROWS + 5, false),
+            panel_height(MAX_ROWS, false)
+        );
+        assert_eq!(panel_height(0, false), panel_height(1, false));
     }
 }
