@@ -233,6 +233,8 @@ restored or locked (ADR-0007).
 | A default-input notification that arrives before its device remembers it as a recording device; a device stored with the wrong flow takes the device's flow when seen, and is never offered for an output shortcut | `manager::tests` | Passing |
 | A session hooked while idle is listed idle, not playing or recording | `manager::tests` | Passing |
 | An expired or disconnected session asks the core thread to release its handle | `core::tests` | Passing |
+| A session that expires while it is hooked is unregistered at once and never announced; one that starts playing while it is hooked is announced playing, and its own callbacks reach the reducer only after `SessionCreated`, in order (scripted session control) | `core::tests` | Passing |
+| An application that starts playing the moment its session appears (a player launched straight into playback) moves to its preferred output at once, not on its next pause and play | Manual, release build with routing | *pending* |
 | A present recording device can be made the default input with the configured roles; an unplugged one cannot | `manager::tests` | Passing |
 | A recording session is never routed, a microphone is never a preferred output, a device shortcut is refused for a microphone | `manager::tests` | Passing |
 | The default input is kept by a cleanup like the default output | `manager::tests` | Passing |
