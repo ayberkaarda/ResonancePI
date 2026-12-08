@@ -152,7 +152,16 @@ yapılandırma dosyasını yükleyebilir; proxy kullanılıyorsa istek onun
 Arayüz olmadan arka ucu incelemek için iki ek komut satırı modu daha
 vardır — `resonance-app --run` ve `resonance-app --dump-events` — ayrıntılar
 için `resonance-app --help` komutuna bakın; bunlar geliştirme araçlarıdır,
-normal kullanıcı akışının parçası değildir.
+normal kullanıcı akışının parçası değildir. `resonance-app.exe` bir Windows
+GUI programıdır: Explorer’dan ya da Windows ile birlikte başlatıldığında
+konsol penceresi açmaz; `--help`, `--run` ve `--dump-events` ise çıktılarını
+kendilerini başlatan terminale yazar. cmd ve PowerShell bir GUI programının
+bitmesini beklemez; bu yüzden etkileşimli modları
+`start /wait resonance-app --run` (cmd) ya da
+`Start-Process -NoNewWindow -Wait resonance-app -ArgumentList --run`
+(PowerShell) ile başlatın. Çıktıyı bir dosyaya kaydetmek için cmd’de `>`,
+Windows PowerShell’de ise `| Out-File out.txt` kullanın; PowerShell’in `>`
+yönlendirmesi bir GUI programını beklemez.
 
 ## Bilinen sınırlamalar
 

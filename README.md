@@ -143,7 +143,15 @@ it, and the proxy sees that it is for `api.github.com`.
 Two additional command-line modes exist for diagnosing the backend without
 any UI — `resonance-app --run` and `resonance-app --dump-events` — see
 `resonance-app --help` for details; they are development tools, not part
-of the normal user workflow.
+of the normal user workflow. `resonance-app.exe` is a Windows GUI program:
+started from Explorer or with Windows it opens no console window, while
+`--help`, `--run` and `--dump-events` print to the terminal that starts
+them. cmd and PowerShell do not wait for a GUI program, so start the
+interactive modes with `start /wait resonance-app --run` (cmd) or
+`Start-Process -NoNewWindow -Wait resonance-app -ArgumentList --run`
+(PowerShell). To save the output to a file, use `>` in cmd but
+`| Out-File out.txt` in Windows PowerShell, whose `>` does not wait for a
+GUI program.
 
 ## Known limitations
 
