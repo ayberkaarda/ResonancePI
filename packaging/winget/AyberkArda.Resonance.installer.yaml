@@ -1,13 +1,17 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
+
 PackageIdentifier: AyberkArda.Resonance
 PackageVersion: '{{VERSION}}'
+MinimumOSVersion: 10.0.0.0
 InstallerType: zip
 NestedInstallerType: portable
 NestedInstallerFiles:
-  - RelativeFilePath: resonance-app.exe
-    PortableCommandAlias: resonance
+- RelativeFilePath: resonance-app.exe
+  PortableCommandAlias: resonance
+ReleaseDate: '{{RELEASE_DATE}}'
 Installers:
-  - Architecture: x64
-    InstallerUrl: '{{URL}}'
-    InstallerSha256: '{{SHA256}}'
+- Architecture: x64
+  InstallerUrl: https://github.com/ayberkaarda/ResonancePI/releases/download/v{{VERSION}}/resonance-{{VERSION}}-x86_64-windows.zip
+  InstallerSha256: '{{SHA256}}'
 ManifestType: installer
-ManifestVersion: 1.6.0
+ManifestVersion: 1.28.0
