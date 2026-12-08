@@ -81,6 +81,57 @@ fn install_font_data(ctx: &egui::Context, data: egui::FontData) {
     ctx.set_fonts(fonts);
 }
 
+/// How soon an exit held by an open file dialog is tried again.
+const EXIT_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// A way out of the panel, from the least to the most final.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Exit {
+    /// Hide the panel.
+    Close,
+    /// Close it and open a new window at once.
+    Restart,
+    /// Stop the backend and end the process.
+    Quit,
+}
+
+/// The exit asked for and not yet carried out. A later ask keeps the more
+/// final of the two.
+#[derive(Debug, Default)]
+pub(crate) struct ExitGate {
+    waiting: Option<Exit>,
+}
+
+impl ExitGate {
+    pub(crate) fn ask(&mut self, exit: Exit) {
+        self.waiting = self.waiting.max(Some(exit));
+    }
+
+    /// The panel's shortcut or the tray icon: dismiss the panel, or take
+    /// back a close still waiting. A restart or quit is kept.
+    pub(crate) fn toggle(&mut self) {
+        match self.waiting {
+            None => self.waiting = Some(Exit::Close),
+            Some(Exit::Close) => self.waiting = None,
+            Some(Exit::Restart | Exit::Quit) => {}
+        }
+    }
+
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    /// The exit to carry out now, if one is waiting and `may` allows it.
+    pub(crate) fn settle(&mut self, may: impl FnOnce(Exit) -> bool) -> Option<Exit> {
+        let exit = self.waiting?;
+        if !may(exit) {
+            return None;
+        }
+        self.waiting = None;
+        Some(exit)
+    }
+}
+
 pub(crate) struct ResonanceApp {
     state: Arc<Mutex<OverlayState>>,
     /// Newest snapshot handed over by the bridge thread, including whatever
@@ -102,9 +153,8 @@ pub(crate) struct ResonanceApp {
     icons: IconLoader,
     /// The variant and palette the egui style was last built for.
     applied_theme: Option<(Variant, Palette)>,
-    /// A close was asked for while a file dialog owned by this window was
-    /// open; it happens once the dialog has closed (see `file_dialog`).
-    close_waiting: bool,
+    /// The close, restart or quit asked for and not yet carried out.
+    exit: ExitGate,
 }
 
 impl ResonanceApp {
@@ -127,7 +177,7 @@ impl ResonanceApp {
             icons,
             applied_theme: None,
             applied_revision: None,
-            close_waiting: false,
+            exit: ExitGate::default(),
         }
     }
 
@@ -165,28 +215,45 @@ impl ResonanceApp {
         lock(&self.state)
     }
 
-    /// Closes the window, or, while a file dialog it owns is open, keeps it
-    /// until that dialog has closed: the dialog holds the window's handle,
-    /// and a handle freed under it could be given to another window. The
-    /// dialog's worker asks for a repaint when it finishes, and the close is
-    /// tried again then.
-    fn close(&mut self, ctx: &egui::Context) {
-        if self.state().release_owner_window() {
-            self.close_waiting = false;
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-        } else {
-            self.close_waiting = true;
-            // Turns down a close Windows asked for this frame.
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+    /// Carries out the close, restart or quit asked for, once the panel
+    /// allows it (`OverlayState::may_exit`): while a file dialog the window
+    /// owns is open, the window is kept, since the dialog holds its handle
+    /// and a handle freed under it could be given to another window; a
+    /// quit also waits for an export or import in flight, so the backend is
+    /// not stopped under it. Until then a close Windows asked for is turned
+    /// down, and the frame is drawn again shortly to try once more, so the
+    /// exit follows the dialog as soon as it returns.
+    fn settle_exit(&mut self, ctx: &egui::Context) {
+        let state = &self.state;
+        let settled = self.exit.settle(|exit| {
+            let mut state = lock(state);
+            state.may_exit(exit) && state.release_owner_window()
+        });
+        match settled {
+            None if self.exit.is_waiting() => {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                ctx.request_repaint_after(EXIT_RETRY);
+            }
+            None => {}
+            Some(exit) => {
+                match exit {
+                    Exit::Quit => {
+                        if self.ui_cmd_tx.send(UiCommand::Quit).is_err() {
+                            tracing::warn!(
+                                "the backend had already stopped when quit was requested"
+                            );
+                        }
+                        self.exit_flags.quit.store(true, Ordering::Relaxed);
+                    }
+                    // The window has to be rebuilt for the change to reach
+                    // the surface the system gave us, so ask for a new one
+                    // on the way out.
+                    Exit::Restart => self.exit_flags.restart.store(true, Ordering::Relaxed),
+                    Exit::Close => {}
+                }
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
         }
-    }
-
-    fn quit(&mut self, ctx: &egui::Context) {
-        if self.ui_cmd_tx.send(UiCommand::Quit).is_err() {
-            tracing::warn!("the backend had already stopped when quit was requested");
-        }
-        self.exit_flags.quit.store(true, Ordering::Relaxed);
-        self.close(ctx);
     }
 
     fn apply_pending_snapshot(&mut self) {
@@ -201,7 +268,9 @@ impl ResonanceApp {
         while let Ok(signal) = self.signal_rx.try_recv() {
             match signal {
                 // The overlay is already open, so toggling means dismiss it.
-                UiSignal::ToggleOverlay => self.close(ctx),
+                // A second press takes back a close still waiting for a
+                // dialog.
+                UiSignal::ToggleOverlay => self.exit.toggle(),
                 // Already open: bring it forward rather than closing it.
                 UiSignal::OpenOverlay => ctx.send_viewport_cmd(ViewportCommand::Focus),
                 // The corner widget's window belongs to the loop outside this
@@ -211,7 +280,7 @@ impl ResonanceApp {
                 UiSignal::ShowWidget => self.state().set_widget_visible(true),
                 UiSignal::HideWidget => self.state().set_widget_visible(false),
                 UiSignal::SetAutostart(enabled) => self.state().set_autostart(enabled),
-                UiSignal::Quit => self.quit(ctx),
+                UiSignal::Quit => self.exit.ask(Exit::Quit),
             }
         }
     }
@@ -257,14 +326,12 @@ impl eframe::App for ResonanceApp {
         };
 
         if restart_requested {
-            // The window has to be rebuilt for the change to reach the surface
-            // the system gave us, so ask for a new one on the way out.
-            self.exit_flags.restart.store(true, Ordering::Relaxed);
+            self.exit.ask(Exit::Restart);
         }
-
-        if close_requested || restart_requested || self.close_waiting {
-            self.close(ui.ctx());
+        if close_requested {
+            self.exit.ask(Exit::Close);
         }
+        self.settle_exit(ui.ctx());
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -376,5 +443,55 @@ mod tests {
 
         let empty: Mutex<Option<Snapshot>> = Mutex::new(None);
         assert!(newer_snapshot(&empty, None).is_none());
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::{Exit, ExitGate};
+
+    #[test]
+    fn nothing_waits_until_an_exit_is_asked_for() {
+        let mut gate = ExitGate::default();
+        assert_eq!(gate.settle(|_| true), None);
+        gate.ask(Exit::Close);
+        assert_eq!(gate.settle(|_| true), Some(Exit::Close));
+        assert_eq!(gate.settle(|_| true), None, "taken once");
+    }
+
+    /// A close held by an open dialog happens on the first frame the
+    /// dialog allows it; a second toggle press takes it back.
+    #[test]
+    fn a_waiting_close_runs_when_allowed_and_a_second_toggle_cancels_it() {
+        let mut gate = ExitGate::default();
+        gate.toggle();
+        assert_eq!(gate.settle(|_| false), None, "held by the dialog");
+        assert_eq!(gate.settle(|_| true), Some(Exit::Close));
+
+        gate.toggle();
+        assert_eq!(gate.settle(|_| false), None);
+        gate.toggle();
+        assert_eq!(gate.settle(|_| true), None, "the second press cancelled it");
+    }
+
+    /// Quit outranks a close or a restart, is never cancelled by a toggle,
+    /// and is asked about as a quit, so the panel can hold it for longer.
+    #[test]
+    fn quit_wins_and_is_not_toggled_away() {
+        let mut gate = ExitGate::default();
+        gate.ask(Exit::Restart);
+        gate.ask(Exit::Quit);
+        gate.ask(Exit::Close);
+        gate.toggle();
+        let mut asked = None;
+        assert_eq!(
+            gate.settle(|exit| {
+                asked = Some(exit);
+                false
+            }),
+            None
+        );
+        assert_eq!(asked, Some(Exit::Quit));
+        assert_eq!(gate.settle(|_| true), Some(Exit::Quit));
     }
 }
