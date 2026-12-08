@@ -394,6 +394,118 @@ impl IconLoader {
     }
 }
 
+#[cfg(test)]
+impl IconLoader {
+    /// Holds `pixels` as the icon of a session, extracted for `path` at `size`
+    /// pixels, as if the worker had brought it; without pixels the session is
+    /// recorded as having none and keeps its initial tile. Either way nothing
+    /// is asked of the worker for it.
+    pub(crate) fn hold(
+        &mut self,
+        ctx: &egui::Context,
+        session: (u32, SessionInstanceId),
+        path: &str,
+        size: u32,
+        pixels: Option<IconPixels>,
+    ) {
+        self.resize(size);
+        let Some(pixels) = pixels else {
+            self.sessions.insert(session, Slot::Missing);
+            return;
+        };
+        self.sessions.insert(session.clone(), Slot::Pending);
+        self.accept(
+            ctx,
+            Loaded {
+                session,
+                size,
+                key: Some(cache_key(path, None)),
+                pixels: Some(pixels),
+            },
+        );
+    }
+}
+
+/// The icon of the executable at `path`, at `size` pixels, extracted on the
+/// calling thread the way the worker extracts a running program's.
+///
+/// It is extracted at the largest standard size and scaled down here: asked
+/// for a size the file does not hold, Windows averages the colours of the
+/// edge pixels with the transparent black around them, which leaves a dark
+/// rim on a light background.
+#[cfg(test)]
+pub(crate) fn executable_icon(path: &str, size: u32) -> Option<IconPixels> {
+    let _com = platform::ComApartment::enter();
+    let identity = platform::Identity {
+        path: path.to_owned(),
+        app_user_model_id: None,
+    };
+    let large = platform::extract(&identity, 256)?;
+    Some(downscale(&large, size))
+}
+
+/// `pixels` scaled down to `size` square: each target pixel the average of
+/// the source area it covers, weighted by alpha, so that transparent pixels
+/// lend an edge none of their colour.
+#[cfg(test)]
+fn downscale(pixels: &IconPixels, size: u32) -> IconPixels {
+    // How much of each source index along an axis of `from` pixels falls
+    // into each of `to` target pixels.
+    fn weights(from: u32, to: u32) -> Vec<Vec<(usize, f64)>> {
+        let step = f64::from(from) / f64::from(to);
+        (0..to)
+            .map(|target| {
+                let (start, end) = (f64::from(target) * step, f64::from(target + 1) * step);
+                (start.floor() as usize..(end.ceil() as usize).min(from as usize))
+                    .map(|source| {
+                        let lo = start.max(source as f64);
+                        let hi = end.min(source as f64 + 1.0);
+                        (source, (hi - lo).max(0.0))
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    let (columns, rows) = (weights(pixels.width, size), weights(pixels.height, size));
+    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+    for row in &rows {
+        for column in &columns {
+            let mut sum = [0.0f64; 4];
+            let mut area = 0.0;
+            for &(y, wy) in row {
+                for &(x, wx) in column {
+                    let at = (y * pixels.width as usize + x) * 4;
+                    let px = &pixels.rgba[at..at + 4];
+                    let weight = wx * wy;
+                    let alpha = f64::from(px[3]) * weight;
+                    for (channel, value) in sum.iter_mut().zip(&px[..3]) {
+                        *channel += f64::from(*value) * alpha;
+                    }
+                    sum[3] += alpha;
+                    area += weight;
+                }
+            }
+            if sum[3] <= 0.0 {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let straight = |channel: f64| (channel / sum[3]).round().clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[
+                straight(sum[0]),
+                straight(sum[1]),
+                straight(sum[2]),
+                (sum[3] / area).round().clamp(0.0, 255.0) as u8,
+            ]);
+        }
+    }
+    IconPixels {
+        width: size,
+        height: size,
+        rgba,
+    }
+}
+
 impl Drop for IconLoader {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Relaxed);
@@ -763,6 +875,18 @@ mod tests {
             AlphaSource::Straight,
         );
         assert_eq!(&rgba[4..], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn scaling_down_keeps_transparent_black_out_of_the_edges() {
+        // Two pixels side by side: opaque green and fully transparent.
+        let source = IconPixels {
+            width: 2,
+            height: 1,
+            rgba: vec![0x20, 0xD0, 0x60, 0xFF, 0, 0, 0, 0],
+        };
+        let half = downscale(&source, 1);
+        assert_eq!(half.rgba, vec![0x20, 0xD0, 0x60, 0x80]);
     }
 
     fn pixels() -> IconPixels {
