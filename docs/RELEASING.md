@@ -22,10 +22,13 @@ per-app output when Windows supports them.
 ## Submit to WinGet
 
 1. Copy the three [manifest templates](../packaging/winget/) into a directory
-   for the release. Replace `{{VERSION}}` in all three files with the release
-   version without `v`. In the installer manifest, replace `{{URL}}` with the
-   direct download URL of the released ZIP and `{{SHA256}}` with the 64 hex
-   digits from the checksum file.
+   for the release. They follow the WinGet 1.28.0 manifest schema. Replace
+   `{{VERSION}}` in all three files with the release version without `v`; the
+   download URL and the release notes link are built from it. In the installer
+   manifest, replace `{{SHA256}}` with the 64 hex digits from the checksum file
+   and `{{RELEASE_DATE}}` with the release date (`YYYY-MM-DD`). The locale
+   manifest sets no `Moniker`, because another package already uses
+   `resonance`; the command alias is still `resonance`.
 2. Run `winget validate --manifest <manifest-directory>` on the filled directory.
 3. Submit it with `wingetcreate submit <manifest-directory>`, or open a pull
    request to `microsoft/winget-pkgs` with all three files under
