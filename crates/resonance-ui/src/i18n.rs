@@ -590,11 +590,11 @@ catalog! {
         "Abrir la página de la versión",
     ];
     UpdatesNote => [
-        "When on, Resonance asks GitHub for its newest release once a day, at startup. Only the app’s name and version are sent, and nothing is downloaded.",
-        "Açıkken Resonance günde bir kez, açılışta GitHub’a en yeni sürümü sorar. Yalnızca uygulamanın adı ve sürümü gönderilir; hiçbir şey indirilmez.",
-        "Wenn aktiv, fragt Resonance einmal täglich beim Start GitHub nach der neuesten Version. Gesendet werden nur Name und Version der App; nichts wird heruntergeladen.",
-        "Si activé, Resonance demande à GitHub sa dernière version une fois par jour, au démarrage. Seuls le nom et la version de l’app sont envoyés ; rien n’est téléchargé.",
-        "Si está activado, Resonance pregunta a GitHub por su última versión una vez al día, al iniciarse. Solo se envían el nombre y la versión de la app; no se descarga nada.",
+        "When on, Resonance asks GitHub for its newest release about once a day, shortly after it starts or while it runs. Only the app’s name and version are sent, and nothing is downloaded.",
+        "Açıkken Resonance, açıldıktan kısa süre sonra ya da çalışırken, günde yaklaşık bir kez GitHub’a en yeni sürümü sorar. Yalnızca uygulamanın adı ve sürümü gönderilir; hiçbir şey indirilmez.",
+        "Wenn aktiv, fragt Resonance etwa einmal täglich bei GitHub nach der neuesten Version, kurz nach dem Start oder während es läuft. Gesendet werden nur Name und Version der App; nichts wird heruntergeladen.",
+        "Si activé, Resonance demande à GitHub sa dernière version environ une fois par jour, peu après son lancement ou pendant qu’il tourne. Seuls le nom et la version de l’app sont envoyés ; rien n’est téléchargé.",
+        "Si está activado, Resonance pregunta a GitHub por su última versión aproximadamente una vez al día, poco después de iniciarse o mientras se ejecuta. Solo se envían el nombre y la versión de la app; no se descarga nada.",
     ];
     OpaqueMode => ["Opaque mode", "Opak mod", "Deckender Modus", "Mode opaque", "Modo opaco"];
     LanguageTitle => ["Language", "Dil", "Sprache", "Langue", "Idioma"];
