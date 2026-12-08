@@ -16,13 +16,15 @@
 //! under the list, and the appearance view (theme presets, accent, light or
 //! dark), the shortcuts view (the panel's shortcut, "next device", and one
 //! per device), the profiles view (export, import and cleanup of the saved
-//! levels) and the device priority view (an ordered list of outputs and one
-//! of inputs, each switched to automatically) replace the settings view the
-//! same way; an import's preview
+//! levels), the device priority view (an ordered list of outputs and one
+//! of inputs, each switched to automatically) and the language view replace
+//! the settings view the same way; an import's preview
 //! replaces the profiles view until it is confirmed or cancelled. Every colour comes from
 //! the active [`Palette`] and every size from [`metrics`]; layout is done
 //! with explicit rectangles so the pane keeps the designed geometry whichever
-//! font ends up drawing it.
+//! font ends up drawing it. Every word comes from [`i18n`], in the language
+//! in effect when the frame is drawn, so a change of language shows on the
+//! next frame.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -36,14 +38,15 @@ use egui::{
     ViewportCommand, WidgetInfo, WidgetType,
 };
 use resonance_core::messages::{
-    DataFlow, EndpointId, EndpointState, EndpointView, HotkeyConfig, ImportMode, PriorityDevice,
-    PriorityStatus, PriorityView, ProcessKey, SavedEntryView, SessionInstanceId, SessionState,
-    SessionView, ShortcutAction, Snapshot, ThemeMode, UiCommand,
+    DataFlow, EndpointId, EndpointState, EndpointView, HotkeyConfig, ImportMode, Language,
+    PriorityDevice, PriorityStatus, PriorityView, ProcessKey, SavedEntryView, SessionInstanceId,
+    SessionState, SessionView, ShortcutAction, Snapshot, ThemeMode, UiCommand,
 };
 
 use crate::app_icon::IconLoader;
 use crate::file_dialog::{NativeDialogs, OwnerWindow};
 use crate::hotkey::{self, AssignError, HotkeyControl, Status};
+use crate::i18n::{self, Key, Lang};
 use crate::theme::{self, metrics, AccentId, Palette, ThemeId, Variant};
 use crate::transfer::{self, Busy, Transfer};
 use crate::SharedSettings;
@@ -58,35 +61,6 @@ pub(crate) const MIN_OPACITY: f32 = 0.25;
 
 /// Default backdrop opacity for a fresh session.
 pub(crate) const DEFAULT_OPACITY: f32 = 0.88;
-
-/// Shown while the settings view is waiting for a combination to be pressed.
-const RECORDING_PROMPT: &str = "Press a combination…";
-
-/// Shown when the key pressed while recording cannot be stored in a shortcut.
-const KEY_NOT_SUPPORTED: &str = "That key cannot be used. Try a letter, a digit or a function key.";
-
-/// Shown when a combination carried no modifier. A bare key would be taken
-/// from every other application on the desktop.
-const MODIFIER_REQUIRED: &str = "Hold Ctrl, Alt or Shift as well.";
-
-/// Shown when the system refused a combination, and when the shortcut could
-/// not be registered at startup.
-const SHORTCUT_UNAVAILABLE: &str = "In use by another app. Try another combination.";
-
-/// Shown when the recorder heard nothing for [`RECORDING_TIMEOUT`]. A
-/// combination another application registered never reaches this window.
-const NOTHING_RECEIVED: &str = "Nothing came through. Another app may own that combination.";
-
-/// Shown when the shortcut thread could not be reached.
-const SHORTCUTS_UNREACHABLE: &str = "Could not update the shortcuts. Try again.";
-
-/// Shown under "Play on" when per-app output cannot be set from here.
-const ROUTING_UNAVAILABLE: &str = "Not available on this version of Windows.";
-
-/// What the disabled "Play on" choice reads while routing is unavailable.
-/// Not "Default": Windows may still hold an output chosen earlier, and this
-/// application cannot tell.
-const ROUTING_UNKNOWN: &str = "Unavailable";
 
 /// How long the recorder listens before it gives up and takes the shortcuts
 /// back.
@@ -121,6 +95,8 @@ enum View {
     /// The device priority lists, reached from the settings view while
     /// switching is available.
     Priority,
+    /// The interface language, reached from the settings view.
+    Language,
 }
 
 /// A control on a row of the device priority view, which keeps keyboard
@@ -184,7 +160,26 @@ fn flow_slot(flow: DataFlow) -> usize {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Notice {
     action: ShortcutAction,
-    text: String,
+    text: NoticeText,
+}
+
+/// What a notice says. Kept as what happened and worded as it is drawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoticeText {
+    /// One of the fixed lines:
+    /// - [`Key::ShortcutKeyNotSupported`]: the key cannot be stored in a
+    ///   shortcut;
+    /// - [`Key::ShortcutModifierRequired`]: a bare key, which would be taken
+    ///   from every other application on the desktop;
+    /// - [`Key::ShortcutInUseByApp`]: the system refused the combination;
+    /// - [`Key::ShortcutNothingReceived`]: the recorder heard nothing for
+    ///   [`RECORDING_TIMEOUT`], as with a combination another application
+    ///   registered, which never reaches this window;
+    /// - [`Key::ShortcutUpdateFailed`]: the shortcut thread could not be
+    ///   reached.
+    Fixed(Key),
+    /// The combination already belongs to this other shortcut.
+    UsedFor(ShortcutAction),
 }
 
 /// A row that can show its rules: a live session, keyed by its own instance
@@ -262,6 +257,8 @@ pub(crate) struct OverlayState {
     priority_sent: [Option<PrioritySent>; 2],
     /// The same as `focus_theme_row`, for the device priority view's row.
     focus_priority_row: bool,
+    /// The same, for the language view's row.
+    focus_language_row: bool,
     /// The control of a priority row to give keyboard focus to next frame.
     priority_focus: Option<(EndpointId, PriorityControl)>,
 }
@@ -301,6 +298,7 @@ impl OverlayState {
             priority_flow: DataFlow::Render,
             priority_sent: [None, None],
             focus_priority_row: false,
+            focus_language_row: false,
             priority_focus: None,
         }
     }
@@ -380,6 +378,19 @@ impl OverlayState {
 
     pub(crate) fn shared(&self) -> &Arc<SharedSettings> {
         &self.shared
+    }
+
+    /// The language the panel is drawn in now.
+    fn lang(&self) -> Lang {
+        self.shared.lang()
+    }
+
+    /// Changes the interface language everywhere at once and asks the
+    /// backend to keep it. Picking the one in effect sends nothing.
+    fn set_language(&self, language: Language) {
+        if self.shared.set_language(language) {
+            self.send(UiCommand::SetLanguage(language));
+        }
     }
 
     pub(crate) fn take_close_request(&mut self) -> bool {
@@ -492,7 +503,7 @@ impl OverlayState {
         if !self.hotkey.pause() {
             self.notice = Some(Notice {
                 action,
-                text: SHORTCUTS_UNREACHABLE.to_owned(),
+                text: NoticeText::Fixed(Key::ShortcutUpdateFailed),
             });
             return;
         }
@@ -526,7 +537,7 @@ impl OverlayState {
         if let Some(action) = action {
             let text = match heard {
                 Some(notice) if notice.action == action => notice.text,
-                _ => NOTHING_RECEIVED.to_owned(),
+                _ => NoticeText::Fixed(Key::ShortcutNothingReceived),
             };
             self.notice = Some(Notice { action, text });
         }
@@ -547,7 +558,7 @@ impl OverlayState {
         let Some(action) = self.recording.clone() else {
             return;
         };
-        let refuse = |state: &mut Self, text: String| {
+        let refuse = |state: &mut Self, text: NoticeText| {
             state.notice = Some(Notice {
                 action: action.clone(),
                 text,
@@ -555,7 +566,7 @@ impl OverlayState {
         };
 
         if !hotkey::has_modifier(config) {
-            refuse(self, MODIFIER_REQUIRED.to_owned());
+            refuse(self, NoticeText::Fixed(Key::ShortcutModifierRequired));
             return;
         }
 
@@ -567,13 +578,14 @@ impl OverlayState {
                     self.send(shortcut_command(&action, Some(config)));
                 }
             }
-            Err(AssignError::Conflict(other)) => {
-                let text = format!("Already used for {}.", self.shortcut_name(&other));
-                refuse(self, text);
+            Err(AssignError::Conflict(other)) => refuse(self, NoticeText::UsedFor(other)),
+            Err(AssignError::Unavailable) => {
+                refuse(self, NoticeText::Fixed(Key::ShortcutInUseByApp));
             }
-            Err(AssignError::Unavailable) => refuse(self, SHORTCUT_UNAVAILABLE.to_owned()),
-            Err(AssignError::NoModifier) => refuse(self, MODIFIER_REQUIRED.to_owned()),
-            Err(AssignError::Failed) => refuse(self, SHORTCUTS_UNREACHABLE.to_owned()),
+            Err(AssignError::NoModifier) => {
+                refuse(self, NoticeText::Fixed(Key::ShortcutModifierRequired));
+            }
+            Err(AssignError::Failed) => refuse(self, NoticeText::Fixed(Key::ShortcutUpdateFailed)),
         }
     }
 
@@ -587,34 +599,44 @@ impl OverlayState {
         }
     }
 
-    /// The line shown under a shortcut's row, if there is one, and whether
-    /// it reports an error. While the recorder listens for that row, its own
-    /// feedback; otherwise, a combination the system refused.
-    fn notice_for(&self, action: &ShortcutAction) -> Option<&str> {
+    /// The line shown under a shortcut's row, if there is one. While the
+    /// recorder listens for that row, its own feedback; otherwise, a
+    /// combination the system refused.
+    fn notice_for(&self, action: &ShortcutAction) -> Option<String> {
+        let lang = self.lang();
         if let Some(notice) = self
             .notice
             .as_ref()
             .filter(|notice| &notice.action == action)
         {
-            return Some(notice.text.as_str());
+            return Some(match &notice.text {
+                NoticeText::Fixed(key) => i18n::tr(lang, *key).to_owned(),
+                NoticeText::UsedFor(other) => i18n::fmt(
+                    lang,
+                    Key::ShortcutAlreadyUsedFor,
+                    &[&self.shortcut_name(other)],
+                ),
+            });
         }
         if self.is_recording(action) {
             return None;
         }
-        (self.hotkey.status(action) == Status::Refused).then_some(SHORTCUT_UNAVAILABLE)
+        (self.hotkey.status(action) == Status::Refused)
+            .then(|| i18n::tr(lang, Key::ShortcutInUseByApp).to_owned())
     }
 
     /// What a shortcut is called in a message about it.
     fn shortcut_name(&self, action: &ShortcutAction) -> String {
+        let lang = self.lang();
         match action {
-            ShortcutAction::OpenPanel => "the panel".to_owned(),
-            ShortcutAction::CycleDevice => "Next device".to_owned(),
+            ShortcutAction::OpenPanel => i18n::tr(lang, Key::ShortcutPanelTarget).to_owned(),
+            ShortcutAction::CycleDevice => i18n::tr(lang, Key::NextDevice).to_owned(),
             ShortcutAction::SwitchTo(id) => self
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.endpoint_name(id))
                 .map_or_else(
-                    || "another device".to_owned(),
+                    || i18n::tr(lang, Key::ShortcutOtherDeviceTarget).to_owned(),
                     |name| base_name(&name).to_owned(),
                 ),
         }
@@ -885,9 +907,9 @@ fn has_stable_name(process: &str) -> bool {
 
 /// How an application is named in a row: `spotify.exe` becomes `Spotify`,
 /// and a pid placeholder becomes `Process 1234`.
-fn display_name(process: &str) -> String {
+fn display_name(lang: Lang, process: &str) -> String {
     if let Some(pid) = process.strip_prefix("pid:") {
-        return format!("Process {pid}");
+        return i18n::fmt(lang, Key::ProcessWithPid, &[pid]);
     }
 
     let stem = match process.len().checked_sub(4) {
@@ -999,23 +1021,38 @@ fn visible_tabs(
 }
 
 /// The footer's left-hand line for the apps view.
-fn footer_summary(live: usize, live_saved: usize, saved_total: usize, device: &str) -> String {
+fn footer_summary(
+    lang: Lang,
+    (live, live_saved, saved_total): (usize, usize, usize),
+    device: &str,
+) -> String {
     if live > 0 {
-        format!("{live_saved} of {live} saved on {device}")
+        let (saved, live) = (live_saved.to_string(), live.to_string());
+        i18n::fmt(lang, Key::LiveLevelsSavedOn, &[&saved, &live, device])
     } else if saved_total > 0 {
-        format!("{saved_total} saved on {device}")
+        i18n::fmt(
+            lang,
+            Key::SavedLevelsOn,
+            &[&saved_total.to_string(), device],
+        )
     } else {
-        format!("Nothing saved on {device}")
+        i18n::fmt(lang, Key::NothingSavedOn, &[device])
     }
 }
 
 /// The footer's left-hand line for the inputs, which save nothing.
-fn recording_summary(live: usize, device: &str) -> String {
+fn recording_summary(lang: Lang, live: usize, device: &str) -> String {
     match live {
         // The empty state already says it.
         0 => String::new(),
-        1 => format!("1 app on {device}"),
-        n => format!("{n} apps on {device}"),
+        n => {
+            let key = if n == 1 {
+                Key::AppsOnDeviceOne
+            } else {
+                Key::AppsOnDeviceMany
+            };
+            i18n::fmt(lang, key, &[&n.to_string(), device])
+        }
     }
 }
 
@@ -1050,6 +1087,8 @@ pub(crate) fn draw(ui: &mut Ui, state: &mut OverlayState, icons: &mut IconLoader
         state.close_requested = true;
     }
 
+    // The file dialogs open in the language the panel is drawn in.
+    state.transfer.lang = state.lang();
     state.transfer.poll();
     follow_import(state);
     if state.transfer.busy == Some(Busy::Importing) {
@@ -1070,6 +1109,7 @@ pub(crate) fn draw(ui: &mut Ui, state: &mut OverlayState, icons: &mut IconLoader
         View::Profiles => draw_profiles_view(ui, state, &palette, panel),
         View::ImportPreview => draw_import_view(ui, state, &palette, panel),
         View::Priority => draw_priority_view(ui, state, &palette, panel),
+        View::Language => draw_language_view(ui, state, &palette, panel),
     }
 }
 
@@ -1113,6 +1153,10 @@ fn handle_escape(ui: &Ui, state: &mut OverlayState) {
         View::Priority => {
             state.view = View::Settings;
             state.focus_priority_row = true;
+        }
+        View::Language => {
+            state.view = View::Settings;
+            state.focus_language_row = true;
         }
         View::Settings => state.view = View::Apps,
         // Escape closes the innermost thing open: the list of outputs, then
@@ -1175,7 +1219,44 @@ fn line(ui: &Ui, text: &str, size: f32, color: Color32, max_width: f32) -> Arc<G
     let format = TextFormat::simple(FontId::proportional(size), color);
     let mut job = LayoutJob::single_section(text.to_owned(), format);
     job.wrap = TextWrapping::truncate_at_width(max_width.max(1.0));
-    ui.painter().layout_job(job)
+    let galley = ui.painter().layout_job(job);
+    #[cfg(test)]
+    if galley.elided {
+        CUT_SHORT.with(|cut| cut.borrow_mut().push(text.to_owned()));
+    }
+    galley
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Every line [`line`] had to cut short with an ellipsis, for the tests
+    /// that check each language's words fit their controls.
+    static CUT_SHORT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Lays out text wrapped within `width` on at most `max_rows` lines, the
+/// last cut short with an ellipsis only if even that is not enough.
+fn lines(
+    ui: &Ui,
+    text: &str,
+    (size, color): (f32, Color32),
+    width: f32,
+    max_rows: usize,
+) -> Arc<Galley> {
+    let format = TextFormat::simple(FontId::proportional(size), color);
+    let mut job = LayoutJob::single_section(text.to_owned(), format);
+    job.wrap = TextWrapping {
+        max_width: width.max(1.0),
+        max_rows,
+        break_anywhere: false,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.painter().layout_job(job);
+    #[cfg(test)]
+    if galley.elided {
+        CUT_SHORT.with(|cut| cut.borrow_mut().push(text.to_owned()));
+    }
+    galley
 }
 
 /// Lays out wrapped text within `width`.
@@ -1724,13 +1805,15 @@ fn title_button_rect(bar: Rect, index: usize) -> Rect {
 
 fn close_button(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, bar: Rect) {
     let rect = title_button_rect(bar, 0);
-    if icon_button(ui, palette, rect, "close", "Close", paint_close).clicked() {
+    let label = i18n::tr(state.lang(), Key::Close);
+    if icon_button(ui, palette, rect, "close", label, paint_close).clicked() {
         state.close_requested = true;
     }
 }
 
 fn draw_apps_title(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, bar: Rect) {
     title_drag_area(ui, bar);
+    let lang = state.lang();
 
     let mark = Rect::from_min_size(
         pos2(bar.left() + 14.0, bar.center().y - 8.0),
@@ -1748,14 +1831,21 @@ fn draw_apps_title(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, bar
 
     close_button(ui, state, palette, bar);
     let gear = title_button_rect(bar, 1);
-    if icon_button(ui, palette, gear, "settings", "Settings", paint_gear).clicked() {
+    let settings = i18n::tr(lang, Key::SettingsTitle);
+    if icon_button(ui, palette, gear, "settings", settings, paint_gear).clicked() {
         state.view = View::Settings;
     }
 
     // Which devices the view lists: the outputs or the inputs.
     let flows = [
-        ("Output", state.flow == DataFlow::Render),
-        ("Input", state.flow == DataFlow::Capture),
+        (
+            i18n::tr(lang, Key::FlowOutput),
+            state.flow == DataFlow::Render,
+        ),
+        (
+            i18n::tr(lang, Key::FlowInput),
+            state.flow == DataFlow::Capture,
+        ),
     ];
     let picked = segmented(
         ui,
@@ -1783,7 +1873,22 @@ fn draw_back_title(
     title: &str,
     back_to: View,
 ) {
+    let right = title_button_rect(bar, 0).left() - 6.0;
+    draw_back_title_until(ui, state, palette, (bar, right), title, back_to);
+}
+
+/// The same, with the title cut short at `right`, for a bar that carries a
+/// control of its own between the title and the close button.
+fn draw_back_title_until(
+    ui: &mut Ui,
+    state: &mut OverlayState,
+    palette: &Palette,
+    (bar, right): (Rect, f32),
+    title: &str,
+    back_to: View,
+) {
     title_drag_area(ui, bar);
+    let lang = state.lang();
 
     let back = Rect::from_min_size(
         pos2(
@@ -1792,16 +1897,20 @@ fn draw_back_title(
         ),
         Vec2::splat(metrics::ICON_BUTTON),
     );
-    let label = match back_to {
-        View::Apps => "Back to apps",
-        View::Profiles => "Back to profiles",
-        _ => "Back to settings",
-    };
+    let label = i18n::tr(
+        lang,
+        match back_to {
+            View::Apps => Key::BackToApps,
+            View::Profiles => Key::BackToProfiles,
+            _ => Key::BackToSettings,
+        },
+    );
     if icon_button(ui, palette, back, "back", label, paint_back).clicked() {
         state.cancel_recording();
         match state.view {
             View::Shortcuts => state.focus_shortcuts_row = true,
             View::Priority => state.focus_priority_row = true,
+            View::Language => state.focus_language_row = true,
             View::Profiles => {
                 state.focus_profiles_row = true;
                 state.cleanup_confirm = None;
@@ -1811,8 +1920,15 @@ fn draw_back_title(
         }
         state.view = back_to;
     }
-    let title = line(ui, title, metrics::TYPE_BODY, palette.ink_primary, 200.0);
-    draw_left(ui.painter(), title, back.right() + 6.0, bar.center().y);
+    let left = back.right() + 6.0;
+    let title = line(
+        ui,
+        title,
+        metrics::TYPE_BODY,
+        palette.ink_primary,
+        right - 8.0 - left,
+    );
+    draw_left(ui.painter(), title, left, bar.center().y);
 
     close_button(ui, state, palette, bar);
 }
@@ -1828,13 +1944,14 @@ fn draw_apps_view(
 ) {
     let bar = Rect::from_min_size(panel.min, vec2(panel.width(), metrics::TITLE_BAR));
     draw_apps_title(ui, state, palette, bar);
+    let lang = state.lang();
 
     let footer = Rect::from_min_max(
         pos2(panel.left(), panel.bottom() - metrics::FOOTER),
         panel.max,
     );
     let hotkey_text = if state.hotkey.is_registered() {
-        hotkey::describe(state.hotkey.config())
+        hotkey::describe(lang, state.hotkey.config())
     } else {
         String::new()
     };
@@ -1845,8 +1962,8 @@ fn draw_apps_view(
             palette,
             panel,
             bar.bottom(),
-            "Starting",
-            "Waiting for the audio core…",
+            i18n::tr(lang, Key::Starting),
+            i18n::tr(lang, Key::WaitingForAudioCore),
         );
         return;
     };
@@ -1855,22 +1972,17 @@ fn draw_apps_view(
     let devices = snapshot.devices(flow);
     if devices.is_empty() {
         let (title, body) = match flow {
-            DataFlow::Render => (
-                "No playback devices",
-                "Connect speakers or headphones and they appear here.",
-            ),
-            DataFlow::Capture => (
-                "No recording devices",
-                "Connect a microphone and it appears here.",
-            ),
+            DataFlow::Render => (Key::NoPlaybackDevices, Key::ConnectPlaybackDevice),
+            DataFlow::Capture => (Key::NoRecordingDevices, Key::ConnectRecordingDevice),
         };
+        let (title, body) = (i18n::tr(lang, title), i18n::tr(lang, body));
         draw_message(ui, palette, panel, bar.bottom(), title, body);
         return;
     }
 
     let mut y = bar.bottom();
     if !snapshot.switching_available {
-        y = draw_profile_only_strip(ui, palette, panel, y);
+        y = draw_profile_only_strip(ui, lang, palette, panel, y);
     }
 
     let Some(selected) = state.resolved_selection(&snapshot) else {
@@ -1900,8 +2012,8 @@ fn draw_apps_view(
             palette,
             panel,
             list_top,
-            MICROPHONE_NOTE_HEADING,
-            MICROPHONE_NOTE,
+            i18n::tr(lang, Key::MicNoteHeading),
+            i18n::tr(lang, Key::MicNote),
         ) - 4.0;
     }
     let list = Rect::from_min_max(
@@ -1932,8 +2044,10 @@ fn draw_apps_view(
         .filter(|s| is_saved(&snapshot, &selected, &s.process))
         .count();
     let summary = match flow {
-        DataFlow::Render => footer_summary(sessions.len(), live_saved, saved_here.len(), &label),
-        DataFlow::Capture => recording_summary(sessions.len(), &label),
+        DataFlow::Render => {
+            footer_summary(lang, (sessions.len(), live_saved, saved_here.len()), &label)
+        }
+        DataFlow::Capture => recording_summary(lang, sessions.len(), &label),
     };
     draw_footer(ui, palette, footer, &summary, &hotkey_text, true);
 }
@@ -1965,24 +2079,16 @@ fn draw_message(ui: &Ui, palette: &Palette, panel: Rect, top: f32, title: &str, 
 }
 
 /// The neutral note shown in profile-only mode. Returns the y below it.
-fn draw_profile_only_strip(ui: &Ui, palette: &Palette, panel: Rect, top: f32) -> f32 {
+fn draw_profile_only_strip(ui: &Ui, lang: Lang, palette: &Palette, panel: Rect, top: f32) -> f32 {
     draw_note_strip(
         ui,
         palette,
         panel,
         top,
-        "Profile-only mode",
-        "Windows did not allow switching devices from here. \
-         Levels still follow when you switch in Windows.",
+        i18n::tr(lang, Key::ProfileOnlyMode),
+        i18n::tr(lang, Key::ProfileOnlyDeviceHelp),
     )
 }
-
-/// What the inputs say above their rows: Windows applies a capture
-/// session's level to the microphone itself, so the levels here are shared
-/// and never saved.
-const MICROPHONE_NOTE_HEADING: &str = "One level for the whole microphone";
-const MICROPHONE_NOTE: &str =
-    "Windows sets the microphone itself, so these levels move together and are not saved.";
 
 /// A quiet card with a mark, a heading and a caption, across the panel.
 /// Returns the y below it.
@@ -2057,6 +2163,7 @@ fn draw_device_tabs(
     let left = panel.left() + 10.0;
     let available = panel.width() - 20.0;
     let flow = state.flow;
+    let lang = state.lang();
     let devices = snapshot.devices(flow);
     // The device holding the roles a switch changes, so the mark and the
     // device line always name the same device.
@@ -2151,7 +2258,7 @@ fn draw_device_tabs(
         focus_ring(ui, palette, &response, control_radius());
 
         let hint = if is_default(endpoint) {
-            format!("{} (default)", endpoint.friendly_name)
+            i18n::fmt(lang, Key::DeviceDefaultName, &[&endpoint.friendly_name])
         } else {
             endpoint.friendly_name.to_string()
         };
@@ -2170,7 +2277,11 @@ fn draw_device_tabs(
         vec2(overflow_width(hidden.len()), metrics::DEVICE_TAB),
     );
     let response = ui.interact(rect, ui.id().with("more-devices"), Sense::click());
-    describe(&response, WidgetType::Button, "More devices");
+    describe(
+        &response,
+        WidgetType::Button,
+        i18n::tr(lang, Key::MoreDevices),
+    );
     if response.hovered() {
         ui.painter()
             .rect_filled(rect, control_radius(), palette.fill_hover);
@@ -2192,7 +2303,7 @@ fn draw_device_tabs(
                 for index in hidden {
                     let endpoint = &devices[index];
                     let text = if is_default(endpoint) {
-                        format!("{} (default)", endpoint.friendly_name)
+                        i18n::fmt(lang, Key::DeviceDefaultName, &[&endpoint.friendly_name])
                     } else {
                         endpoint.friendly_name.to_string()
                     };
@@ -2218,6 +2329,7 @@ fn draw_device_line(
     rect: Rect,
 ) {
     let flow = state.flow;
+    let lang = state.lang();
     // With switching, a device is "the default" only once it holds every
     // role a switch changes: one that is the multimedia default while calls
     // go elsewhere still offers the switch that moves them. Without it,
@@ -2232,13 +2344,13 @@ fn draw_device_line(
     let mut right = rect.right() - 14.0;
     if is_default {
         let status = match (snapshot.switching_available, flow) {
-            (false, _) => "Default, set in Windows",
-            (true, DataFlow::Render) => "Default output",
-            (true, DataFlow::Capture) => "Default input",
+            (false, _) => Key::WindowsDefault,
+            (true, DataFlow::Render) => Key::DefaultOutput,
+            (true, DataFlow::Capture) => Key::DefaultInput,
         };
         let text = line(
             ui,
-            status,
+            i18n::tr(lang, status),
             metrics::TYPE_CAPTION,
             palette.ink_secondary,
             160.0,
@@ -2247,24 +2359,19 @@ fn draw_device_line(
     } else if endpoint.state != EndpointState::Active {
         let text = line(
             ui,
-            endpoint_state_text(endpoint.state),
+            endpoint_state_text(lang, endpoint.state),
             metrics::TYPE_CAPTION,
             palette.ink_disabled,
             120.0,
         );
         right = draw_right(ui.painter(), text, right, y).left() - 8.0;
     } else if snapshot.switching_available && endpoint.is_active_for(flow) {
-        let text = line(
-            ui,
-            "Make default",
-            metrics::TYPE_LABEL,
-            palette.accent,
-            160.0,
-        );
+        let make_default = i18n::tr(lang, Key::MakeDefault);
+        let text = line(ui, make_default, metrics::TYPE_LABEL, palette.accent, 160.0);
         let size = vec2(text.size().x + 16.0, 24.0);
         let button = Rect::from_min_size(pos2(rect.right() - 8.0 - size.x, y - size.y / 2.0), size);
         let response = ui.interact(button, ui.id().with("make-default"), Sense::click());
-        describe(&response, WidgetType::Button, "Make default");
+        describe(&response, WidgetType::Button, make_default);
         let fill = if response.hovered() || response.is_pointer_button_down_on() {
             theme::with_alpha(
                 palette.accent,
@@ -2277,10 +2384,10 @@ fn draw_device_line(
         draw_centered(ui.painter(), text, button.center());
         focus_ring(ui, palette, &response, control_radius());
         let hint = match flow {
-            DataFlow::Render => "Make this the default playback device",
-            DataFlow::Capture => "Make this the default recording device",
+            DataFlow::Render => Key::MakeDefaultOutputHint,
+            DataFlow::Capture => Key::MakeDefaultInputHint,
         };
-        if response.on_hover_text(hint).clicked() {
+        if response.on_hover_text(i18n::tr(lang, hint)).clicked() {
             state.send(UiCommand::SwitchEndpoint(endpoint.id.clone()));
         }
         right = button.left() - 8.0;
@@ -2297,13 +2404,16 @@ fn draw_device_line(
     draw_left(ui.painter(), name, name_left, y);
 }
 
-fn endpoint_state_text(state: EndpointState) -> &'static str {
-    match state {
-        EndpointState::Active => "Active",
-        EndpointState::Disabled => "Disabled",
-        EndpointState::NotPresent => "Not present",
-        EndpointState::Unplugged => "Unplugged",
-    }
+fn endpoint_state_text(lang: Lang, state: EndpointState) -> &'static str {
+    i18n::tr(
+        lang,
+        match state {
+            EndpointState::Active => Key::DeviceActive,
+            EndpointState::Disabled => Key::DeviceDisabled,
+            EndpointState::NotPresent => Key::DeviceNotPresent,
+            EndpointState::Unplugged => Key::DeviceUnplugged,
+        },
+    )
 }
 
 /// The sessions to list and what they are read against.
@@ -2359,12 +2469,12 @@ fn draw_session_list(
                     let (rect, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
                     let heading = match state.flow {
-                        DataFlow::Render => "Saved, not playing",
-                        DataFlow::Capture => "Saved, not recording",
+                        DataFlow::Render => Key::SavedNotPlaying,
+                        DataFlow::Capture => Key::SavedNotRecording,
                     };
                     let heading = line(
                         ui,
-                        heading,
+                        i18n::tr(state.lang(), heading),
                         metrics::TYPE_CAPTION,
                         palette.ink_secondary,
                         rect.width() - 20.0,
@@ -2501,7 +2611,8 @@ fn draw_session_row(
     }
 
     let id = ("session", session.instance.as_ref());
-    let name = display_name(&session.process);
+    let lang = state.lang();
+    let name = display_name(lang, &session.process);
     let locked = has_rules && row.snapshot.is_locked(endpoint, &session.process);
     // Where the application plays is said on its playback rows only.
     let route = (row.flow == DataFlow::Render)
@@ -2538,7 +2649,7 @@ fn draw_session_row(
     let mut right = mute_rect.left() - metrics::SPACE_ICON_GAP;
     if mute_button(
         ui,
-        palette,
+        (lang, palette),
         mute_rect,
         (id, "mute"),
         session.muted,
@@ -2556,8 +2667,16 @@ fn draw_session_row(
     if has_rules {
         let rules_rect = button(right);
         right = rules_rect.left() - metrics::SPACE_ICON_GAP;
-        let label = format!("Rules for {name}");
-        if rules_button(ui, palette, rules_rect, (id, "rules"), &label, rules_open).clicked() {
+        let label = i18n::fmt(lang, Key::RulesForApp, &[&name]);
+        let rules = rules_button(
+            ui,
+            (lang, palette),
+            rules_rect,
+            (id, "rules"),
+            &label,
+            rules_open,
+        );
+        if rules.clicked() {
             state.toggle_rules(row_key.clone());
         }
     }
@@ -2568,13 +2687,13 @@ fn draw_session_row(
         // only ever under the pointer when the row is too, so it is never an
         // invisible target.
         let forget_rect = button(right);
-        let response = forget_interact(ui, forget_rect, (id, "forget"));
+        let response = forget_interact(ui, lang, forget_rect, (id, "forget"));
         if hovered || response.has_focus() {
             right = forget_rect.left() - metrics::SPACE_ICON_GAP;
             paint_forget(ui, palette, &response, true);
         }
         if response
-            .on_hover_text("Forget the saved level for this device")
+            .on_hover_text(i18n::tr(lang, Key::ForgetSavedLevelHint))
             .clicked()
         {
             state.send(UiCommand::ForgetProfileEntry {
@@ -2585,7 +2704,7 @@ fn draw_session_row(
     }
 
     // Readout.
-    let readout = level_readout(ui, palette, session.volume, session.muted);
+    let readout = level_readout(ui, (lang, palette), session.volume, session.muted);
     let readout_rect = draw_right(ui.painter(), readout, right - 4.0, line_y);
 
     // Name and its mark.
@@ -2597,7 +2716,9 @@ fn draw_session_row(
     };
     // The output caption takes what the name leaves, but never squeezes the
     // name below a readable width.
-    let route_text = route.as_ref().map(|label| format!("on {label}"));
+    let route_text = route
+        .as_ref()
+        .map(|label| i18n::fmt(lang, Key::RoutedToDevice, &[label]));
     let route_galley = route_text.as_ref().map(|text| {
         line(
             ui,
@@ -2626,7 +2747,7 @@ fn draw_session_row(
         let glyph = square(pos2(after + 6.0 + LOCK_GLYPH / 2.0, line_y), LOCK_GLYPH);
         paint_lock(ui.painter(), glyph, palette.ink_secondary);
         ui.interact(glyph, ui.id().with((id, "locked")), Sense::hover())
-            .on_hover_text("Level locked: changes from other apps are undone");
+            .on_hover_text(i18n::tr(lang, Key::LockedLevelHint));
         after = glyph.right();
     }
     if let Some(text) = &route_text {
@@ -2635,16 +2756,19 @@ fn draw_session_row(
             let galley = line(ui, text, metrics::TYPE_CAPTION, palette.ink_secondary, room);
             let caption = draw_left(ui.painter(), galley, after + 8.0, line_y + 0.5);
             ui.interact(caption, ui.id().with((id, "route")), Sense::hover())
-                .on_hover_text("Plays on this device whichever device is the default");
+                .on_hover_text(i18n::tr(lang, Key::RoutedToDeviceHint));
         }
     }
 
     if !recording {
-        let mark_text = match mark {
-            SavedMark::Saved => "Saved for this device",
-            SavedMark::Unsaved => "Playing, not saved yet",
-            SavedMark::NoStableName => "No stable name, this run only",
-        };
+        let mark_text = i18n::tr(
+            lang,
+            match mark {
+                SavedMark::Saved => Key::SavedForDevice,
+                SavedMark::Unsaved => Key::PlayingNotSavedYet,
+                SavedMark::NoStableName => Key::NoStableAppName,
+            },
+        );
         ui.interact(
             square(mark_center, 12.0),
             ui.id().with((id, "mark")),
@@ -2654,11 +2778,11 @@ fn draw_session_row(
     }
     if session.state != SessionState::Active {
         let idle = match row.flow {
-            DataFlow::Render => "This session is not currently playing",
-            DataFlow::Capture => "This session is not currently recording",
+            DataFlow::Render => Key::SessionNotPlaying,
+            DataFlow::Capture => Key::SessionNotRecording,
         };
         ui.interact(name_rect, ui.id().with((id, "name")), Sense::hover())
-            .on_hover_text(idle);
+            .on_hover_text(i18n::tr(lang, idle));
     }
 
     // Slider.
@@ -2672,11 +2796,15 @@ fn draw_session_row(
     } else {
         palette.accent
     };
-    let label = if recording {
-        format!("{name} microphone level")
-    } else {
-        format!("{name} volume")
-    };
+    let label = i18n::fmt(
+        lang,
+        if recording {
+            Key::AppMicLevel
+        } else {
+            Key::AppVolume
+        },
+        &[&name],
+    );
     let spec = SliderSpec {
         label: &label,
         value: session.volume,
@@ -2792,12 +2920,14 @@ fn draw_rules_card(
     let left = card.left() + metrics::SPACE_CARD_PAD;
     let right = card.right() - 10.0;
     let id = rules.salt;
+    let lang = state.lang();
 
     // Lock volume.
     let lock_y = card.top() + RULES_LINE / 2.0;
+    let lock_volume = i18n::tr(lang, Key::LockVolume);
     let label = line(
         ui,
-        "Lock volume",
+        lock_volume,
         metrics::TYPE_LABEL,
         palette.ink_primary,
         right - left - metrics::SWITCH_WIDTH - 8.0,
@@ -2815,10 +2945,10 @@ fn draw_rules_card(
         palette,
         switch_rect,
         (id, "lock"),
-        "Lock volume",
+        lock_volume,
         rules.locked,
     )
-    .on_hover_text("Undo changes other apps make to this level")
+    .on_hover_text(i18n::tr(lang, Key::LockVolumeHint))
     .clicked()
     {
         state.send(UiCommand::SetVolumeLock {
@@ -2840,8 +2970,9 @@ fn draw_rules_card(
     let choices = output_choices(rules.snapshot);
     // A preferred device that is unplugged keeps its name here, so the
     // choice does not read as "Default" while it waits for the device.
+    let default = i18n::tr(lang, Key::Default);
     let current_label = current.as_ref().map_or_else(
-        || "Default".to_owned(),
+        || default.to_owned(),
         |id| {
             choices
                 .iter()
@@ -2853,34 +2984,38 @@ fn draw_rules_card(
                         .endpoint_name(id)
                         .map(|name| base_name(&name).to_owned())
                 })
-                .unwrap_or_else(|| "Default".to_owned())
+                .unwrap_or_else(|| default.to_owned())
         },
     );
+    // While routing is unavailable the choice is not "Default": Windows may
+    // still hold an output chosen earlier, and this application cannot tell.
     let shown = if available {
         current_label.as_str()
     } else {
-        ROUTING_UNKNOWN
+        i18n::tr(lang, Key::RoutingUnknown)
     };
     let label_ink = if available {
         palette.ink_primary
     } else {
         palette.ink_secondary
     };
-    let label = line(ui, "Play on", metrics::TYPE_LABEL, label_ink, 80.0);
+    let play_on = i18n::tr(lang, Key::PlayOn);
+    let label = line(ui, play_on, metrics::TYPE_LABEL, label_ink, 80.0);
     let label_rect = draw_left(ui.painter(), label, left, play_y);
     let picker = DropdownSpec {
         text: shown,
-        name: "Play on",
+        name: play_on,
         enabled: available,
         open: state.output_list_open,
         max_width: right - label_rect.right() - 12.0,
     };
     let response = dropdown(ui, palette, (right, play_y), (id, "play-on"), picker);
     if !available {
-        response.on_hover_text(ROUTING_UNAVAILABLE);
+        let unavailable = i18n::tr(lang, Key::RoutingUnavailable);
+        response.on_hover_text(unavailable);
         let note = line(
             ui,
-            ROUTING_UNAVAILABLE,
+            unavailable,
             metrics::TYPE_CAPTION,
             palette.ink_secondary,
             right - left,
@@ -2905,7 +3040,7 @@ fn draw_rules_card(
         card.right() - 10.0,
         list_top + 0.5,
     );
-    let entries = std::iter::once((None, "Default".to_owned()))
+    let entries = std::iter::once((None, default.to_owned()))
         .chain(choices.into_iter().map(|(id, label)| (Some(id), label)));
     for (index, (target, label)) in entries.enumerate() {
         let top = list_top + 1.0 + 4.0 + index as f32 * OUTPUT_ENTRY;
@@ -3039,7 +3174,7 @@ fn output_entry(
 /// accent tint with the accent ink, like a selected control.
 fn rules_button(
     ui: &mut Ui,
-    palette: &Palette,
+    (lang, palette): (Lang, &Palette),
     rect: Rect,
     id: impl std::hash::Hash + std::fmt::Debug,
     label: &str,
@@ -3067,17 +3202,23 @@ fn rules_button(
     };
     paint_rules(ui.painter(), square(rect.center(), 14.0), ink);
     focus_ring(ui, palette, &response, control_radius());
-    response.on_hover_text("Rules: lock the level, choose the output")
+    response.on_hover_text(i18n::tr(lang, Key::RulesHint))
 }
 
 /// "64%", or "Muted" in the muted colour.
-fn level_readout(ui: &Ui, palette: &Palette, volume: f32, muted: bool) -> Arc<Galley> {
+fn level_readout(
+    ui: &Ui,
+    (lang, palette): (Lang, &Palette),
+    volume: f32,
+    muted: bool,
+) -> Arc<Galley> {
     if muted {
-        line(ui, "Muted", metrics::TYPE_LABEL, palette.danger, 60.0)
+        let muted = i18n::tr(lang, Key::Muted);
+        line(ui, muted, metrics::TYPE_LABEL, palette.danger, 60.0)
     } else {
         line(
             ui,
-            &format!("{:.0}%", volume * 100.0),
+            &i18n::percent(lang, volume),
             metrics::TYPE_LABEL,
             palette.ink_secondary,
             60.0,
@@ -3087,13 +3228,13 @@ fn level_readout(ui: &Ui, palette: &Palette, volume: f32, muted: bool) -> Arc<Ga
 
 fn mute_button(
     ui: &mut Ui,
-    palette: &Palette,
+    (lang, palette): (Lang, &Palette),
     rect: Rect,
     id: impl std::hash::Hash + std::fmt::Debug,
     muted: bool,
     flow: DataFlow,
 ) -> Response {
-    let label = if muted { "Unmute" } else { "Mute" };
+    let label = i18n::tr(lang, if muted { Key::Unmute } else { Key::Mute });
     let response = ui.interact(rect, ui.id().with(id), Sense::click());
     describe(&response, WidgetType::Button, label);
 
@@ -3128,23 +3269,28 @@ fn mute_button(
 /// for rows where it only appears under the pointer anyway.
 fn forget_button(
     ui: &mut Ui,
-    palette: &Palette,
+    (lang, palette): (Lang, &Palette),
     rect: Rect,
     id: impl std::hash::Hash + std::fmt::Debug,
     raised: bool,
 ) -> Response {
-    let response = forget_interact(ui, rect, id);
+    let response = forget_interact(ui, lang, rect, id);
     paint_forget(ui, palette, &response, raised);
-    response.on_hover_text("Forget the saved level for this device")
+    response.on_hover_text(i18n::tr(lang, Key::ForgetSavedLevelHint))
 }
 
 fn forget_interact(
     ui: &mut Ui,
+    lang: Lang,
     rect: Rect,
     id: impl std::hash::Hash + std::fmt::Debug,
 ) -> Response {
     let response = ui.interact(rect, ui.id().with(id), Sense::click());
-    describe(&response, WidgetType::Button, "Forget saved level");
+    describe(
+        &response,
+        WidgetType::Button,
+        i18n::tr(lang, Key::ForgetSavedLevel),
+    );
     response
 }
 
@@ -3185,29 +3331,41 @@ fn draw_empty_state(
         palette.ink_disabled,
     );
 
+    let lang = state.lang();
     let (title, caption) = match state.flow {
-        DataFlow::Render => (
-            format!("Nothing playing on {device}"),
-            "Apps show up here as soon as they make a sound.",
-        ),
-        DataFlow::Capture => (
-            format!("Nothing recording from {device}"),
-            "Apps show up here as soon as they start recording.",
-        ),
+        DataFlow::Render => (Key::NothingPlayingOn, Key::AppsAppearWhenPlaying),
+        DataFlow::Capture => (Key::NothingRecordingFrom, Key::AppsAppearWhenRecording),
     };
-    let title = line(
-        ui,
-        &title,
-        metrics::TYPE_TITLE,
-        palette.ink_primary,
-        list.width() - 20.0,
+    let (title, caption) = (i18n::fmt(lang, title, &[device]), i18n::tr(lang, caption));
+    // A long device name takes the title onto a second line.
+    let title = {
+        let format = TextFormat::simple(
+            FontId::proportional(metrics::TYPE_TITLE),
+            palette.ink_primary,
+        );
+        let mut job = LayoutJob::single_section(title, format);
+        job.halign = egui::Align::Center;
+        job.wrap = TextWrapping {
+            max_width: list.width() - 20.0,
+            max_rows: 2,
+            break_anywhere: false,
+            overflow_character: Some('…'),
+        };
+        let galley = ui.painter().layout_job(job);
+        #[cfg(test)]
+        if galley.elided {
+            CUT_SHORT.with(|cut| cut.borrow_mut().push(galley.text().to_owned()));
+        }
+        galley
+    };
+    // Centred lines are laid out around the galley's own x of zero.
+    let title_top = circle_center.y + 26.0 + 14.0;
+    let title_rect = Rect::from_min_size(
+        pos2(center_x - title.size().x / 2.0, title_top),
+        title.size(),
     );
-    let title_height = title.size().y;
-    let title_rect = draw_centered(
-        ui.painter(),
-        title,
-        pos2(center_x, circle_center.y + 26.0 + 14.0 + title_height / 2.0),
-    );
+    ui.painter()
+        .galley(pos2(center_x, title_top), title, Color32::PLACEHOLDER);
     let caption = paragraph(
         ui,
         caption,
@@ -3231,7 +3389,7 @@ fn draw_empty_state(
     let right = list.right() - 10.0;
     let heading = line(
         ui,
-        "Saved levels that apply when these start",
+        i18n::tr(lang, Key::SavedLevelsApplyOnStart),
         metrics::TYPE_CAPTION,
         palette.ink_secondary,
         right - left - 8.0,
@@ -3296,7 +3454,8 @@ fn draw_saved_row(
         );
     }
     let y = rect.center().y;
-    let name = display_name(&entry.process);
+    let lang = state.lang();
+    let name = display_name(lang, &entry.process);
     let id = ("saved", entry.endpoint.as_ref(), entry.process.as_ref());
 
     let tile = Rect::from_min_size(pos2(rect.left() + 4.0, y - 8.0), Vec2::splat(16.0));
@@ -3309,19 +3468,27 @@ fn draw_saved_row(
         )
     };
     let forget = button(rect.right() - 4.0);
-    if forget_button(ui, palette, forget, (id, "forget"), false).clicked() {
+    if forget_button(ui, (lang, palette), forget, (id, "forget"), false).clicked() {
         state.send(UiCommand::ForgetProfileEntry {
             endpoint: entry.endpoint.clone(),
             process: entry.process.clone(),
         });
     }
     let rules_rect = button(forget.left() - metrics::SPACE_ICON_GAP);
-    let label = format!("Rules for {name}");
-    if rules_button(ui, palette, rules_rect, (id, "rules"), &label, rules_open).clicked() {
+    let label = i18n::fmt(lang, Key::RulesForApp, &[&name]);
+    let rules = rules_button(
+        ui,
+        (lang, palette),
+        rules_rect,
+        (id, "rules"),
+        &label,
+        rules_open,
+    );
+    if rules.clicked() {
         state.toggle_rules(row_key.clone());
     }
 
-    let readout = level_readout(ui, palette, entry.volume, entry.muted);
+    let readout = level_readout(ui, (lang, palette), entry.volume, entry.muted);
     let mut readout_rect = draw_right(ui.painter(), readout, rules_rect.left() - 8.0, y);
     if entry.locked {
         let glyph = square(
@@ -3330,7 +3497,7 @@ fn draw_saved_row(
         );
         paint_lock(ui.painter(), glyph, palette.ink_secondary);
         ui.interact(glyph, ui.id().with((id, "locked")), Sense::hover())
-            .on_hover_text("Level locked: changes from other apps are undone");
+            .on_hover_text(i18n::tr(lang, Key::LockedLevelHint));
         readout_rect = readout_rect.union(glyph);
     }
 
@@ -3343,7 +3510,7 @@ fn draw_saved_row(
         .map(|seen| {
             line(
                 ui,
-                &transfer::seen_caption(seen, transfer::unix_now()),
+                &transfer::seen_caption(lang, seen, transfer::unix_now()),
                 metrics::TYPE_CAPTION,
                 palette.ink_secondary,
                 room,
@@ -3428,7 +3595,8 @@ fn draw_footer(ui: &Ui, palette: &Palette, rect: Rect, left: &str, right: &str, 
 /// are taller than the panel.
 fn draw_settings_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, panel: Rect) {
     let bar = Rect::from_min_size(panel.min, vec2(panel.width(), metrics::TITLE_BAR));
-    draw_back_title(ui, state, palette, bar, "Settings", View::Apps);
+    let title = i18n::tr(state.lang(), Key::SettingsTitle);
+    draw_back_title(ui, state, palette, bar, title, View::Apps);
 
     // The cards stop short of the panel's edge when they scroll, rather
     // than running into its border.
@@ -3452,6 +3620,8 @@ fn draw_settings_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, 
 }
 
 /// The settings view's cards, from `top`. Returns the bottom of the last.
+/// The first card leads to the views of their own: shortcuts, profiles,
+/// device priority (while switching is available) and language.
 fn draw_settings_cards(
     ui: &mut Ui,
     state: &mut OverlayState,
@@ -3462,16 +3632,18 @@ fn draw_settings_cards(
 ) -> f32 {
     let left = panel_left + 10.0;
     let right = panel_right - 10.0;
+    let lang = state.lang();
     let priority = state
         .snapshot
         .as_ref()
         .is_some_and(|snapshot| snapshot.switching_available);
 
-    // Shortcuts, the saved profiles and device priority, each a view of
-    // its own. Device priority switches devices, so it is not offered when
-    // switching is unavailable.
-    let y = section_label(ui, palette, left, top, "General");
-    let count = if priority { 3 } else { 2 };
+    // Shortcuts, the saved profiles, device priority and the language, each
+    // a view of its own. Device priority switches devices, so it is not
+    // offered when switching is unavailable.
+    let general = i18n::tr(lang, Key::GeneralSection);
+    let y = section_label(ui, palette, left, top, general);
+    let count = if priority { 4 } else { 3 };
     let card = Rect::from_min_max(pos2(left, y), pos2(right, y + 40.0 * count as f32));
     paint_card(ui, palette, state, card, count);
     let rows = card_rows(card, count);
@@ -3484,9 +3656,13 @@ fn draw_settings_cards(
     if priority && priority_nav_row(ui, state, palette, rows[2]) {
         state.view = View::Priority;
     }
+    if language_nav_row(ui, state, palette, rows[count - 1]) {
+        state.view = View::Language;
+    }
 
     // Startup.
-    let y = section_label(ui, palette, left, card.bottom() + 12.0, "Startup");
+    let startup = i18n::tr(lang, Key::StartupSection);
+    let y = section_label(ui, palette, left, card.bottom() + 12.0, startup);
     let card = Rect::from_min_max(pos2(left, y), pos2(right, y + 80.0));
     paint_card(ui, palette, state, card, 2);
     let rows = card_rows(card, 2);
@@ -3496,7 +3672,7 @@ fn draw_settings_cards(
         palette,
         rows[0],
         "autostart",
-        "Start with Windows",
+        i18n::tr(lang, Key::StartWithWindows),
         autostart,
     ) {
         state.set_autostart(!autostart);
@@ -3507,14 +3683,15 @@ fn draw_settings_cards(
         palette,
         rows[1],
         "corner-icon",
-        "Show corner icon",
+        i18n::tr(lang, Key::ShowCornerIcon),
         widget_visible,
     ) {
         state.set_widget_visible(!widget_visible);
     }
 
     // Appearance.
-    let y = section_label(ui, palette, left, card.bottom() + 12.0, "Appearance");
+    let appearance = i18n::tr(lang, Key::AppearanceTitle);
+    let y = section_label(ui, palette, left, card.bottom() + 12.0, appearance);
     let card = Rect::from_min_max(pos2(left, y), pos2(right, y + 120.0));
     paint_card(ui, palette, state, card, 3);
     let rows = card_rows(card, 3);
@@ -3523,7 +3700,8 @@ fn draw_settings_cards(
     }
     draw_opacity_row(ui, state, palette, rows[1]);
     let opaque = state.opaque_mode;
-    if setting_switch(ui, palette, rows[2], "opaque", "Opaque mode", opaque) {
+    let opaque_mode = i18n::tr(lang, Key::OpaqueMode);
+    if setting_switch(ui, palette, rows[2], "opaque", opaque_mode, opaque) {
         state.opaque_mode = !opaque;
         // Per-pixel transparency is decided when the window is created.
         state.restart_requested = true;
@@ -3549,7 +3727,7 @@ fn section_label(ui: &Ui, palette: &Palette, left: f32, top: f32, text: &str) ->
         text,
         metrics::TYPE_CAPTION,
         palette.ink_secondary,
-        200.0,
+        300.0,
     );
     let height = text.size().y;
     ui.painter()
@@ -3635,15 +3813,16 @@ fn setting_switch(
 /// warning when one of them could not be registered. Returns whether it was
 /// activated.
 fn shortcuts_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, row: Rect) -> bool {
+    let lang = state.lang();
     let shortcuts = state.hotkey.shortcuts();
     let count = shortcuts.bindings().len();
     let refused = state.hotkey.any_refused();
     let summary = if refused {
-        "Needs attention".to_owned()
+        i18n::tr(lang, Key::ShortcutSummaryNeedsAttention).to_owned()
     } else if count == 1 {
-        hotkey::describe(shortcuts.open_panel)
+        hotkey::describe(lang, shortcuts.open_panel)
     } else {
-        format!("{count} set")
+        i18n::fmt(lang, Key::ShortcutSummaryCount, &[&count.to_string()])
     };
 
     let hit = row.shrink2(vec2(4.0, 3.0));
@@ -3657,7 +3836,7 @@ fn shortcuts_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, r
     describe(
         &response,
         WidgetType::Button,
-        &format!("Shortcuts, {summary}"),
+        &i18n::fmt(lang, Key::ShortcutsWithSummary, &[&summary]),
     );
     if response.hovered() {
         ui.painter()
@@ -3667,7 +3846,7 @@ fn shortcuts_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, r
     let y = row.center().y;
     let text = line(
         ui,
-        "Shortcuts",
+        i18n::tr(lang, Key::ShortcutsTitle),
         metrics::TYPE_BODY,
         palette.ink_primary,
         160.0,
@@ -3698,9 +3877,19 @@ fn shortcuts_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, r
 
 // -------------------------------------------------------- shortcuts view
 
-/// Height of one shortcut row, and of the line a notice adds under it.
+/// Height of one shortcut row; a notice under it adds its own lines.
 const SHORTCUT_ROW: f32 = 40.0;
-const SHORTCUT_NOTICE: f32 = 22.0;
+
+/// A notice under a shortcut row, wrapped within the row.
+fn notice_galley(ui: &Ui, palette: &Palette, text: &str, row_width: f32) -> Arc<Galley> {
+    lines(
+        ui,
+        text,
+        (metrics::TYPE_CAPTION, palette.danger),
+        row_width - 42.0,
+        3,
+    )
+}
 
 /// What one row of the shortcuts view is for.
 struct ShortcutRowSpec<'a> {
@@ -3719,13 +3908,12 @@ struct ShortcutRowSpec<'a> {
 }
 
 impl ShortcutRowSpec<'_> {
-    fn height(&self, state: &OverlayState) -> f32 {
+    /// The row's height in a card `width` wide: the row, and its notice.
+    fn height(&self, ui: &Ui, palette: &Palette, state: &OverlayState, width: f32) -> f32 {
         SHORTCUT_ROW
-            + if state.notice_for(&self.action).is_some() {
-                SHORTCUT_NOTICE
-            } else {
-                0.0
-            }
+            + state.notice_for(&self.action).map_or(0.0, |text| {
+                notice_galley(ui, palette, &text, width).size().y + 8.0
+            })
     }
 }
 
@@ -3734,7 +3922,9 @@ impl ShortcutRowSpec<'_> {
 /// one, and — where a shortcut can be removed — a button to clear it.
 fn draw_shortcuts_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, panel: Rect) {
     let bar = Rect::from_min_size(panel.min, vec2(panel.width(), metrics::TITLE_BAR));
-    draw_back_title(ui, state, palette, bar, "Shortcuts", View::Settings);
+    let lang = state.lang();
+    let title = i18n::tr(lang, Key::ShortcutsTitle);
+    draw_back_title(ui, state, palette, bar, title, View::Settings);
 
     // The deadline is checked first: a chord that arrives after it — queued
     // while the window was stalled, say — must not be saved by a recorder
@@ -3769,7 +3959,7 @@ fn draw_shortcuts_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette,
         .into_iter()
         .map(|endpoint| {
             let name = base_name(&endpoint.friendly_name).to_owned();
-            let detail = device_detail(&endpoint.friendly_name, endpoint.can_play());
+            let detail = device_detail(lang, &endpoint.friendly_name, endpoint.can_play());
             (name, detail, endpoint)
         })
         .collect();
@@ -3781,16 +3971,17 @@ fn draw_shortcuts_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette,
             .show(ui, |ui| {
                 let panel_rows = [ShortcutRowSpec {
                     action: ShortcutAction::OpenPanel,
-                    label: "Show or hide",
+                    label: i18n::tr(lang, Key::ShowOrHidePanel),
                     detail: None,
                     present: true,
                     clearable: false,
                 }];
-                shortcut_card(ui, state, palette, "Panel", &panel_rows);
+                let panel_title = i18n::tr(lang, Key::PanelSection);
+                shortcut_card(ui, state, palette, panel_title, &panel_rows);
 
                 let mut rows = vec![ShortcutRowSpec {
                     action: ShortcutAction::CycleDevice,
-                    label: "Next device",
+                    label: i18n::tr(lang, Key::NextDevice),
                     detail: None,
                     present: true,
                     clearable: true,
@@ -3806,26 +3997,29 @@ fn draw_shortcuts_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette,
                             clearable: true,
                         }),
                 );
-                shortcut_card(ui, state, palette, "Output devices", &rows);
+                let devices_title = i18n::tr(lang, Key::OutputDevices);
+                shortcut_card(ui, state, palette, devices_title, &rows);
                 ui.add_space(8.0);
             });
     });
 
     let note = if profile_only {
-        "Profile-only: device shortcuts can only explain."
+        Key::ProfileOnlyShortcutHelp
     } else {
-        "Shortcuts work everywhere in Windows."
+        Key::ShortcutsWorkEverywhere
     };
-    draw_footer(ui, palette, footer, note, "", true);
+    draw_footer(ui, palette, footer, i18n::tr(lang, note), "", true);
 }
 
 /// The quieter second line of a device's row: its hardware, which tells two
 /// devices with the same name apart, and whether it is connected.
-fn device_detail(friendly_name: &str, present: bool) -> Option<String> {
+fn device_detail(lang: Lang, friendly_name: &str, present: bool) -> Option<String> {
     match (qualifier(friendly_name), present) {
         (qualifier, true) => qualifier.map(str::to_owned),
-        (Some(qualifier), false) => Some(format!("{qualifier} · Not connected")),
-        (None, false) => Some("Not connected".to_owned()),
+        (Some(qualifier), false) => {
+            Some(i18n::fmt(lang, Key::DeviceDetailNotConnected, &[qualifier]))
+        }
+        (None, false) => Some(i18n::tr(lang, Key::DeviceNotConnected).to_owned()),
     }
 }
 
@@ -3847,7 +4041,11 @@ fn shortcut_card(
         title,
     );
 
-    let height: f32 = rows.iter().map(|row| row.height(state)).sum();
+    let card_width = width - 20.0;
+    let height: f32 = rows
+        .iter()
+        .map(|row| row.height(ui, palette, state, card_width))
+        .sum();
     let (card, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let card = Rect::from_min_max(
         pos2(card.left() + 10.0, card.top()),
@@ -3866,7 +4064,7 @@ fn shortcut_card(
     for (index, spec) in rows.iter().enumerate() {
         let row = Rect::from_min_size(
             pos2(card.left(), top),
-            vec2(card.width(), spec.height(state)),
+            vec2(card.width(), spec.height(ui, palette, state, card.width())),
         );
         if index > 0 {
             hline(
@@ -3896,9 +4094,10 @@ fn shortcut_row(
     let line_rect = Rect::from_min_size(row.min, vec2(row.width(), SHORTCUT_ROW));
     let y = line_rect.center().y;
     let action = &spec.action;
+    let lang = state.lang();
     let recording = state.is_recording(action);
     let bound = state.hotkey.shortcuts().get(action);
-    let notice = state.notice_for(action).map(str::to_owned);
+    let notice = state.notice_for(action);
     let error = notice.is_some();
     let id = ui.id().with(("shortcut", action));
 
@@ -3911,7 +4110,7 @@ fn shortcut_row(
         Vec2::splat(metrics::ROW_BUTTON),
     );
     if spec.clearable && bound.is_some() && !recording {
-        let name = format!("Clear shortcut for {}", spec.label);
+        let name = i18n::fmt(lang, Key::ClearShortcutFor, &[spec.label]);
         if icon_button(ui, palette, slot, id.with("clear"), &name, paint_close).clicked() {
             state.clear_shortcut(action);
         }
@@ -3919,12 +4118,13 @@ fn shortcut_row(
     let right = slot.left() - 4.0;
 
     let (label, name) = if recording {
-        ("Cancel", format!("Cancel recording for {}", spec.label))
+        (Key::Cancel, Key::CancelRecordingFor)
     } else if bound.is_some() {
-        ("Change", format!("Change shortcut for {}", spec.label))
+        (Key::Change, Key::ChangeShortcutFor)
     } else {
-        ("Set", format!("Set shortcut for {}", spec.label))
+        (Key::SetShortcut, Key::SetShortcutFor)
     };
+    let (label, name) = (i18n::tr(lang, label), i18n::fmt(lang, name, &[spec.label]));
     let button = text_button(ui, palette, (right, y), id.with("record"), label, &name);
     if button.gained_focus() {
         button.scroll_to_me(None);
@@ -3946,7 +4146,7 @@ fn shortcut_row(
     let combo_left = if recording {
         let text = line(
             ui,
-            RECORDING_PROMPT,
+            i18n::tr(lang, Key::RecordingPrompt),
             metrics::TYPE_LABEL,
             palette.accent,
             140.0,
@@ -3979,7 +4179,7 @@ fn shortcut_row(
             palette.ink_primary
         };
         let mut x = combo_right;
-        for key in hotkey::describe(combo).split('+').rev() {
+        for key in hotkey::describe(lang, combo).split('+').rev() {
             let text = line(ui, key, metrics::TYPE_LABEL, ink, 80.0);
             let size = vec2(text.size().x + 12.0, text.size().y + 2.0);
             let cap = Rect::from_min_size(pos2(x - size.x, y - size.y / 2.0), size);
@@ -3997,7 +4197,7 @@ fn shortcut_row(
     } else {
         let text = line(
             ui,
-            "Not set",
+            i18n::tr(lang, Key::ShortcutNotSet),
             metrics::TYPE_LABEL,
             palette.ink_disabled,
             80.0,
@@ -4026,8 +4226,10 @@ fn shortcut_row(
             draw_left(ui.painter(), title, left, y - 7.0);
             draw_left(ui.painter(), detail, left, y + 9.0);
         }
+        // A name too long for one line beside a long combination takes
+        // two: the row has the height.
         None => {
-            let title = line(ui, spec.label, metrics::TYPE_BODY, ink, width);
+            let title = lines(ui, spec.label, (metrics::TYPE_BODY, ink), width, 2);
             draw_left(ui.painter(), title, left, y);
         }
     }
@@ -4040,14 +4242,12 @@ fn shortcut_row(
             palette.danger,
             true,
         );
-        let text = line(
-            ui,
-            &notice,
-            metrics::TYPE_CAPTION,
-            palette.danger,
-            row.width() - 42.0,
+        let text = notice_galley(ui, palette, &notice, row.width());
+        ui.painter().galley(
+            pos2(left + 18.0, notice_y - 1.0),
+            text,
+            Color32::PLACEHOLDER,
         );
-        draw_left(ui.painter(), text, left + 18.0, notice_y + 6.0);
     }
 }
 
@@ -4055,7 +4255,9 @@ fn shortcut_row(
 /// name and its accent beside a forward arrow. Returns whether it was
 /// activated.
 fn theme_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, row: Rect) -> bool {
+    let lang = state.lang();
     let theme = state.shared.appearance.theme();
+    let theme_name = theme_name(lang, theme);
     let hit = row.shrink2(vec2(4.0, 3.0));
     let response = ui.interact(hit, ui.id().with("theme-nav"), Sense::click());
     if response.gained_focus() {
@@ -4064,7 +4266,7 @@ fn theme_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, row: 
     if std::mem::take(&mut state.focus_theme_row) {
         response.request_focus();
     }
-    let label = format!("Theme, {}", theme.name());
+    let label = i18n::fmt(lang, Key::ThemeWithName, &[theme_name]);
     describe(&response, WidgetType::Button, &label);
     if response.hovered() {
         ui.painter()
@@ -4072,14 +4274,21 @@ fn theme_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, row: 
     }
 
     let y = row.center().y;
-    let text = line(ui, "Theme", metrics::TYPE_BODY, palette.ink_primary, 100.0);
+    let theme_label = i18n::tr(lang, Key::Theme);
+    let text = line(
+        ui,
+        theme_label,
+        metrics::TYPE_BODY,
+        palette.ink_primary,
+        100.0,
+    );
     draw_left(ui.painter(), text, row.left() + metrics::SPACE_CARD_PAD, y);
 
     let chevron = square(pos2(row.right() - metrics::SPACE_CARD_PAD - 6.0, y), 12.0);
     paint_forward(ui.painter(), chevron, palette.ink_secondary);
     let name = line(
         ui,
-        theme.name(),
+        theme_name,
         metrics::TYPE_LABEL,
         palette.ink_secondary,
         120.0,
@@ -4090,6 +4299,21 @@ fn theme_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, row: 
 
     focus_ring(ui, palette, &response, control_radius());
     response.clicked()
+}
+
+/// The widths of a segmented control's options, and of the whole control.
+fn segment_widths(ui: &Ui, palette: &Palette, options: &[(&str, bool)]) -> (Vec<f32>, f32) {
+    let widths: Vec<f32> = options
+        .iter()
+        .map(|(text, _)| {
+            line(ui, text, metrics::TYPE_LABEL, palette.ink_primary, 80.0)
+                .size()
+                .x
+                + 16.0
+        })
+        .collect();
+    let total = widths.iter().sum::<f32>() + 4.0;
+    (widths, total)
 }
 
 /// A row of mutually exclusive text options on a quiet track, laid out
@@ -4105,16 +4329,7 @@ fn segmented(
     options: &[(&str, bool)],
     enabled: bool,
 ) -> Option<usize> {
-    let widths: Vec<f32> = options
-        .iter()
-        .map(|(text, _)| {
-            line(ui, text, metrics::TYPE_LABEL, palette.ink_primary, 80.0)
-                .size()
-                .x
-                + 16.0
-        })
-        .collect();
-    let total: f32 = widths.iter().sum::<f32>() + 4.0;
+    let (widths, total) = segment_widths(ui, palette, options);
     let group = Rect::from_min_size(pos2(right - total, center_y - 13.0), vec2(total, 26.0));
     ui.painter()
         .rect_filled(group, control_radius(), palette.fill_hover);
@@ -4129,7 +4344,7 @@ fn segmented(
         } else {
             Sense::hover()
         };
-        let response = ui.interact(rect, ui.id().with((id, *text)), sense);
+        let response = ui.interact(rect, ui.id().with((id, index)), sense);
         response.widget_info(|| {
             WidgetInfo::selected(WidgetType::RadioButton, enabled, *selected, *text)
         });
@@ -4171,13 +4386,17 @@ const PRIORITY_ROW: f32 = 32.0;
 /// The settings view's way into the device priority view: which rules are
 /// on, beside a forward arrow. Returns whether it was activated.
 fn priority_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, row: Rect) -> bool {
+    let lang = state.lang();
     let on = |flow| state.priority_view(flow).is_some_and(|view| view.enabled);
-    let summary = match (on(DataFlow::Render), on(DataFlow::Capture)) {
-        (true, true) => "On",
-        (true, false) => "Outputs",
-        (false, true) => "Inputs",
-        (false, false) => "Off",
-    };
+    let summary = i18n::tr(
+        lang,
+        match (on(DataFlow::Render), on(DataFlow::Capture)) {
+            (true, true) => Key::PrioritySummaryOn,
+            (true, false) => Key::PrioritySummaryOutputs,
+            (false, true) => Key::PrioritySummaryInputs,
+            (false, false) => Key::PrioritySummaryOff,
+        },
+    );
 
     let hit = row.shrink2(vec2(4.0, 3.0));
     let response = ui.interact(hit, ui.id().with("priority-nav"), Sense::click());
@@ -4191,7 +4410,7 @@ fn priority_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, ro
     describe(
         &response,
         WidgetType::Button,
-        &format!("Device priority, {summary}"),
+        &i18n::fmt(lang, Key::PriorityWithSummary, &[summary]),
     );
     if response.hovered() {
         ui.painter()
@@ -4201,7 +4420,7 @@ fn priority_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, ro
     let y = row.center().y;
     let text = line(
         ui,
-        "Device priority",
+        i18n::tr(lang, Key::DevicePriority),
         metrics::TYPE_BODY,
         palette.ink_primary,
         160.0,
@@ -4225,6 +4444,7 @@ fn priority_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, ro
 /// What a rule is doing, in a sentence under its switch. `default` is the
 /// device that holds the flow's default now.
 fn priority_status_text(
+    lang: Lang,
     view: &PriorityView,
     flow: DataFlow,
     default: Option<&EndpointId>,
@@ -4234,38 +4454,31 @@ fn priority_status_text(
             .iter()
             .find(|device| &device.id == id)
             .map_or_else(
-                || match flow {
-                    DataFlow::Render => "Another output".to_owned(),
-                    DataFlow::Capture => "Another input".to_owned(),
+                || {
+                    let other = match flow {
+                        DataFlow::Render => Key::AnotherOutput,
+                        DataFlow::Capture => Key::AnotherInput,
+                    };
+                    i18n::tr(lang, other).to_owned()
                 },
                 |device| base_name(&device.name).to_owned(),
             )
     };
+    let named = |key, id: &EndpointId| i18n::fmt(lang, key, &[&name(id)]);
+    let fixed = |key| i18n::tr(lang, key).to_owned();
     match &view.status {
-        PriorityStatus::Off => match flow {
-            DataFlow::Render => "Off. The default output changes only when you or Windows change it."
-                .to_owned(),
-            DataFlow::Capture => "Off. The default input changes only when you or Windows change it."
-                .to_owned(),
-        },
-        PriorityStatus::Empty => "Add the devices you use, the one you want most first.".to_owned(),
-        PriorityStatus::NoneConnected => {
-            "None of these is connected, so the default stays as it is.".to_owned()
-        }
+        PriorityStatus::Off => fixed(match flow {
+            DataFlow::Render => Key::PriorityOffOutput,
+            DataFlow::Capture => Key::PriorityOffInput,
+        }),
+        PriorityStatus::Empty => fixed(Key::PriorityEmpty),
+        PriorityStatus::NoneConnected => fixed(Key::PriorityNoneConnected),
         PriorityStatus::Following(id) if default == Some(id) => {
-            format!("{} is the first one connected, and the default.", name(id))
+            named(Key::PriorityFollowingDefault, id)
         }
-        PriorityStatus::Following(id) => {
-            format!("Switching to {}, the first one connected.", name(id))
-        }
-        PriorityStatus::Manual(id) => format!(
-            "{} was chosen by hand. The list applies again when a device in it is plugged in or removed.",
-            name(id)
-        ),
-        PriorityStatus::Paused => {
-            "Paused: the default kept changing. The list applies again in a minute, or when you change it."
-                .to_owned()
-        }
+        PriorityStatus::Following(id) => named(Key::PrioritySwitchingTo, id),
+        PriorityStatus::Manual(id) => named(Key::PriorityManual, id),
+        PriorityStatus::Paused => fixed(Key::PriorityPaused),
     }
 }
 
@@ -4358,6 +4571,7 @@ fn priority_row(
     default: bool,
 ) {
     let flow = state.priority_flow;
+    let lang = state.lang();
     let y = row.center().y;
     let name = base_name(&device.name).to_owned();
     let size = metrics::ICON_BUTTON;
@@ -4374,7 +4588,11 @@ fn priority_row(
         palette,
         slot(0.0),
         (&device.id, PriorityControl::Remove),
-        (&format!("Remove {name} from the list"), true, paint_close),
+        (
+            &i18n::fmt(lang, Key::RemoveFromList, &[&name]),
+            true,
+            paint_close,
+        ),
     );
     let down = priority_button(
         ui,
@@ -4383,7 +4601,7 @@ fn priority_row(
         slot(1.0),
         (&device.id, PriorityControl::Down),
         (
-            &format!("Move {name} down"),
+            &i18n::fmt(lang, Key::MoveDown, &[&name]),
             index + 1 < count,
             paint_chevron_down,
         ),
@@ -4394,7 +4612,11 @@ fn priority_row(
         palette,
         slot(2.0),
         (&device.id, PriorityControl::Up),
-        (&format!("Move {name} up"), index > 0, paint_chevron_up),
+        (
+            &i18n::fmt(lang, Key::MoveUp, &[&name]),
+            index > 0,
+            paint_chevron_up,
+        ),
     );
 
     let focused = [&remove, &down, &up]
@@ -4435,13 +4657,13 @@ fn priority_row(
     // device is everywhere), or not connected.
     let mut right = slot(2.0).left() - 6.0;
     let note = if !device.present {
-        Some("Not connected")
+        Some(Key::DeviceNotConnected)
     } else if default {
-        Some("Default")
+        Some(Key::Default)
     } else {
         None
     };
-    if let Some(text) = note {
+    if let Some(text) = note.map(|key| i18n::tr(lang, key)) {
         let text = line(ui, text, metrics::TYPE_CAPTION, palette.ink_secondary, 90.0);
         right = draw_right(ui.painter(), text, right, y).left() - 8.0;
         if default && device.present {
@@ -4472,13 +4694,14 @@ fn priority_candidate(
         Vec2::splat(size),
     );
     let name = base_name(&device.name).to_owned();
+    let lang = state.lang();
     let add = priority_button(
         ui,
         state,
         palette,
         slot,
         (&device.id, PriorityControl::Add),
-        (&format!("Add {name} to the list"), true, paint_plus),
+        (&i18n::fmt(lang, Key::AddToList, &[&name]), true, paint_plus),
     );
     if add.is_some_and(|add| add.clicked()) {
         let flow = state.priority_flow;
@@ -4489,7 +4712,7 @@ fn priority_candidate(
     if !device.present {
         let text = line(
             ui,
-            "Not connected",
+            i18n::tr(lang, Key::DeviceNotConnected),
             metrics::TYPE_CAPTION,
             palette.ink_secondary,
             90.0,
@@ -4524,14 +4747,31 @@ fn empty_card_line(ui: &Ui, palette: &Palette, row: Rect, text: &str) {
 /// added.
 fn draw_priority_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, panel: Rect) {
     let bar = Rect::from_min_size(panel.min, vec2(panel.width(), metrics::TITLE_BAR));
-    draw_back_title(ui, state, palette, bar, "Device priority", View::Settings);
+    let lang = state.lang();
 
-    // Which list: the outputs or the inputs.
+    // Which list: the outputs or the inputs. The title stops short of it.
     let flows = [
-        ("Output", state.priority_flow == DataFlow::Render),
-        ("Input", state.priority_flow == DataFlow::Capture),
+        (
+            i18n::tr(lang, Key::FlowOutput),
+            state.priority_flow == DataFlow::Render,
+        ),
+        (
+            i18n::tr(lang, Key::FlowInput),
+            state.priority_flow == DataFlow::Capture,
+        ),
     ];
     let close = title_button_rect(bar, 0);
+    let (_, flows_width) = segment_widths(ui, palette, &flows);
+    let title_right = close.left() - 6.0 - flows_width;
+    let title = i18n::tr(lang, Key::PriorityViewTitle);
+    draw_back_title_until(
+        ui,
+        state,
+        palette,
+        (bar, title_right),
+        title,
+        View::Settings,
+    );
     match segmented(
         ui,
         palette,
@@ -4574,8 +4814,8 @@ fn draw_priority_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, 
             palette,
             panel,
             bar.bottom(),
-            "Switching is unavailable",
-            "Windows did not allow switching devices from here, so no list can switch them.",
+            i18n::tr(lang, Key::SwitchingUnavailable),
+            i18n::tr(lang, Key::PriorityUnavailableHelp),
         );
         return;
     };
@@ -4598,15 +4838,16 @@ fn draw_priority_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, 
                 let card = Rect::from_min_max(pos2(left, top + 10.0), pos2(right, top + 50.0));
                 paint_card(ui, palette, state, card, 1);
                 let (id, label) = match flow {
-                    DataFlow::Render => ("priority-outputs", "Switch outputs automatically"),
-                    DataFlow::Capture => ("priority-inputs", "Switch inputs automatically"),
+                    DataFlow::Render => ("priority-outputs", Key::SwitchOutputsAutomatically),
+                    DataFlow::Capture => ("priority-inputs", Key::SwitchInputsAutomatically),
                 };
+                let label = i18n::tr(lang, label);
                 if setting_switch(ui, palette, card, id, label, view.enabled) {
                     state.toggle_priority(flow);
                 }
                 let status = paragraph(
                     ui,
-                    &priority_status_text(&view, flow, default.as_ref()),
+                    &priority_status_text(lang, &view, flow, default.as_ref()),
                     metrics::TYPE_LABEL,
                     palette.ink_secondary,
                     card.width() - 8.0,
@@ -4624,14 +4865,15 @@ fn draw_priority_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, 
                     palette,
                     left,
                     card.bottom() + 6.0 + status_height + 12.0,
-                    "In order of preference",
+                    i18n::tr(lang, Key::InOrderOfPreference),
                 );
                 let rows = view.devices.len().max(1);
                 let card =
                     Rect::from_min_max(pos2(left, y), pos2(right, y + PRIORITY_ROW * rows as f32));
                 paint_rows_card(ui, palette, state, card, rows, PRIORITY_ROW);
                 if view.devices.is_empty() {
-                    empty_card_line(ui, palette, card, "No devices yet. Add one below.");
+                    let empty = i18n::tr(lang, Key::NoPriorityDevicesYet);
+                    empty_card_line(ui, palette, card, empty);
                 }
                 for (index, device) in view.devices.iter().enumerate() {
                     let row = Rect::from_min_size(
@@ -4651,13 +4893,15 @@ fn draw_priority_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, 
                 }
 
                 // What can be added.
-                let y = section_label(ui, palette, left, card.bottom() + 12.0, "Add a device");
+                let add = i18n::tr(lang, Key::AddADevice);
+                let y = section_label(ui, palette, left, card.bottom() + 12.0, add);
                 let rows = view.others.len().max(1);
                 let card =
                     Rect::from_min_max(pos2(left, y), pos2(right, y + PRIORITY_ROW * rows as f32));
                 paint_rows_card(ui, palette, state, card, rows, PRIORITY_ROW);
                 if view.others.is_empty() {
-                    empty_card_line(ui, palette, card, "Every known device is in the list.");
+                    let every = i18n::tr(lang, Key::EveryDeviceListed);
+                    empty_card_line(ui, palette, card, every);
                 }
                 for (index, device) in view.others.iter().enumerate() {
                     let row = Rect::from_min_size(
@@ -4673,11 +4917,11 @@ fn draw_priority_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, 
     });
 
     let hint = if view.devices.len() > 1 {
-        "Ctrl+Up or Ctrl+Down moves the focused device."
+        Key::PriorityMoveHint
     } else {
-        "The first connected device becomes the default."
+        Key::PriorityFirstConnectedHint
     };
-    draw_footer(ui, palette, footer, hint, "", true);
+    draw_footer(ui, palette, footer, i18n::tr(lang, hint), "", true);
 }
 
 // ------------------------------------------------------- appearance view
@@ -4752,7 +4996,9 @@ fn appearance_layout(panel: Rect) -> AppearanceLayout {
 
 fn draw_appearance_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, panel: Rect) {
     let bar = Rect::from_min_size(panel.min, vec2(panel.width(), metrics::TITLE_BAR));
-    draw_back_title(ui, state, palette, bar, "Appearance", View::Settings);
+    let lang = state.lang();
+    let title = i18n::tr(lang, Key::AppearanceTitle);
+    draw_back_title(ui, state, palette, bar, title, View::Settings);
 
     let layout = appearance_layout(panel);
     let left = panel.left() + 12.0;
@@ -4774,12 +5020,24 @@ fn draw_appearance_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette
     };
 
     // Presets.
-    caption(ui, "Theme", left, layout.theme_caption, false);
+    caption(
+        ui,
+        i18n::tr(lang, Key::Theme),
+        left,
+        layout.theme_caption,
+        false,
+    );
     let appearance = &state.shared.appearance;
     let (current, variant) = (appearance.theme(), appearance.variant());
     let mut picked_theme = None;
     for (theme, rect) in ThemeId::ALL.into_iter().zip(layout.swatches) {
-        if theme_swatch(ui, palette, rect, theme, variant, theme == current) {
+        if theme_swatch(
+            ui,
+            (lang, palette),
+            rect,
+            (theme, variant),
+            theme == current,
+        ) {
             picked_theme = Some(theme);
         }
     }
@@ -4789,11 +5047,23 @@ fn draw_appearance_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette
 
     // Accent.
     let accent = state.shared.appearance.accent();
-    caption(ui, "Accent", left, layout.accent_caption, false);
+    caption(
+        ui,
+        i18n::tr(lang, Key::Accent),
+        left,
+        layout.accent_caption,
+        false,
+    );
     let choices = std::iter::once(None).chain(AccentId::ALL.map(Some));
     let (mut picked_accent, mut focused, mut hovered) = (None, None, None);
     for (choice, rect) in choices.zip(layout.accents) {
-        let response = accent_dot(ui, palette, rect, choice, variant, choice == accent);
+        let response = accent_dot(
+            ui,
+            (lang, palette),
+            rect,
+            (choice, variant),
+            choice == accent,
+        );
         if response.clicked() {
             picked_accent = Some(choice);
         }
@@ -4807,7 +5077,13 @@ fn draw_appearance_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette
     // colour can be identified before it is applied; otherwise the one in
     // effect.
     let named = focused.or(hovered).unwrap_or(accent);
-    caption(ui, accent_name(named), right, layout.accent_caption, true);
+    caption(
+        ui,
+        accent_name(lang, named),
+        right,
+        layout.accent_caption,
+        true,
+    );
     if let Some(choice) = picked_accent {
         state.set_accent(choice);
     }
@@ -4832,7 +5108,7 @@ fn draw_appearance_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette
         ui,
         palette,
         footer,
-        "Applies at once; nothing restarts.",
+        i18n::tr(lang, Key::AppearanceAppliesNow),
         "",
         false,
     );
@@ -4843,13 +5119,13 @@ fn draw_appearance_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette
 /// Returns whether it was activated.
 fn theme_swatch(
     ui: &mut Ui,
-    palette: &Palette,
+    (lang, palette): (Lang, &Palette),
     rect: Rect,
-    theme: ThemeId,
-    variant: Variant,
+    (theme, variant): (ThemeId, Variant),
     active: bool,
 ) -> bool {
-    let label = format!("{} theme", theme.name());
+    let name = theme_name(lang, theme);
+    let label = i18n::fmt(lang, Key::NamedTheme, &[name]);
     let response = ui.interact(
         rect,
         ui.id().with(("theme-swatch", theme.name())),
@@ -4912,7 +5188,7 @@ fn theme_swatch(
     } else {
         palette.ink_secondary
     };
-    let name = line(ui, theme.name(), metrics::TYPE_CAPTION, ink, rect.width());
+    let name = line(ui, name, metrics::TYPE_CAPTION, ink, rect.width());
     draw_centered(
         ui.painter(),
         name,
@@ -4933,24 +5209,53 @@ fn theme_swatch(
     response.on_hover_text(label).clicked()
 }
 
+/// What a preset is called.
+fn theme_name(lang: Lang, theme: ThemeId) -> &'static str {
+    i18n::tr(
+        lang,
+        match theme {
+            ThemeId::Violet => Key::ThemeViolet,
+            ThemeId::Midnight => Key::ThemeMidnight,
+            ThemeId::Graphite => Key::ThemeGraphite,
+            ThemeId::Sakura => Key::ThemeSakura,
+            ThemeId::Ember => Key::ThemeEmber,
+            ThemeId::Forest => Key::ThemeForest,
+        },
+    )
+}
+
 /// What the picker calls an accent choice.
-fn accent_name(choice: Option<AccentId>) -> &'static str {
-    choice.map_or("Theme default", |accent| theme::accent_choice(accent).name)
+fn accent_name(lang: Lang, choice: Option<AccentId>) -> &'static str {
+    i18n::tr(
+        lang,
+        match choice {
+            None => Key::ThemeDefault,
+            Some(AccentId::Violet) => Key::AccentViolet,
+            Some(AccentId::Cyan) => Key::AccentCyan,
+            Some(AccentId::Mint) => Key::AccentMint,
+            Some(AccentId::Orange) => Key::AccentOrange,
+            Some(AccentId::Rose) => Key::AccentRose,
+            Some(AccentId::Gold) => Key::AccentGold,
+            Some(AccentId::Sky) => Key::AccentSky,
+        },
+    )
 }
 
 /// One accent choice: a dot in that accent, or for "Theme default" a dot
 /// quartered in four of them, ringed while it is the one in effect.
 fn accent_dot(
     ui: &mut Ui,
-    palette: &Palette,
+    (lang, palette): (Lang, &Palette),
     rect: Rect,
-    choice: Option<AccentId>,
-    variant: Variant,
+    (choice, variant): (Option<AccentId>, Variant),
     active: bool,
 ) -> Response {
-    let name = accent_name(choice);
-    let label = format!("{name} accent");
-    let response = ui.interact(rect, ui.id().with(("accent", name)), Sense::click());
+    let label = match choice {
+        Some(_) => i18n::fmt(lang, Key::NamedAccent, &[accent_name(lang, choice)]),
+        None => i18n::tr(lang, Key::ThemeDefaultAccent).to_owned(),
+    };
+    let key = choice.map(AccentId::index);
+    let response = ui.interact(rect, ui.id().with(("accent", key)), Sense::click());
     response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, active, &label));
 
     let center = rect.center();
@@ -5002,17 +5307,19 @@ fn accent_dot(
 fn draw_variant_rows(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, card: Rect) {
     let follow = Rect::from_min_size(card.min, vec2(card.width(), FOLLOW_ROW));
     let pad = metrics::SPACE_CARD_PAD;
+    let lang = state.lang();
     let text_width = follow.width() - 2.0 * pad - metrics::SWITCH_WIDTH - 12.0;
+    let follow_windows = i18n::tr(lang, Key::FollowWindowsTheme);
     let title = line(
         ui,
-        "Follow Windows light/dark",
+        follow_windows,
         metrics::TYPE_BODY,
         palette.ink_primary,
         text_width,
     );
     let note = line(
         ui,
-        "Picks the theme's light or dark table.",
+        i18n::tr(lang, Key::FollowWindowsThemeHint),
         metrics::TYPE_CAPTION,
         palette.ink_secondary,
         text_width,
@@ -5042,7 +5349,7 @@ fn draw_variant_rows(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, c
         palette,
         rect,
         "follow-windows",
-        "Follow Windows light/dark",
+        follow_windows,
         following,
     )
     .clicked()
@@ -5064,12 +5371,18 @@ fn draw_variant_rows(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, c
     } else {
         palette.ink_primary
     };
-    let label = line(ui, "Use", metrics::TYPE_BODY, ink, 100.0);
+    let label = line(
+        ui,
+        i18n::tr(lang, Key::ThemeVariant),
+        metrics::TYPE_BODY,
+        ink,
+        100.0,
+    );
     draw_left(ui.painter(), label, row.left() + pad, row.center().y);
     let showing = state.shared.appearance.variant();
     let options = [
-        ("Light", showing == Variant::Light),
-        ("Dark", showing == Variant::Dark),
+        (i18n::tr(lang, Key::ThemeLight), showing == Variant::Light),
+        (i18n::tr(lang, Key::ThemeDark), showing == Variant::Dark),
     ];
     match segmented(
         ui,
@@ -5088,18 +5401,20 @@ fn draw_variant_rows(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, c
 
 fn draw_opacity_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, row: Rect) {
     let y = row.center().y;
+    let lang = state.lang();
+    let opacity = i18n::tr(lang, Key::Opacity);
     let enabled = !state.opaque_mode;
     let (ink, quiet) = if enabled {
         (palette.ink_primary, palette.ink_secondary)
     } else {
         (palette.ink_disabled, palette.ink_disabled)
     };
-    let label = line(ui, "Opacity", metrics::TYPE_BODY, ink, 100.0);
+    let label = line(ui, opacity, metrics::TYPE_BODY, ink, 100.0);
     let label_rect = draw_left(ui.painter(), label, row.left() + metrics::SPACE_CARD_PAD, y);
 
     let readout = line(
         ui,
-        &format!("{:.0}%", state.opacity * 100.0),
+        &i18n::percent(lang, state.opacity),
         metrics::TYPE_LABEL,
         quiet,
         40.0,
@@ -5120,7 +5435,7 @@ fn draw_opacity_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, ro
         ),
     );
     let spec = SliderSpec {
-        label: "Opacity",
+        label: opacity,
         value: state.opacity,
         range: MIN_OPACITY..=1.0,
         fill: palette.accent,
@@ -5131,19 +5446,218 @@ fn draw_opacity_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, ro
     }
 }
 
+// --------------------------------------------------------- language view
+
+/// The settings view's way into the language view: the language the panel
+/// is drawn in, beside a forward arrow. Returns whether it was activated.
+fn language_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, row: Rect) -> bool {
+    let lang = state.lang();
+    let summary = lang.native_name();
+
+    let hit = row.shrink2(vec2(4.0, 3.0));
+    let response = ui.interact(hit, ui.id().with("language-nav"), Sense::click());
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    if std::mem::take(&mut state.focus_language_row) {
+        response.request_focus();
+        response.scroll_to_me(None);
+    }
+    describe(
+        &response,
+        WidgetType::Button,
+        &i18n::fmt(lang, Key::LanguageWithName, &[summary]),
+    );
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(hit, control_radius(), palette.fill_hover);
+    }
+
+    let y = row.center().y;
+    let text = line(
+        ui,
+        i18n::tr(lang, Key::LanguageTitle),
+        metrics::TYPE_BODY,
+        palette.ink_primary,
+        160.0,
+    );
+    draw_left(ui.painter(), text, row.left() + metrics::SPACE_CARD_PAD, y);
+    let chevron = square(pos2(row.right() - metrics::SPACE_CARD_PAD - 6.0, y), 12.0);
+    paint_forward(ui.painter(), chevron, palette.ink_secondary);
+    let text = line(
+        ui,
+        summary,
+        metrics::TYPE_LABEL,
+        palette.ink_secondary,
+        120.0,
+    );
+    draw_right(ui.painter(), text, chevron.left() - 6.0, y);
+
+    focus_ring(ui, palette, &response, control_radius());
+    response.clicked()
+}
+
+/// Height of one language in the list, and of "same as Windows", which
+/// says what it means under its name.
+const LANGUAGE_ROW: f32 = 36.0;
+const LANGUAGE_SYSTEM_ROW: f32 = 50.0;
+
+/// One choice in the language list: a tick for the one in effect, its name,
+/// and for "same as Windows" a line on what that means and, at the right,
+/// the language it stands for.
+fn language_entry(
+    ui: &mut Ui,
+    palette: &Palette,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    (label, note, aside): (&str, Option<&str>, Option<&str>),
+    chosen: bool,
+) -> Response {
+    let response = ui.interact(rect, ui.id().with(id), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, chosen, label));
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    if response.is_pointer_button_down_on() {
+        ui.painter()
+            .rect_filled(rect, control_radius(), palette.fill_pressed);
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, control_radius(), palette.fill_hover);
+    }
+    let y = rect.center().y;
+    if chosen {
+        paint_check(
+            ui.painter(),
+            square(pos2(rect.left() + 8.0 + 6.0, y), 12.0),
+            palette.accent,
+        );
+    }
+
+    let left = rect.left() + 8.0 + 12.0 + 8.0;
+    let mut right = rect.right() - 8.0;
+    if let Some(aside) = aside {
+        let text = line(ui, aside, metrics::TYPE_LABEL, palette.ink_secondary, 120.0);
+        right = draw_right(ui.painter(), text, right, y).left() - 12.0;
+    }
+    let title = line(
+        ui,
+        label,
+        metrics::TYPE_BODY,
+        palette.ink_primary,
+        right - left,
+    );
+    match note {
+        Some(note) => {
+            let note = line(
+                ui,
+                note,
+                metrics::TYPE_CAPTION,
+                palette.ink_secondary,
+                right - left,
+            );
+            let title_height = title.size().y;
+            let top = y - (title_height + 2.0 + note.size().y) / 2.0;
+            ui.painter()
+                .galley(pos2(left, top), title, Color32::PLACEHOLDER);
+            ui.painter().galley(
+                pos2(left, top + title_height + 2.0),
+                note,
+                Color32::PLACEHOLDER,
+            );
+        }
+        None => {
+            draw_left(ui.painter(), title, left, y);
+        }
+    }
+    focus_ring(ui, palette, &response, control_radius());
+    response
+}
+
+/// The language choices: the Windows display language first, naming the
+/// language it stands for, then each language by its own name. A choice
+/// applies at once.
+fn draw_language_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, panel: Rect) {
+    let bar = Rect::from_min_size(panel.min, vec2(panel.width(), metrics::TITLE_BAR));
+    let lang = state.lang();
+    let title = i18n::tr(lang, Key::LanguageTitle);
+    draw_back_title(ui, state, palette, bar, title, View::Settings);
+
+    let left = panel.left() + 10.0;
+    let right = panel.right() - 10.0;
+    let top = bar.bottom() + 10.0;
+    let height = |choice| {
+        if choice == Language::System {
+            LANGUAGE_SYSTEM_ROW
+        } else {
+            LANGUAGE_ROW
+        }
+    };
+    let total: f32 = Language::ALL.into_iter().map(height).sum();
+    let card = Rect::from_min_max(pos2(left, top), pos2(right, top + total));
+    paint_rows_card(ui, palette, state, card, 1, total);
+
+    let current = state.shared.language();
+    let system = state.shared.system_lang();
+    let mut picked = None;
+    let mut row_top = card.top();
+    for (index, choice) in Language::ALL.into_iter().enumerate() {
+        let row = Rect::from_min_size(
+            pos2(card.left(), row_top),
+            vec2(card.width(), height(choice)),
+        );
+        row_top = row.bottom();
+        if index > 0 {
+            hline(
+                ui.painter(),
+                palette,
+                card.left() + 12.0,
+                card.right() - 12.0,
+                row.top() - 0.5,
+            );
+        }
+        let text = match choice {
+            Language::System => (
+                i18n::tr(lang, Key::LanguageSystem),
+                Some(i18n::tr(lang, Key::LanguageSystemHint)),
+                Some(system.native_name()),
+            ),
+            other => (Lang::resolve(other, system).native_name(), None, None),
+        };
+        let chosen = choice == current;
+        let entry = row.shrink2(vec2(4.0, 4.0));
+        if language_entry(ui, palette, entry, ("language", index), text, chosen).clicked()
+            && !chosen
+        {
+            picked = Some(choice);
+        }
+    }
+    if let Some(choice) = picked {
+        state.set_language(choice);
+    }
+
+    let footer = Rect::from_min_max(
+        pos2(panel.left(), panel.bottom() - metrics::FOOTER),
+        panel.max,
+    );
+    let applies = i18n::tr(state.lang(), Key::AppearanceAppliesNow);
+    draw_footer(ui, palette, footer, applies, "", true);
+}
+
 // --------------------------------------------------------- profiles view
 
 /// The settings view's way into the profiles view: how many levels are
 /// saved, beside a forward arrow. Returns whether it was activated.
 fn profiles_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, row: Rect) -> bool {
+    let lang = state.lang();
     let saved = state
         .snapshot
         .as_ref()
         .map_or(0, |snapshot| snapshot.stored_entries.len());
     let summary = if saved == 0 {
-        "None saved".to_owned()
+        i18n::tr(lang, Key::ProfilesNoneSaved).to_owned()
     } else {
-        format!("{saved} saved")
+        i18n::fmt(lang, Key::ProfilesSavedCount, &[&saved.to_string()])
     };
 
     let hit = row.shrink2(vec2(4.0, 3.0));
@@ -5157,7 +5671,7 @@ fn profiles_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, ro
     describe(
         &response,
         WidgetType::Button,
-        &format!("Profiles, {summary}"),
+        &i18n::fmt(lang, Key::ProfilesWithSummary, &[&summary]),
     );
     if response.hovered() {
         ui.painter()
@@ -5167,7 +5681,7 @@ fn profiles_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, ro
     let y = row.center().y;
     let text = line(
         ui,
-        "Profiles",
+        i18n::tr(lang, Key::ProfilesTitle),
         metrics::TYPE_BODY,
         palette.ink_primary,
         160.0,
@@ -5286,33 +5800,46 @@ fn step_button(
 /// Export, import and cleanup of the saved levels.
 fn draw_profiles_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, panel: Rect) {
     let bar = Rect::from_min_size(panel.min, vec2(panel.width(), metrics::TITLE_BAR));
-    draw_back_title(ui, state, palette, bar, "Profiles", View::Settings);
+    let lang = state.lang();
+    let title = i18n::tr(lang, Key::ProfilesTitle);
+    draw_back_title(ui, state, palette, bar, title, View::Settings);
 
     let left = panel.left() + 10.0;
     let right = panel.right() - 10.0;
     let busy = state.transfer.busy;
 
     // Back up and restore.
-    let y = section_label(ui, palette, left, bar.bottom(), "Back up and restore");
+    let back_up = i18n::tr(lang, Key::BackUpAndRestore);
+    let y = section_label(ui, palette, left, bar.bottom(), back_up);
     let card = Rect::from_min_max(pos2(left, y), pos2(right, y + 120.0));
     paint_card(ui, palette, state, card, 3);
     let rows = card_rows(card, 3);
     let button_at = |row: Rect| (row.right() - metrics::SPACE_CARD_PAD, row.center().y);
 
-    row_label(ui, rows[0], "Save to a file", palette.ink_primary);
-    let label = if busy == Some(Busy::Exporting) {
-        "Exporting…"
-    } else {
-        "Export…"
-    };
+    let label = i18n::tr(
+        lang,
+        if busy == Some(Busy::Exporting) {
+            Key::Exporting
+        } else {
+            Key::ExportButton
+        },
+    );
     let export = action_button(
         ui,
         palette,
         button_at(rows[0]),
         "export",
-        (label, "Export profiles"),
+        (label, i18n::tr(lang, Key::ExportProfiles)),
         Tone::Quiet,
         busy.is_none(),
+    );
+    let save_to_file = i18n::tr(lang, Key::SaveToFile);
+    row_label(
+        ui,
+        rows[0],
+        save_to_file,
+        palette.ink_primary,
+        export.rect.left(),
     );
     if export.clicked() {
         let tx = state.tx.clone();
@@ -5326,26 +5853,36 @@ fn draw_profiles_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, 
         palette,
         rows[1],
         "include-settings",
-        "Include settings",
+        i18n::tr(lang, Key::IncludeSettings),
         include,
     ) {
         state.transfer.include_settings = !include;
     }
 
-    row_label(ui, rows[2], "Load from a file", palette.ink_primary);
-    let label = if busy == Some(Busy::Opening) {
-        "Opening…"
-    } else {
-        "Import…"
-    };
+    let label = i18n::tr(
+        lang,
+        if busy == Some(Busy::Opening) {
+            Key::Opening
+        } else {
+            Key::ImportButton
+        },
+    );
     let import = action_button(
         ui,
         palette,
         button_at(rows[2]),
         "import",
-        (label, "Import profiles"),
+        (label, i18n::tr(lang, Key::ImportProfiles)),
         Tone::Quiet,
         busy.is_none(),
+    );
+    let load_from_file = i18n::tr(lang, Key::LoadFromFile);
+    row_label(
+        ui,
+        rows[2],
+        load_from_file,
+        palette.ink_primary,
+        import.rect.left(),
     );
     if import.clicked() {
         let tx = state.tx.clone();
@@ -5360,17 +5897,18 @@ fn draw_profiles_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, 
         pos2(right, card.bottom() + 4.0 + STATUS_LINE),
     );
     if let Some(text) = &state.transfer.status {
-        draw_transfer_status(ui, palette, status, text);
+        draw_transfer_status(ui, (lang, palette), status, text);
     }
 
     // Clean up.
-    let y = section_label(ui, palette, left, status.bottom() + 8.0, "Clean up");
+    let clean_up = i18n::tr(lang, Key::CleanUpSection);
+    let y = section_label(ui, palette, left, status.bottom() + 8.0, clean_up);
     let card = Rect::from_min_max(pos2(left, y), pos2(right, y + 80.0));
     paint_card(ui, palette, state, card, 2);
     draw_cleanup(ui, state, palette, &card_rows(card, 2));
     let note = paragraph(
         ui,
-        "Checked each time Resonance starts. A level counts as seen whenever its app plays.",
+        i18n::tr(lang, Key::CleanupNote),
         metrics::TYPE_LABEL,
         palette.ink_secondary,
         card.width() - 8.0,
@@ -5390,12 +5928,19 @@ fn draw_profiles_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, 
         .as_ref()
         .map_or_else(String::new, |snapshot| {
             match snapshot.stored_entries.len() {
-                0 => "No saved levels yet.".to_owned(),
-                entries => format!(
-                    "{} on {}.",
-                    transfer::count(entries, "saved level", "saved levels"),
-                    transfer::count(snapshot.stored_devices, "device", "devices")
-                ),
+                0 => i18n::tr(lang, Key::NoSavedLevelsYet).to_owned(),
+                entries => {
+                    let levels = (Key::StoredLevelsOne, Key::StoredLevelsMany);
+                    let devices = (Key::StoredDevicesOne, Key::StoredDevicesMany);
+                    i18n::fmt(
+                        lang,
+                        Key::StoredSummary,
+                        &[
+                            &i18n::count(lang, levels, entries),
+                            &i18n::count(lang, devices, snapshot.stored_devices),
+                        ],
+                    )
+                }
             }
         });
     draw_footer(ui, palette, footer, &summary, "", true);
@@ -5404,9 +5949,11 @@ fn draw_profiles_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, 
 /// Height of the line that says what the last export or import did.
 const STATUS_LINE: f32 = 22.0;
 
-/// A row's text at its left, in `ink`.
-fn row_label(ui: &Ui, row: Rect, text: &str, ink: Color32) {
-    let text = line(ui, text, metrics::TYPE_BODY, ink, row.width() - 120.0);
+/// A row's text at its left, in `ink`, cut short of `right`, where the row's
+/// control begins.
+fn row_label(ui: &Ui, row: Rect, text: &str, ink: Color32, right: f32) {
+    let left = row.left() + metrics::SPACE_CARD_PAD;
+    let text = line(ui, text, metrics::TYPE_BODY, ink, right - 12.0 - left);
     draw_left(
         ui.painter(),
         text,
@@ -5416,10 +5963,15 @@ fn row_label(ui: &Ui, row: Rect, text: &str, ink: Color32) {
 }
 
 /// A tick and what was done, or a warning and what went wrong.
-fn draw_transfer_status(ui: &mut Ui, palette: &Palette, rect: Rect, status: &transfer::Status) {
+fn draw_transfer_status(
+    ui: &mut Ui,
+    (lang, palette): (Lang, &Palette),
+    rect: Rect,
+    status: &transfer::Status,
+) {
     let (text, ink, alert) = match status {
-        transfer::Status::Done(text) => (text, palette.ink_secondary, false),
-        transfer::Status::Failed(text) => (text, palette.danger, true),
+        transfer::Status::Done(message) => (message.text(lang), palette.ink_secondary, false),
+        transfer::Status::Failed(message) => (message.text(lang), palette.danger, true),
     };
     let y = rect.center().y;
     let glyph = square(pos2(rect.left() + 4.0 + 7.0, y), 14.0);
@@ -5430,7 +5982,7 @@ fn draw_transfer_status(ui: &mut Ui, palette: &Palette, rect: Rect, status: &tra
     }
     let galley = line(
         ui,
-        text,
+        &text,
         metrics::TYPE_LABEL,
         ink,
         rect.right() - glyph.right() - 10.0,
@@ -5447,6 +5999,8 @@ fn draw_cleanup(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, rows: 
     let saved_days = state.prune_after_days();
     let days = state.cleanup_confirm.unwrap_or(saved_days);
     let pad = metrics::SPACE_CARD_PAD;
+    let lang = state.lang();
+    let entries = |one, many, n| i18n::count(lang, (one, many), n);
 
     // The stepper: minus, the age, plus, from the right.
     let y = rows[0].center().y;
@@ -5466,7 +6020,7 @@ fn draw_cleanup(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, rows: 
         ui,
         palette,
         plus,
-        ("Keep entries longer", true),
+        (i18n::tr(lang, Key::CleanupKeepLonger), true),
         longer.is_some(),
     ) {
         if let Some(next) = longer {
@@ -5477,7 +6031,7 @@ fn draw_cleanup(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, rows: 
         ui,
         palette,
         minus,
-        ("Remove entries sooner", false),
+        (i18n::tr(lang, Key::CleanupRemoveSooner), false),
         shorter.is_some(),
     ) {
         if let Some(next) = shorter {
@@ -5486,7 +6040,7 @@ fn draw_cleanup(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, rows: 
     }
     let shown = line(
         ui,
-        &transfer::cleanup_label(days),
+        &transfer::cleanup_label(lang, days),
         metrics::TYPE_LABEL,
         palette.ink_primary,
         CLEANUP_VALUE,
@@ -5494,7 +6048,7 @@ fn draw_cleanup(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, rows: 
     draw_centered(ui.painter(), shown, value.center());
     let label = line(
         ui,
-        "Remove entries not seen for",
+        i18n::tr(lang, Key::CleanupRemoveAfter),
         metrics::TYPE_BODY,
         palette.ink_primary,
         minus.left() - 8.0 - (rows[0].left() + pad),
@@ -5514,8 +6068,8 @@ fn draw_cleanup(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, rows: 
             at,
             "cleanup-remove",
             (
-                "Remove",
-                &format!("Remove {}", transfer::count(stale, "entry", "entries")),
+                i18n::tr(lang, Key::Remove),
+                &entries(Key::RemoveEntriesOne, Key::RemoveEntriesMany, stale),
             ),
             Tone::Danger,
             true,
@@ -5525,7 +6079,10 @@ fn draw_cleanup(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, rows: 
             palette,
             (remove.rect.left() - 6.0, y),
             "cleanup-cancel",
-            ("Cancel", "Keep the entries"),
+            (
+                i18n::tr(lang, Key::Cancel),
+                i18n::tr(lang, Key::KeepTheEntries),
+            ),
             Tone::Quiet,
             true,
         );
@@ -5535,11 +6092,15 @@ fn draw_cleanup(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, rows: 
         } else if cancel.clicked() {
             state.cleanup_confirm = None;
         }
-        let text = format!("Remove {}?", transfer::count(stale, "entry", "entries"));
+        let text = entries(
+            Key::RemoveEntriesQuestionOne,
+            Key::RemoveEntriesQuestionMany,
+            stale,
+        );
         (text, palette.ink_primary, cancel.rect.left())
     } else if days == 0 {
         (
-            "Saved levels are kept until you forget them.".to_owned(),
+            i18n::tr(lang, Key::SavedLevelsKeptForever).to_owned(),
             palette.ink_secondary,
             row.right(),
         )
@@ -5550,7 +6111,10 @@ fn draw_cleanup(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, rows: 
             palette,
             at,
             "cleanup-now",
-            ("Clean up now", "Clean up now"),
+            (
+                i18n::tr(lang, Key::CleanUpNow),
+                i18n::tr(lang, Key::CleanUpNow),
+            ),
             Tone::Quiet,
             stale > 0,
         );
@@ -5558,9 +6122,9 @@ fn draw_cleanup(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, rows: 
             state.cleanup_confirm = Some(days);
         }
         let text = if stale == 0 {
-            "Nothing to remove".to_owned()
+            i18n::tr(lang, Key::NothingToRemove).to_owned()
         } else {
-            format!("{} to remove", transfer::count(stale, "entry", "entries"))
+            entries(Key::EntriesToRemoveOne, Key::EntriesToRemoveMany, stale)
         };
         let ink = if stale == 0 {
             palette.ink_secondary
@@ -5588,7 +6152,9 @@ const CLEANUP_VALUE: f32 = 60.0;
 /// without the file's settings. Confirmed or cancelled from here.
 fn draw_import_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, panel: Rect) {
     let bar = Rect::from_min_size(panel.min, vec2(panel.width(), metrics::TITLE_BAR));
-    draw_back_title(ui, state, palette, bar, "Import profiles", View::Profiles);
+    let lang = state.lang();
+    let title = i18n::tr(lang, Key::ImportProfiles);
+    draw_back_title(ui, state, palette, bar, title, View::Profiles);
     let Some(pending) = state.transfer.pending.clone() else {
         return;
     };
@@ -5603,25 +6169,30 @@ fn draw_import_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, pa
     let summary = pending.summary;
     let card = Rect::from_min_max(pos2(left, y), pos2(right, y + IMPORT_STATS));
     paint_card(ui, palette, state, card, 1);
+    let noun = |(one, many): (Key, Key), n: usize| {
+        let single = n == 1 || (n == 0 && lang == Lang::Fr);
+        i18n::tr(lang, if single { one } else { many })
+    };
     let columns = [
         (
             summary.endpoints,
-            if summary.endpoints == 1 {
-                "device"
-            } else {
-                "devices"
-            },
+            noun(
+                (Key::ImportColumnDevicesOne, Key::ImportColumnDevicesMany),
+                summary.endpoints,
+            ),
         ),
         (
             summary.entries,
-            if summary.entries == 1 {
-                "entry"
-            } else {
-                "entries"
-            },
+            noun(
+                (Key::ImportColumnEntriesOne, Key::ImportColumnEntriesMany),
+                summary.entries,
+            ),
         ),
-        (summary.new_entries, "new"),
-        (summary.replaced_entries, "replaced"),
+        (summary.new_entries, i18n::tr(lang, Key::ImportColumnNew)),
+        (
+            summary.replaced_entries,
+            i18n::tr(lang, Key::ImportColumnReplaced),
+        ),
     ];
     let width = card.width() / columns.len() as f32;
     for (index, (value, label)) in columns.iter().enumerate() {
@@ -5653,18 +6224,25 @@ fn draw_import_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, pa
     }
 
     // How to import it.
-    let y = section_label(ui, palette, left, card.bottom() + 12.0, "How to import");
+    let how = i18n::tr(lang, Key::HowToImport);
+    let y = section_label(ui, palette, left, card.bottom() + 12.0, how);
     let card = Rect::from_min_max(pos2(left, y), pos2(right, y + 80.0));
     paint_card(ui, palette, state, card, 2);
     let rows = card_rows(card, 2);
     let replace = pending.mode == ImportMode::Replace;
+    let modes = [
+        (i18n::tr(lang, Key::Merge), !replace),
+        (i18n::tr(lang, Key::Replace), replace),
+    ];
+    let (_, modes_width) = segment_widths(ui, palette, &modes);
+    let modes_left = rows[0].right() - pad - modes_width;
     let picked = segmented(
         ui,
         palette,
         rows[0].right() - pad,
         rows[0].center().y,
         "import-mode",
-        &[("Merge", !replace), ("Replace", replace)],
+        &modes,
         !importing,
     );
     if let (Some(index), Some(pending)) = (picked, state.transfer.pending.as_mut()) {
@@ -5675,51 +6253,53 @@ fn draw_import_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, pa
         };
     }
     let (mode_text, mode_ink) = if replace {
-        ("Replace what is saved", palette.danger)
+        (Key::ReplaceWhatIsSaved, palette.danger)
     } else {
-        ("Add to what is saved", palette.ink_primary)
+        (Key::AddToWhatIsSaved, palette.ink_primary)
     };
-    row_label(ui, rows[0], mode_text, mode_ink);
+    row_label(ui, rows[0], i18n::tr(lang, mode_text), mode_ink, modes_left);
 
+    let also_settings = i18n::tr(lang, Key::AlsoImportSettings);
     if summary.has_settings {
         let on = pending.import_settings;
-        if setting_switch(
-            ui,
-            palette,
-            rows[1],
-            "import-settings",
-            "Also import settings",
-            on,
-        ) && !importing
+        if setting_switch(ui, palette, rows[1], "import-settings", also_settings, on) && !importing
         {
             if let Some(pending) = state.transfer.pending.as_mut() {
                 pending.import_settings = !on;
             }
         }
     } else {
-        row_label(ui, rows[1], "Also import settings", palette.ink_disabled);
         let note = line(
             ui,
-            "Not in this file",
+            i18n::tr(lang, Key::NotInThisFile),
             metrics::TYPE_LABEL,
             palette.ink_disabled,
             120.0,
         );
-        draw_right(
+        let note = draw_right(
             ui.painter(),
             note,
             rows[1].right() - pad,
             rows[1].center().y,
         );
+        row_label(
+            ui,
+            rows[1],
+            also_settings,
+            palette.ink_disabled,
+            note.left(),
+        );
     }
 
-    let mut explanation = if replace {
-        "Every saved level and output choice not in the file is removed. Export first to keep a copy."
-            .to_owned()
-    } else {
-        "The file's levels replace the same app on the same device; other saved levels stay."
-            .to_owned()
-    };
+    let mut explanation = i18n::tr(
+        lang,
+        if replace {
+            Key::ReplaceExplanation
+        } else {
+            Key::MergeExplanation
+        },
+    )
+    .to_owned();
     // Output choices move applications that are playing, so they are named
     // even when no level changes.
     let routes = if replace {
@@ -5727,11 +6307,11 @@ fn draw_import_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, pa
     } else {
         summary.changed_routes
     };
+    // A second sentence of its own, after the first.
     if routes > 0 {
-        explanation.push_str(&format!(
-            " {} will play on another output.",
-            transfer::count(routes, "app", "apps")
-        ));
+        let moved = (Key::AppsMoveOutputOne, Key::AppsMoveOutputMany);
+        explanation.push(' ');
+        explanation.push_str(&i18n::count(lang, moved, routes));
     }
     let text = paragraph(
         ui,
@@ -5748,13 +6328,18 @@ fn draw_import_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, pa
 
     // Confirm or cancel, at the foot of the panel.
     let y = panel.bottom() - metrics::FOOTER / 2.0 - 6.0;
-    let label = if importing { "Importing…" } else { "Import" };
+    let import = i18n::tr(lang, Key::Import);
+    let label = if importing {
+        i18n::tr(lang, Key::Importing)
+    } else {
+        import
+    };
     let confirm = action_button(
         ui,
         palette,
         (right, y),
         "import-confirm",
-        (label, "Import"),
+        (label, import),
         Tone::Accent,
         !importing,
     );
@@ -5763,7 +6348,10 @@ fn draw_import_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, pa
         palette,
         (confirm.rect.left() - 6.0, y),
         "import-cancel",
-        ("Cancel", "Cancel the import"),
+        (
+            i18n::tr(lang, Key::Cancel),
+            i18n::tr(lang, Key::CancelImport),
+        ),
         Tone::Quiet,
         !importing,
     );
@@ -5807,7 +6395,7 @@ fn read_recorded_hotkey(ui: &Ui, state: &mut OverlayState) {
             if let Some(action) = state.recording.clone() {
                 state.notice = Some(Notice {
                     action,
-                    text: KEY_NOT_SUPPORTED.to_owned(),
+                    text: NoticeText::Fixed(Key::ShortcutKeyNotSupported),
                 });
             }
             continue;
@@ -5836,6 +6424,19 @@ fn surrender_keyboard_focus(ui: &Ui) {
 mod tests {
     use super::*;
     use crate::hotkey::FakeRegistrar;
+
+    /// `key` in English, the language every test state is drawn in.
+    fn en(key: Key) -> &'static str {
+        i18n::tr(Lang::En, key)
+    }
+
+    /// The transfer status as the panel shows it, in English.
+    fn shown_status(s: &OverlayState) -> Option<transfer::Status<String>> {
+        s.transfer
+            .status
+            .as_ref()
+            .map(|status| status.text(Lang::En))
+    }
     use crate::test_support::all_roles;
     use crossbeam_channel::unbounded;
     use resonance_core::messages::ShortcutSet;
@@ -6099,11 +6700,11 @@ mod tests {
 
     #[test]
     fn process_keys_read_as_application_names() {
-        assert_eq!(display_name("spotify.exe"), "Spotify");
-        assert_eq!(display_name("Discord.EXE"), "Discord");
-        assert_eq!(display_name("pid:14872"), "Process 14872");
-        assert_eq!(display_name("obs64"), "Obs64");
-        assert_eq!(display_name("çay.exe"), "Çay");
+        assert_eq!(display_name(Lang::En, "spotify.exe"), "Spotify");
+        assert_eq!(display_name(Lang::En, "Discord.EXE"), "Discord");
+        assert_eq!(display_name(Lang::En, "pid:14872"), "Process 14872");
+        assert_eq!(display_name(Lang::En, "obs64"), "Obs64");
+        assert_eq!(display_name(Lang::En, "çay.exe"), "Çay");
         assert_eq!(initial("Spotify"), "S");
         assert_eq!(initial(""), "?");
     }
@@ -6152,12 +6753,15 @@ mod tests {
     #[test]
     fn the_footer_counts_saved_applications() {
         assert_eq!(
-            footer_summary(4, 2, 3, "Speakers"),
+            footer_summary(Lang::En, (4, 2, 3), "Speakers"),
             "2 of 4 saved on Speakers"
         );
-        assert_eq!(footer_summary(0, 0, 2, "Headset"), "2 saved on Headset");
         assert_eq!(
-            footer_summary(0, 0, 0, "Headset"),
+            footer_summary(Lang::En, (0, 0, 2), "Headset"),
+            "2 saved on Headset"
+        );
+        assert_eq!(
+            footer_summary(Lang::En, (0, 0, 0), "Headset"),
             "Nothing saved on Headset"
         );
     }
@@ -6210,7 +6814,7 @@ mod tests {
         assert!(s.is_recording(&ShortcutAction::OpenPanel));
         assert_eq!(
             s.notice_for(&ShortcutAction::OpenPanel),
-            Some(MODIFIER_REQUIRED)
+            Some(en(Key::ShortcutModifierRequired).to_owned())
         );
         assert!(rx.try_recv().is_err(), "nothing may be saved");
     }
@@ -6223,7 +6827,7 @@ mod tests {
 
         assert_eq!(
             s.notice_for(&ShortcutAction::OpenPanel),
-            Some(SHORTCUT_UNAVAILABLE)
+            Some(en(Key::ShortcutInUseByApp).to_owned())
         );
     }
 
@@ -6238,11 +6842,11 @@ mod tests {
 
         s.notice = Some(Notice {
             action: ShortcutAction::OpenPanel,
-            text: KEY_NOT_SUPPORTED.to_owned(),
+            text: NoticeText::Fixed(Key::ShortcutKeyNotSupported),
         });
         assert_eq!(
             s.notice_for(&ShortcutAction::OpenPanel),
-            Some(KEY_NOT_SUPPORTED)
+            Some(en(Key::ShortcutKeyNotSupported).to_owned())
         );
         assert_eq!(s.notice_for(&ShortcutAction::CycleDevice), None);
     }
@@ -6283,12 +6887,12 @@ mod tests {
         s.store_recorded(combo(0x31));
         assert_eq!(
             s.notice_for(&ShortcutAction::CycleDevice),
-            Some("Already used for Speakers.")
+            Some("Already used for Speakers.".to_owned())
         );
         s.store_recorded(HotkeyConfig::default());
         assert_eq!(
             s.notice_for(&ShortcutAction::CycleDevice),
-            Some("Already used for the panel.")
+            Some("Already used for the panel.".to_owned())
         );
         assert!(
             s.is_recording(&ShortcutAction::CycleDevice),
@@ -6309,7 +6913,7 @@ mod tests {
         assert!(s.is_recording(&ShortcutAction::OpenPanel));
         assert_eq!(
             s.notice_for(&ShortcutAction::OpenPanel),
-            Some(SHORTCUT_UNAVAILABLE)
+            Some(en(Key::ShortcutInUseByApp).to_owned())
         );
         assert_eq!(s.hotkey.config(), HotkeyConfig::default());
         assert!(rx.try_recv().is_err());
@@ -6939,7 +7543,7 @@ mod tests {
         assert!(s.is_recording(&to("b")));
         assert!(drawn_texts(&mut ui, &mut s)
             .iter()
-            .any(|t| t == RECORDING_PROMPT));
+            .any(|t| t == en(Key::RecordingPrompt)));
 
         ui.chord(&mut s, egui::Key::Num2, CTRL_SHIFT);
 
@@ -7034,7 +7638,7 @@ mod tests {
         ui.frame(&mut s, Vec::new());
         assert!(drawn_texts(&mut ui, &mut s)
             .iter()
-            .any(|t| t == SHORTCUT_UNAVAILABLE));
+            .any(|t| t == en(Key::ShortcutInUseByApp)));
     }
 
     #[test]
@@ -7496,7 +8100,7 @@ mod tests {
         ui.frame(&mut s, Vec::new());
         let texts = drawn_texts(&mut ui, &mut s);
         assert!(
-            texts.contains(&MICROPHONE_NOTE_HEADING.to_owned()),
+            texts.contains(&en(Key::MicNoteHeading).to_owned()),
             "{texts:?}"
         );
         assert!(
@@ -7682,7 +8286,7 @@ mod tests {
         ui.frame(&mut s, Vec::new());
 
         let texts = drawn_texts(&mut ui, &mut s);
-        assert!(texts.iter().any(|text| text == ROUTING_UNAVAILABLE));
+        assert!(texts.iter().any(|text| text == en(Key::RoutingUnavailable)));
         assert!(
             !texts.iter().any(|text| text.starts_with("on ")),
             "no route shown"
@@ -7811,7 +8415,7 @@ mod tests {
         let mut ui = Headless::new();
         ui.frame(&mut s, Vec::new());
         let texts = drawn_texts(&mut ui, &mut s);
-        assert!(texts.iter().any(|text| text == ROUTING_UNKNOWN));
+        assert!(texts.iter().any(|text| text == en(Key::RoutingUnknown)));
         assert!(!texts.iter().any(|text| text == "Default"));
     }
 
@@ -7979,7 +8583,7 @@ mod tests {
         assert_eq!(fake.registered(), vec![HotkeyConfig::default()]);
         assert_eq!(
             s.notice_for(&ShortcutAction::CycleDevice),
-            Some(NOTHING_RECEIVED)
+            Some(en(Key::ShortcutNothingReceived).to_owned())
         );
     }
 
@@ -7997,7 +8601,7 @@ mod tests {
         assert!(s.recording.is_none());
         assert_eq!(
             s.notice_for(&ShortcutAction::CycleDevice),
-            Some("Already used for the panel.")
+            Some("Already used for the panel.".to_owned())
         );
     }
 
@@ -8030,25 +8634,25 @@ mod tests {
         assert!(s.recording.is_none());
         assert_eq!(
             s.notice_for(&ShortcutAction::CycleDevice),
-            Some(SHORTCUTS_UNREACHABLE)
+            Some(en(Key::ShortcutUpdateFailed).to_owned())
         );
     }
 
     #[test]
     fn a_disconnected_device_keeps_its_hardware_name() {
         assert_eq!(
-            device_detail("Speakers (USB Dock)", false).as_deref(),
+            device_detail(Lang::En, "Speakers (USB Dock)", false).as_deref(),
             Some("USB Dock · Not connected")
         );
         assert_eq!(
-            device_detail("Speakers (Realtek)", true).as_deref(),
+            device_detail(Lang::En, "Speakers (Realtek)", true).as_deref(),
             Some("Realtek")
         );
         assert_eq!(
-            device_detail("Dock", false).as_deref(),
+            device_detail(Lang::En, "Dock", false).as_deref(),
             Some("Not connected")
         );
-        assert_eq!(device_detail("Dock", true), None);
+        assert_eq!(device_detail(Lang::En, "Dock", true), None);
     }
 
     /// An active device whose flow could not be read may be a microphone:
@@ -8216,7 +8820,7 @@ mod tests {
             "{\"format\":\"resonance-profiles\"}"
         );
         assert_eq!(
-            s.transfer.status,
+            shown_status(&s),
             Some(transfer::Status::Done("Saved to backup.json.".to_owned()))
         );
         let suggested = dialogs.suggested.lock().unwrap().clone();
@@ -8255,7 +8859,7 @@ mod tests {
 
         assert!(rx.try_iter().next().is_none());
         assert_eq!(
-            s.transfer.status,
+            shown_status(&s),
             Some(transfer::Status::Failed(
                 "Could not open the Save dialog.".to_owned()
             ))
@@ -8334,6 +8938,7 @@ mod tests {
             theme_mode: ThemeMode::Light,
             theme_id: ThemeId::Forest,
             accent_override: Some(AccentId::Gold),
+            language: Language::System,
         };
         match next_command(&rx) {
             UiCommand::ImportProfiles {
@@ -8356,9 +8961,9 @@ mod tests {
         settle(&mut ui, &mut s, |s| s.view == View::Profiles);
 
         assert_eq!(
-            s.transfer.status,
+            shown_status(&s),
             Some(transfer::Status::Done(
-                "Imported 5 entries (3 new, 2 replaced) and settings.".to_owned()
+                "Imported 5 entries (3 new) and settings.".to_owned()
             ))
         );
         // The settings themselves are applied from the snapshot, outside
@@ -8387,9 +8992,9 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(&store).unwrap(), "the live store");
         assert_eq!(
-            s.transfer.status,
+            shown_status(&s),
             Some(transfer::Status::Failed(
-                "profiles.json is Resonance's own profile file. Choose another name.".to_owned()
+                "Resonance uses that file. Choose another name.".to_owned()
             ))
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -8414,7 +9019,7 @@ mod tests {
 
         assert!(!path.exists());
         assert_eq!(
-            s.transfer.status,
+            shown_status(&s),
             Some(transfer::Status::Failed(
                 "Too many saved levels to fit in one file.".to_owned()
             ))
@@ -8477,9 +9082,9 @@ mod tests {
         }
         settle(&mut ui, &mut s, |s| s.transfer.busy.is_none());
         assert_eq!(
-            s.transfer.status,
+            shown_status(&s),
             Some(transfer::Status::Failed(
-                "The import could not be saved. Resonance keeps trying.".to_owned()
+                "Import not saved yet; Resonance keeps trying.".to_owned()
             ))
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -8553,7 +9158,7 @@ mod tests {
         assert_eq!(s.view, View::Profiles, "nothing to preview");
         let text = "This file needs a newer Resonance (format 3).";
         assert_eq!(
-            s.transfer.status,
+            shown_status(&s),
             Some(transfer::Status::Failed(text.to_owned()))
         );
         assert!(drawn_texts(&mut ui, &mut s).iter().any(|t| t == text));
@@ -8569,7 +9174,7 @@ mod tests {
                 "This file is too large to be a profile file.",
             ),
         ] {
-            assert_eq!(transfer::problem_text(problem), text);
+            assert_eq!(transfer::problem_text(Lang::En, problem), text);
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -8591,7 +9196,7 @@ mod tests {
         activate(&mut ui, &mut s, "Import profiles");
         settle(&mut ui, &mut s, |s| s.transfer.busy.is_none());
         assert_eq!(
-            s.transfer.status,
+            shown_status(&s),
             Some(transfer::Status::Failed(
                 "Could not read missing.json.".to_owned()
             ))
@@ -8599,7 +9204,7 @@ mod tests {
         activate(&mut ui, &mut s, "Import profiles");
         settle(&mut ui, &mut s, |s| s.transfer.busy.is_none());
         assert_eq!(
-            s.transfer.status,
+            shown_status(&s),
             Some(transfer::Status::Failed(
                 "huge.json is too large to be a profile file.".to_owned()
             ))
@@ -8774,15 +9379,15 @@ mod tests {
             shot(&mut s, "settings");
 
             s.view = View::Profiles;
-            s.transfer.status = Some(transfer::Status::Done(
-                "Saved to resonance-profiles-2026-12-07.json.".to_owned(),
-            ));
+            s.transfer.status = Some(transfer::Status::Done(transfer::Message::SavedTo(
+                "resonance-profiles-2026-12-07.json".to_owned(),
+            )));
             shot(&mut s, "profiles");
 
             s.cleanup_confirm = Some(30);
-            s.transfer.status = Some(transfer::Status::Failed(
-                "This is not a Resonance profile file.".to_owned(),
-            ));
+            s.transfer.status = Some(transfer::Status::Failed(transfer::Message::Problem(
+                ImportProblem::WrongFormat,
+            )));
             shot(&mut s, "profiles-confirm");
             s.cleanup_confirm = None;
             s.transfer.status = None;
@@ -9161,7 +9766,8 @@ mod tests {
             (PriorityStatus::Paused, "Paused:"),
         ] {
             view.status = status;
-            let text = priority_status_text(&view, DataFlow::Render, Some(&Arc::from("b")));
+            let text =
+                priority_status_text(Lang::En, &view, DataFlow::Render, Some(&Arc::from("b")));
             assert!(text.starts_with(start), "{text}");
             assert!(text.ends_with('.'), "{text}");
         }
@@ -9219,6 +9825,492 @@ mod tests {
             s.priority_flow = DataFlow::Capture;
             shot(&mut s, "priority-inputs-empty");
             s.priority_flow = DataFlow::Render;
+        }
+    }
+
+    // ------------------------------------------------------- languages
+
+    /// The setting that pins `lang`.
+    fn setting_for(lang: Lang) -> Language {
+        match lang {
+            Lang::En => Language::English,
+            Lang::Tr => Language::Turkish,
+            Lang::De => Language::German,
+            Lang::Fr => Language::French,
+            Lang::Es => Language::Spanish,
+        }
+    }
+
+    /// Hardware names and file names that only the fixtures' long device
+    /// names and files carry. A line holding one may be cut short by design:
+    /// it is the user's own data, not the interface's words.
+    const FIXTURE_DATA: &[&str] = &[
+        "Realtek",
+        "WH-1000XM4",
+        "NVIDIA",
+        "Logitech",
+        "USB Audio Device",
+        "resonance-profiles-",
+    ];
+
+    /// Device names standing alone, as a shortcut row names its device: the
+    /// user's data, which a long combination beside it may cut short.
+    const FIXTURE_NAMES: &[&str] = &["Speakers", "Headphones", "LG HDR 4K", "USB Dock"];
+
+    /// Walks every view, and every state of one whose words differ, calling
+    /// `shot` with a name for each. The `key` views are the ones worth
+    /// looking at in every language and theme.
+    fn tour(s: &mut OverlayState, shot: &mut dyn FnMut(&mut OverlayState, &str, bool)) {
+        let now = transfer::unix_now();
+
+        // The apps: playing, a muted app, rules, the list of outputs.
+        let mut playing = rules_snapshot(true);
+        let mut sessions = playing.live_sessions.to_vec();
+        sessions[2].muted = true;
+        sessions[2].state = SessionState::Inactive;
+        playing.live_sessions = sessions.into();
+        s.view = View::Apps;
+        s.set_snapshot(playing.clone());
+        shot(s, "apps", true);
+        s.toggle_rules(RulesRow::Session(Arc::from("s1")));
+        shot(s, "apps-rules", true);
+        s.output_list_open = true;
+        shot(s, "apps-outputs", false);
+        s.output_list_open = false;
+        s.set_snapshot(rules_snapshot(false));
+        s.toggle_rules(RulesRow::Session(Arc::from("s2")));
+        shot(s, "apps-routing-unavailable", false);
+        s.rules_open = None;
+
+        // Saved rows of apps not playing, with when each was last seen.
+        let mut quiet = rules_snapshot(true);
+        quiet.live_sessions = quiet.live_sessions[..1].to_vec().into();
+        let seen = [0, DAY, 6 * DAY, 21 * DAY, 95 * DAY, 400 * DAY];
+        quiet.saved = quiet
+            .saved
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| SavedEntryView {
+                seen_at: Some(now - seen[index % seen.len()]),
+                ..entry.clone()
+            })
+            .collect::<Vec<_>>()
+            .into();
+        s.set_snapshot(quiet.clone());
+        shot(s, "apps-saved", false);
+        for days in [DAY, 21 * DAY, 400 * DAY] {
+            let mut aged = quiet.clone();
+            aged.saved = aged
+                .saved
+                .iter()
+                .map(|entry| SavedEntryView {
+                    seen_at: Some(now - days),
+                    ..entry.clone()
+                })
+                .collect::<Vec<_>>()
+                .into();
+            s.set_snapshot(aged);
+            shot(s, &format!("apps-saved-{}", days / DAY), false);
+        }
+
+        // Nothing playing, with saved levels waiting; a non-default tab.
+        let mut empty = rules_snapshot(true);
+        empty.live_sessions = Arc::from(Vec::new());
+        s.set_snapshot(empty);
+        shot(s, "apps-empty", false);
+        s.select(Arc::from("b"));
+        shot(s, "apps-other-device", false);
+        s.selected_endpoint = None;
+
+        // Profile-only mode.
+        let mut profile_only = playing.clone();
+        profile_only.switching_available = false;
+        s.set_snapshot(profile_only.clone());
+        shot(s, "apps-profile-only", false);
+
+        // The inputs: two apps recording, an idle microphone, none at all.
+        s.set_snapshot(input_snapshot());
+        s.set_flow(DataFlow::Capture);
+        shot(s, "apps-input", true);
+        s.select(Arc::from("m2"));
+        shot(s, "apps-input-idle", false);
+        let mut one = input_snapshot();
+        one.live_sessions = one
+            .live_sessions
+            .iter()
+            .filter(|session| session.instance.as_ref() != "i2")
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        s.selected_input = None;
+        s.set_snapshot(one);
+        shot(s, "apps-input-one", false);
+        s.set_snapshot(rules_snapshot(true));
+        shot(s, "apps-no-inputs", false);
+        s.set_flow(DataFlow::Render);
+        s.set_snapshot(snapshot(Vec::new(), None, Vec::new()));
+        shot(s, "apps-no-outputs", false);
+        s.snapshot = None;
+        shot(s, "apps-starting", false);
+
+        // Settings, with device priority offered and without.
+        s.set_snapshot(priority_snapshot(true));
+        s.view = View::Settings;
+        shot(s, "settings", true);
+        s.set_snapshot(profile_only);
+        shot(s, "settings-profile-only", false);
+
+        // Shortcuts: key caps with named keys, the recorder, every notice.
+        let mut keys = priority_snapshot(true);
+        let mut known = keys.endpoints.to_vec();
+        known.push(EndpointView {
+            id: Arc::from("z"),
+            friendly_name: Arc::from("USB Dock"),
+            state: EndpointState::NotPresent,
+            flow: Some(DataFlow::Render),
+        });
+        keys.known_endpoints = known.into();
+        s.set_snapshot(keys.clone());
+        s.view = View::Shortcuts;
+        s.start_recording(ShortcutAction::CycleDevice);
+        s.store_recorded(HotkeyConfig {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            win: false,
+            key: 0x4E,
+        });
+        s.start_recording(to("b"));
+        s.store_recorded(HotkeyConfig {
+            ctrl: true,
+            alt: false,
+            shift: true,
+            win: false,
+            key: 0x7B,
+        });
+        shot(s, "shortcuts", true);
+        s.start_recording(to("a"));
+        shot(s, "shortcuts-recording", false);
+        for (name, text) in [
+            (
+                "unsupported",
+                NoticeText::Fixed(Key::ShortcutKeyNotSupported),
+            ),
+            ("modifier", NoticeText::Fixed(Key::ShortcutModifierRequired)),
+            ("in-use", NoticeText::Fixed(Key::ShortcutInUseByApp)),
+            ("nothing", NoticeText::Fixed(Key::ShortcutNothingReceived)),
+            ("failed", NoticeText::Fixed(Key::ShortcutUpdateFailed)),
+            (
+                "used-for-panel",
+                NoticeText::UsedFor(ShortcutAction::OpenPanel),
+            ),
+            (
+                "used-for-next",
+                NoticeText::UsedFor(ShortcutAction::CycleDevice),
+            ),
+            ("used-for-device", NoticeText::UsedFor(to("b"))),
+        ] {
+            s.notice = Some(Notice {
+                action: to("a"),
+                text,
+            });
+            shot(s, &format!("shortcuts-{name}"), name == "nothing");
+        }
+        s.cancel_recording();
+        let mut no_switching = keys;
+        no_switching.switching_available = false;
+        s.set_snapshot(no_switching);
+        shot(s, "shortcuts-profile-only", false);
+
+        // Appearance, with the theme's own accent and a named one.
+        s.view = View::Appearance;
+        let accent = s.shared.appearance.accent();
+        s.shared.appearance.set_accent(None);
+        shot(s, "appearance", true);
+        for theme in ThemeId::ALL {
+            s.shared.appearance.set_theme(theme);
+            shot(s, "appearance-theme", false);
+        }
+        s.shared.appearance.set_theme(ThemeId::Violet);
+        for choice in AccentId::ALL {
+            s.shared.appearance.set_accent(Some(choice));
+            shot(s, "appearance-accent", false);
+        }
+        s.shared.appearance.set_accent(accent);
+
+        // Profiles: every report, a cleanup to confirm, no cleanup at all.
+        let mut stored = snapshot(vec![endpoint("a", "Speakers")], Some("a"), vec![]);
+        let mut entries: Vec<u64> = (0..21).map(|i| now - i * 3 * DAY).collect();
+        entries.extend([now - 200 * DAY, now - 240 * DAY, now - 400 * DAY]);
+        stored.stored_entries = entries.into();
+        stored.stored_devices = 3;
+        s.set_snapshot(stored.clone());
+        s.view = View::Profiles;
+        s.transfer.status = Some(transfer::Status::Done(transfer::Message::SavedTo(
+            "backup.json".to_owned(),
+        )));
+        shot(s, "profiles", true);
+        for (index, message) in [
+            transfer::Message::Imported {
+                entries: 1,
+                new: 1,
+                settings: false,
+            },
+            transfer::Message::Imported {
+                entries: 12,
+                new: 3,
+                settings: true,
+            },
+            transfer::Message::SaveDialogFailed,
+            transfer::Message::OpenDialogFailed,
+            transfer::Message::NothingToExport,
+            transfer::Message::TooManyToExport,
+            transfer::Message::ProtectedFile,
+            transfer::Message::CouldNotSave("backup.json".to_owned()),
+            transfer::Message::CouldNotRead("backup.json".to_owned()),
+            transfer::Message::FileTooLarge("backup.json".to_owned()),
+            transfer::Message::CouldNotStart,
+            transfer::Message::NoAnswer,
+            transfer::Message::Problem(ImportProblem::NotJson),
+            transfer::Message::Problem(ImportProblem::WrongFormat),
+            transfer::Message::Problem(ImportProblem::UnsupportedVersion(4)),
+            transfer::Message::Problem(ImportProblem::UnsupportedVersion(u32::MAX)),
+            transfer::Message::Problem(ImportProblem::Empty),
+            transfer::Message::Problem(ImportProblem::TooLarge),
+            transfer::Message::Problem(ImportProblem::NotSaved),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.transfer.status = Some(transfer::Status::Failed(message));
+            shot(s, &format!("profiles-status-{index}"), false);
+        }
+        s.transfer.status = None;
+        s.cleanup_confirm = Some(30);
+        shot(s, "profiles-confirm", true);
+        s.cleanup_confirm = Some(7);
+        shot(s, "profiles-confirm-many", false);
+        s.cleanup_confirm = None;
+        for days in [0, 7, 365] {
+            s.prune_days_sent = Some(days);
+            shot(s, &format!("profiles-cleanup-{days}"), false);
+        }
+        s.prune_days_sent = None;
+        let mut single = stored.clone();
+        single.stored_entries = Arc::from(vec![now - 400 * DAY]);
+        single.stored_devices = 1;
+        s.set_snapshot(single);
+        shot(s, "profiles-one", false);
+        let mut nothing = stored;
+        nothing.stored_entries = Arc::from(Vec::new());
+        nothing.stored_devices = 0;
+        s.set_snapshot(nothing);
+        shot(s, "profiles-none", false);
+
+        // An import's preview: merge, replace with settings, no settings.
+        s.transfer.pending = Some(transfer::PendingImport::for_preview(
+            "backup.json",
+            ImportSummary {
+                endpoints: 3,
+                entries: 24,
+                new_entries: 18,
+                replaced_entries: 6,
+                has_settings: true,
+                changed_routes: 1,
+                replace_routes: 3,
+            },
+        ));
+        s.view = View::ImportPreview;
+        shot(s, "import-merge", false);
+        if let Some(pending) = s.transfer.pending.as_mut() {
+            pending.mode = ImportMode::Replace;
+            pending.import_settings = true;
+        }
+        shot(s, "import-replace", true);
+        if let Some(pending) = s.transfer.pending.as_mut() {
+            pending.summary = ImportSummary {
+                endpoints: 1,
+                entries: 1,
+                new_entries: 0,
+                replaced_entries: 1,
+                has_settings: false,
+                changed_routes: 0,
+                replace_routes: 0,
+            };
+            pending.mode = ImportMode::Merge;
+        }
+        shot(s, "import-no-settings", false);
+        s.transfer.busy = Some(Busy::Importing);
+        shot(s, "import-busy", false);
+        s.transfer.busy = None;
+        s.transfer.pending = None;
+
+        // Device priority: every status of the outputs, the inputs, and
+        // no switching at all.
+        s.view = View::Priority;
+        s.set_snapshot(priority_snapshot(true));
+        shot(s, "priority", true);
+        for (name, status) in [
+            ("off", PriorityStatus::Off),
+            ("empty", PriorityStatus::Empty),
+            ("none", PriorityStatus::NoneConnected),
+            ("switching", PriorityStatus::Following(Arc::from("a"))),
+            ("manual", PriorityStatus::Manual(Arc::from("a"))),
+            ("manual-gone", PriorityStatus::Manual(Arc::from("zz"))),
+            ("paused", PriorityStatus::Paused),
+        ] {
+            let mut snap = priority_snapshot(name != "off");
+            let mut priority = (*snap.priority).clone();
+            priority.outputs.status = status;
+            snap.priority = Arc::new(priority);
+            s.set_snapshot(snap);
+            shot(s, &format!("priority-{name}"), name == "manual");
+        }
+        let mut one = priority_snapshot(true);
+        let mut priority = (*one.priority).clone();
+        priority.outputs.devices.truncate(1);
+        priority.outputs.others.clear();
+        one.priority = Arc::new(priority);
+        s.set_snapshot(one);
+        shot(s, "priority-one", false);
+        s.set_snapshot(priority_snapshot(true));
+        s.priority_flow = DataFlow::Capture;
+        shot(s, "priority-inputs", false);
+        s.priority_flow = DataFlow::Render;
+        let mut unavailable = priority_snapshot(true);
+        unavailable.switching_available = false;
+        s.set_snapshot(unavailable);
+        shot(s, "priority-unavailable", false);
+
+        // The language view.
+        s.view = View::Language;
+        shot(s, "language", true);
+        s.view = View::Apps;
+    }
+
+    /// Every view, in every state whose words differ, keeps each line of the
+    /// interface's own words whole in every language: nothing is cut short
+    /// with an ellipsis. Drawn with the embedded face, which runs wider than
+    /// the system's, so what fits here fits on screen.
+    #[test]
+    fn every_view_fits_in_every_language() {
+        let mut cut = Vec::new();
+        for lang in Lang::ALL {
+            let (mut s, _rx) = state_with_channel();
+            s.shared.set_language(setting_for(lang));
+            let mut ui = Headless::new();
+            tour(&mut s, &mut |s, name, _| {
+                ui.frame(s, Vec::new());
+                CUT_SHORT.with(|cut| cut.borrow_mut().clear());
+                ui.frame(s, Vec::new());
+                let found = CUT_SHORT.with(|cut| std::mem::take(&mut *cut.borrow_mut()));
+                cut.extend(
+                    found
+                        .into_iter()
+                        .filter(|text| !FIXTURE_DATA.iter().any(|data| text.contains(data)))
+                        .filter(|text| !FIXTURE_NAMES.contains(&text.as_str()))
+                        .map(|text| format!("{lang:?} {name}: {text}")),
+                );
+            });
+        }
+        cut.sort();
+        cut.dedup();
+        assert!(cut.is_empty(), "cut short:\n{}", cut.join("\n"));
+    }
+
+    /// Picking a language applies it at once — this frame's words and
+    /// every other part of the interface — and asks the backend to keep it.
+    #[test]
+    fn a_language_picked_in_the_panel_applies_at_once() {
+        let (mut s, rx) = state_with_channel();
+        s.set_snapshot(rules_snapshot(true));
+        s.view = View::Settings;
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+
+        activate(&mut ui, &mut s, "Language, English");
+        assert_eq!(s.view, View::Language);
+        activate(&mut ui, &mut s, "Türkçe");
+
+        assert_eq!(s.shared.language(), Language::Turkish);
+        assert_eq!(s.lang(), Lang::Tr);
+        assert!(
+            rx.try_iter()
+                .any(|command| matches!(command, UiCommand::SetLanguage(Language::Turkish))),
+            "the choice is stored"
+        );
+        let texts = drawn_texts(&mut ui, &mut s);
+        assert!(texts.iter().any(|t| t == "Dil"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Windows ile aynı"), "{texts:?}");
+
+        // Escape lands back on the row, which now reads in Turkish.
+        ui.press(&mut s, egui::Key::Escape);
+        assert_eq!(s.view, View::Settings);
+        let texts = drawn_texts(&mut ui, &mut s);
+        assert!(texts.iter().any(|t| t == "Kısayollar"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Türkçe"), "{texts:?}");
+
+        // Back to following Windows, which the tests take as English.
+        s.view = View::Language;
+        ui.frame(&mut s, Vec::new());
+        activate(&mut ui, &mut s, "Windows ile aynı");
+        assert_eq!(s.shared.language(), Language::System);
+        assert_eq!(s.lang(), Lang::En);
+        assert!(rx
+            .try_iter()
+            .any(|command| matches!(command, UiCommand::SetLanguage(Language::System))));
+        ui.frame(&mut s, Vec::new());
+        assert!(drawn_texts(&mut ui, &mut s).iter().any(|t| t == "Language"));
+    }
+
+    /// A report already on screen is reworded when the language changes,
+    /// rather than staying in the one it was made in.
+    #[test]
+    fn a_report_follows_a_language_change() {
+        let (mut s, _rx, _dialogs) = profiles_state(vec![]);
+        s.transfer.status = Some(transfer::Status::Done(transfer::Message::SavedTo(
+            "backup.json".to_owned(),
+        )));
+        let mut ui = Headless::new();
+        assert!(drawn_texts(&mut ui, &mut s)
+            .iter()
+            .any(|t| t == "Saved to backup.json."));
+        s.set_language(Language::German);
+        assert!(drawn_texts(&mut ui, &mut s)
+            .iter()
+            .any(|t| t == "In backup.json gespeichert."));
+    }
+
+    /// Draws the key views in every language, light and dark, for a person
+    /// to look at; with `RESONANCE_PREVIEW_ALL` set, every state the fit
+    /// test walks. Off by default; run with
+    /// `RESONANCE_PREVIEW_DIR=<dir> cargo test -p resonance-ui language_previews -- --ignored`.
+    #[test]
+    #[ignore = "writes preview images; run by hand"]
+    fn language_previews() {
+        let Some(dir) = std::env::var_os("RESONANCE_PREVIEW_DIR") else {
+            return;
+        };
+        let all = std::env::var_os("RESONANCE_PREVIEW_ALL").is_some();
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("preview directory");
+        let backdrop = Color32::from_rgb(0x5A, 0x6B, 0x7C);
+
+        for lang in Lang::ALL {
+            for (variant, mode) in [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)] {
+                let (mut s, _rx) = state_with_channel();
+                s.shared.set_language(setting_for(lang));
+                s.shared.appearance.set_mode(mode);
+                let mut preview = Preview::new(&s);
+                let code = format!("{lang:?}").to_lowercase();
+                let mut seen = std::collections::HashSet::new();
+                tour(&mut s, &mut |s, name, key| {
+                    if (key || all) && seen.insert(name.to_owned()) {
+                        let file = format!("{code}-{name}-{variant}.bmp");
+                        preview.write(s, backdrop, &dir.join(file));
+                    }
+                });
+            }
         }
     }
 }
