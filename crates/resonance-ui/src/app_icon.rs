@@ -118,6 +118,12 @@ fn sized_key(key: &str, size: u32) -> String {
     format!("{size}:{key}")
 }
 
+/// The edge length in physical pixels an icon drawn `points` wide is
+/// extracted at.
+pub(crate) fn pixel_size(points: f32, pixels_per_point: f32) -> u32 {
+    (points * pixels_per_point).round().clamp(16.0, 256.0) as u32
+}
+
 /// One audio session the loader is asked about: its process id, used for the
 /// lookup, and its session instance id, which is what identifies it. A pid
 /// that Windows hands to another program comes with a new session, so it is
@@ -328,6 +334,16 @@ impl IconLoader {
         }
     }
 
+    /// Starts the cache over when icons are wanted at a new pixel size.
+    fn resize(&mut self, size: u32) {
+        if size != self.size {
+            self.size = size;
+            self.sessions.clear();
+            self.textures.clear();
+            crate::app::lock(&self.known).clear();
+        }
+    }
+
     /// The icon for a session's process, asking for it if it has not been
     /// asked for yet. `None` means "draw the initial tile", either for now or
     /// for good.
@@ -343,13 +359,8 @@ impl IconLoader {
             return None;
         }
 
-        let size = (points * pixels_per_point).round().clamp(16.0, 256.0) as u32;
-        if size != self.size {
-            self.size = size;
-            self.sessions.clear();
-            self.textures.clear();
-            crate::app::lock(&self.known).clear();
-        }
+        let size = pixel_size(points, pixels_per_point);
+        self.resize(size);
 
         let session = (pid, instance.clone());
         match self.sessions.get(&session) {
