@@ -119,7 +119,7 @@ flowchart LR
 | **Toast** | STA (its own Win32 message loop, started the first time a toast is shown) | one hidden layered window, `WS_EX_LAYERED \| WS_EX_NOACTIVATE \| WS_EX_TRANSPARENT \| WS_EX_TOOLWINDOW \| WS_EX_TOPMOST` | the toast to show (a thread message), its hold and fade timers | nothing |
 | **Corner widget** | STA (its own Win32 message loop) | one layered window, `WS_EX_LAYERED \| WS_EX_TOPMOST \| WS_EX_TOOLWINDOW`: a badge at rest, a device list on hover | clicks, `WM_SETTINGCHANGE` | `ToggleOverlay` on a click on the badge or "Open panel"; `UiCommand::SwitchEndpoint` / `SetWidgetPosition` directly; `HideWidget` from its right-click "Hide icon" |
 | **Icon worker** | STA (started the first time the overlay asks for an icon, then idle in its queue) | nothing but the shell objects of the extraction in progress | process ids | RGBA pixels of application icons, back to the overlay |
-| **Update check** | none (one short-lived thread per check, only while it runs; the automatic one first waits 20 s) | the WinHTTP session, connection and request of the check in progress | — | `UiCommand::UpdateChecked` / `UpdateFound`; what it found, back to the overlay through `SharedSettings`; a toast, once per release |
+| **Update check** | none (one short-lived thread per "Check now", only while it runs; the automatic check's thread sleeps 20 s, then looks every hour for as long as the process lives) | the WinHTTP session, connection and request of the check in progress | — | `UiCommand::UpdateChecked` / `UpdateFound`; what it found, back to the overlay through `SharedSettings`; a toast, once per release |
 | **Release page opener** | STA (one short-lived thread per click on "Open release page") | nothing but the `ShellExecuteW` call | the page's URL | nothing |
 | **Profile file worker** | STA (one short-lived thread per export or import, only while it runs) | the Save or Open dialog, owned by the overlay's window; the file being written or read | the backend's reply (`ExportProfiles`, `PreviewImport`) | `UiCommand::ExportProfiles` / `PreviewImport`; the outcome, back to the overlay |
 
@@ -849,18 +849,24 @@ before shutdown, so an import queued behind an earlier save is never lost.
 Opt-in and off by default (`Settings.check_for_updates`, read leniently:
 an older document reads as off). See ADR-0009 for the reasoning.
 
-- **What is sent, exactly.** One HTTPS request,
+- **What is sent, exactly.** To GitHub, one HTTPS request,
   `GET https://api.github.com/repos/ayberkaarda/ResonancePI/releases/latest`,
   with `User-Agent: Resonance/<version>`, `Accept: application/vnd.github+json`
-  and `X-GitHub-Api-Version: 2022-11-28`. Cookies and every kind of
-  authentication are turned off on the request, so no cookie, credential
-  or identifier is sent; no setting, device or application name is either.
-  GitHub sees the address the request comes from, as with any connection.
-- **When.** 20 s after startup, when the switch is on and the last answer
-  is a day old or more (`update::is_due`, a pure function); and whenever
-  the user presses "Check now" in Settings, switch on or off. A request
-  that never reached GitHub does not count, so the next start tries again.
-  One check runs at a time.
+  and `X-GitHub-Api-Version: 2022-11-28`. Cookies, every kind of
+  authentication and redirects are turned off on the request, so no
+  cookie, credential or identifier is sent and no second request follows a
+  3xx; no setting, device or application name is sent either. GitHub sees
+  the address the request comes from, as with any connection. The system's
+  proxy settings apply: with "Automatically detect settings" on, Windows
+  may first look for a proxy (WPAD) and fetch its PAC file, and a proxy in
+  use sees a `CONNECT` to `api.github.com:443` with the same `User-Agent`.
+- **When.** When the switch is on and the last answer is 20 hours old or
+  more (`update::is_due`, a pure function): the automatic check looks 20 s
+  after startup and then every hour, sleeping in between, so it runs about
+  daily whether Resonance is restarted every morning or kept running for
+  days. And whenever the user presses "Check now" in Settings, switch on
+  or off. A request that never reached GitHub does not count, so the next
+  look tries again. One check runs at a time.
 - **Where.** `resonance-ui/src/update.rs`: WinHTTP through the `windows`
   crate (TLS, certificates and proxy settings from Windows; 5 s to resolve,
   connect and send, 10 s to receive; at most 1 MiB read), on a thread of
@@ -873,7 +879,8 @@ an older document reads as off). See ADR-0009 for the reasoning.
   version; could not reach GitHub, rate limited, or an unexpected answer)
   beside "Check now", and, when a newer release exists, "Open release
   page", which opens its page on github.com with `ShellExecuteW` (only a
-  page of this project's releases) and closes the panel. A dot on the
+  clean path under this project's releases) and closes the panel. A check
+  that fails keeps a release already found on show. A dot on the
   settings gear hints at it from the apps view, and the automatic check
   announces each newer release once with a toast. Nothing is ever
   downloaded or installed.
