@@ -102,6 +102,9 @@ pub(crate) struct ResonanceApp {
     icons: IconLoader,
     /// The variant and palette the egui style was last built for.
     applied_theme: Option<(Variant, Palette)>,
+    /// A close was asked for while a file dialog owned by this window was
+    /// open; it happens once the dialog has closed (see `file_dialog`).
+    close_waiting: bool,
 }
 
 impl ResonanceApp {
@@ -124,6 +127,7 @@ impl ResonanceApp {
             icons,
             applied_theme: None,
             applied_revision: None,
+            close_waiting: false,
         }
     }
 
@@ -161,8 +165,20 @@ impl ResonanceApp {
         lock(&self.state)
     }
 
-    fn close(ctx: &egui::Context) {
-        ctx.send_viewport_cmd(ViewportCommand::Close);
+    /// Closes the window, or, while a file dialog it owns is open, keeps it
+    /// until that dialog has closed: the dialog holds the window's handle,
+    /// and a handle freed under it could be given to another window. The
+    /// dialog's worker asks for a repaint when it finishes, and the close is
+    /// tried again then.
+    fn close(&mut self, ctx: &egui::Context) {
+        if self.state().release_owner_window() {
+            self.close_waiting = false;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        } else {
+            self.close_waiting = true;
+            // Turns down a close Windows asked for this frame.
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
     }
 
     fn quit(&mut self, ctx: &egui::Context) {
@@ -170,7 +186,7 @@ impl ResonanceApp {
             tracing::warn!("the backend had already stopped when quit was requested");
         }
         self.exit_flags.quit.store(true, Ordering::Relaxed);
-        Self::close(ctx);
+        self.close(ctx);
     }
 
     fn apply_pending_snapshot(&mut self) {
@@ -185,7 +201,7 @@ impl ResonanceApp {
         while let Ok(signal) = self.signal_rx.try_recv() {
             match signal {
                 // The overlay is already open, so toggling means dismiss it.
-                UiSignal::ToggleOverlay => Self::close(ctx),
+                UiSignal::ToggleOverlay => self.close(ctx),
                 // Already open: bring it forward rather than closing it.
                 UiSignal::OpenOverlay => ctx.send_viewport_cmd(ViewportCommand::Focus),
                 // The corner widget's window belongs to the loop outside this
@@ -246,8 +262,8 @@ impl eframe::App for ResonanceApp {
             self.exit_flags.restart.store(true, Ordering::Relaxed);
         }
 
-        if close_requested || restart_requested {
-            Self::close(ui.ctx());
+        if close_requested || restart_requested || self.close_waiting {
+            self.close(ui.ctx());
         }
     }
 
