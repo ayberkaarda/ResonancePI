@@ -5945,7 +5945,9 @@ fn draw_profiles_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, 
 }
 
 /// Height of the line that says what the last export or import did.
-const STATUS_LINE: f32 = 22.0;
+/// Room for two lines: a report naming a file or several counts can run
+/// past one, and the cleanup below never moves whichever it is.
+const STATUS_LINE: f32 = 36.0;
 
 /// A row's text at its left, in `ink`, cut short of `right`, where the row's
 /// control begins.
@@ -5971,21 +5973,24 @@ fn draw_transfer_status(
         transfer::Status::Done(message) => (message.text(lang), palette.ink_secondary, false),
         transfer::Status::Failed(message) => (message.text(lang), palette.danger, true),
     };
-    let y = rect.center().y;
-    let glyph = square(pos2(rect.left() + 4.0 + 7.0, y), 14.0);
+    // The mark sits beside the first line; a second one wraps under the
+    // text.
+    let top = rect.top() + 4.0;
+    let glyph = Rect::from_min_size(pos2(rect.left() + 4.0, top), Vec2::splat(14.0));
     if alert {
         paint_ringed_mark(ui.painter(), glyph, ink, true);
     } else {
         paint_check(ui.painter(), glyph, palette.accent);
     }
-    let galley = line(
+    let galley = lines(
         ui,
         &text,
-        metrics::TYPE_LABEL,
-        ink,
+        (metrics::TYPE_LABEL, ink),
         rect.right() - glyph.right() - 10.0,
+        2,
     );
-    let shown = draw_left(ui.painter(), galley, glyph.right() + 6.0, y);
+    let shown = Rect::from_min_size(pos2(glyph.right() + 6.0, top - 1.0), galley.size());
+    ui.painter().galley(shown.min, galley, Color32::PLACEHOLDER);
     // The whole text, in case it had to be cut short.
     ui.interact(shown, ui.id().with("transfer-status"), Sense::hover())
         .on_hover_text(text.as_str());
@@ -8967,7 +8972,7 @@ mod tests {
         assert_eq!(
             shown_status(&s),
             Some(transfer::Status::Done(
-                "Imported 5 entries (3 new) and settings.".to_owned()
+                "Imported 5 entries and settings (3 new, 2 replaced).".to_owned()
             ))
         );
         // The settings themselves are applied from the snapshot, outside
@@ -8998,7 +9003,7 @@ mod tests {
         assert_eq!(
             shown_status(&s),
             Some(transfer::Status::Failed(
-                "Resonance uses that file. Choose another name.".to_owned()
+                "profiles.json is Resonance’s own profile file. Choose another name.".to_owned()
             ))
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -10058,18 +10063,20 @@ mod tests {
             transfer::Message::Imported {
                 entries: 1,
                 new: 1,
+                replaced: 0,
                 settings: false,
             },
             transfer::Message::Imported {
                 entries: 12,
                 new: 3,
+                replaced: 9,
                 settings: true,
             },
             transfer::Message::SaveDialogFailed,
             transfer::Message::OpenDialogFailed,
             transfer::Message::NothingToExport,
             transfer::Message::TooManyToExport,
-            transfer::Message::ProtectedFile,
+            transfer::Message::ProtectedFile("profiles.json".to_owned()),
             transfer::Message::CouldNotSave("backup.json".to_owned()),
             transfer::Message::CouldNotRead("backup.json".to_owned()),
             transfer::Message::FileTooLarge("backup.json".to_owned()),

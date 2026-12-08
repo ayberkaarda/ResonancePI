@@ -53,19 +53,20 @@ impl Status {
 pub(crate) enum Message {
     /// The export was written to the named file.
     SavedTo(String),
-    /// An import was stored: how many entries, how many of them new (the
-    /// rest replaced one already saved), and whether the settings came too.
+    /// An import was stored: how many entries, how many of them new and how
+    /// many replaced one already saved, and whether the settings came too.
     Imported {
         entries: usize,
         new: usize,
+        replaced: usize,
         settings: bool,
     },
     SaveDialogFailed,
     OpenDialogFailed,
     NothingToExport,
     TooManyToExport,
-    /// The file picked is one of the store's own.
-    ProtectedFile,
+    /// The named file is one of the store's own.
+    ProtectedFile(String),
     CouldNotSave(String),
     CouldNotRead(String),
     /// The named file is larger than a profile document can be.
@@ -86,6 +87,7 @@ impl Message {
             Message::Imported {
                 entries,
                 new,
+                replaced,
                 settings,
             } => {
                 let keys = if *settings {
@@ -95,13 +97,14 @@ impl Message {
                 };
                 let single = *entries == 1 || (*entries == 0 && lang == Lang::Fr);
                 let key = if single { keys.0 } else { keys.1 };
-                i18n::fmt(lang, key, &[&entries.to_string(), &new.to_string()])
+                let counts = [entries, new, replaced].map(|n| n.to_string());
+                i18n::fmt(lang, key, &[&counts[0], &counts[1], &counts[2]])
             }
             Message::SaveDialogFailed => i18n::tr(lang, Key::SaveDialogFailed).to_owned(),
             Message::OpenDialogFailed => i18n::tr(lang, Key::OpenDialogFailed).to_owned(),
             Message::NothingToExport => i18n::tr(lang, Key::NothingToExport).to_owned(),
             Message::TooManyToExport => i18n::tr(lang, Key::TooManyToExport).to_owned(),
-            Message::ProtectedFile => i18n::tr(lang, Key::ProtectedFile).to_owned(),
+            Message::ProtectedFile(name) => named(Key::ProtectedFile, name),
             Message::CouldNotSave(name) => named(Key::CouldNotSave, name),
             Message::CouldNotRead(name) => named(Key::CouldNotRead, name),
             Message::FileTooLarge(name) => named(Key::NamedFileTooLarge, name),
@@ -246,7 +249,7 @@ impl Transfer {
                 })?;
             let name = file_name(&path);
             if is_protected(&path, &protected) {
-                return Err(Message::ProtectedFile);
+                return Err(Message::ProtectedFile(name));
             }
             write_file(&path, &document).map_err(|err| {
                 tracing::warn!(error = %err, "could not write the export");
@@ -377,6 +380,7 @@ impl Transfer {
             Some(Ok(outcome)) => Status::Done(Message::Imported {
                 entries: outcome.summary.entries,
                 new: outcome.summary.new_entries,
+                replaced: outcome.summary.replaced_entries,
                 settings: outcome.settings.is_some(),
             }),
             Some(Err(problem)) => Status::Failed(Message::Problem(problem)),
@@ -743,22 +747,28 @@ mod tests {
         let imported = Message::Imported {
             entries: 5,
             new: 3,
+            replaced: 2,
             settings: true,
         };
         assert_eq!(
             imported.text(Lang::En),
-            "Imported 5 entries (3 new) and settings."
+            "Imported 5 entries and settings (3 new, 2 replaced)."
         );
         assert_eq!(
             imported.text(Lang::Tr),
-            "5 kayıt (3 yeni) ve ayarlar içe aktarıldı."
+            "5 kayıt ve ayarlar içe aktarıldı (3 yeni, 2 değişen)."
         );
         let one = Message::Imported {
             entries: 1,
             new: 1,
+            replaced: 0,
             settings: false,
         };
-        assert_eq!(one.text(Lang::En), "Imported 1 entry (1 new).");
+        assert_eq!(one.text(Lang::En), "Imported 1 entry (1 new, 0 replaced).");
+        assert_eq!(
+            Message::ProtectedFile("profiles.json".to_owned()).text(Lang::Tr),
+            "profiles.json, Resonance’ın kendi profil dosyası. Başka bir ad seçin."
+        );
         assert_eq!(
             Message::SavedTo("backup.json".to_owned()).text(Lang::De),
             "In backup.json gespeichert."

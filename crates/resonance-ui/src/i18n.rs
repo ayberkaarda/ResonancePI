@@ -1367,11 +1367,11 @@ catalog! {
         "Demasiados volúmenes para un solo archivo.",
     ];
     ProtectedFile => [
-        "Resonance uses that file. Choose another name.",
-        "Bu dosyayı Resonance kullanıyor; başka ad seçin.",
-        "Gehört zu Resonance. Anderen Namen wählen.",
-        "Fichier utilisé par Resonance : changez de nom.",
-        "Resonance usa ese archivo. Elige otro nombre.",
+        "{0} is Resonance’s own profile file. Choose another name.",
+        "{0}, Resonance’ın kendi profil dosyası. Başka bir ad seçin.",
+        "{0} ist die eigene Profildatei von Resonance. Wählen Sie einen anderen Namen.",
+        "{0} est le fichier de profils de Resonance. Choisissez un autre nom.",
+        "{0} es el archivo de perfiles de Resonance. Elige otro nombre.",
     ];
     CouldNotSave => [
         "Could not save {0}.",
@@ -1465,32 +1465,32 @@ catalog! {
         "No se guardó la importación; se reintentará.",
     ];
     ImportedOne => [
-        "Imported {0} entry ({1} new).",
-        "{0} kayıt içe aktarıldı ({1} yeni).",
-        "{0} Eintrag importiert ({1} neu).",
-        "{0} entrée importée (nouvelles : {1}).",
-        "{0} entrada importada (nuevas: {1}).",
+        "Imported {0} entry ({1} new, {2} replaced).",
+        "{0} kayıt içe aktarıldı ({1} yeni, {2} değişen).",
+        "{0} Eintrag importiert (neu: {1}, ersetzt: {2}).",
+        "{0} entrée importée (nouvelles : {1}, remplacées : {2}).",
+        "{0} entrada importada (nuevas: {1}, reemplazadas: {2}).",
     ];
     ImportedMany => [
-        "Imported {0} entries ({1} new).",
-        "{0} kayıt içe aktarıldı ({1} yeni).",
-        "{0} Einträge importiert ({1} neu).",
-        "{0} entrées importées (nouvelles : {1}).",
-        "{0} entradas importadas (nuevas: {1}).",
+        "Imported {0} entries ({1} new, {2} replaced).",
+        "{0} kayıt içe aktarıldı ({1} yeni, {2} değişen).",
+        "{0} Einträge importiert (neu: {1}, ersetzt: {2}).",
+        "{0} entrées importées (nouvelles : {1}, remplacées : {2}).",
+        "{0} entradas importadas (nuevas: {1}, reemplazadas: {2}).",
     ];
     ImportedWithSettingsOne => [
-        "Imported {0} entry ({1} new) and settings.",
-        "{0} kayıt ({1} yeni) ve ayarlar içe aktarıldı.",
-        "{0} Eintrag ({1} neu) und Einstellungen importiert.",
-        "{0} entrée et paramètres importés (nouvelles : {1}).",
-        "{0} entrada y ajustes importados (nuevas: {1}).",
+        "Imported {0} entry and settings ({1} new, {2} replaced).",
+        "{0} kayıt ve ayarlar içe aktarıldı ({1} yeni, {2} değişen).",
+        "{0} Eintrag und Einstellungen importiert (neu: {1}, ersetzt: {2}).",
+        "{0} entrée et paramètres importés (nouvelles : {1}, remplacées : {2}).",
+        "{0} entrada y configuración importadas (nuevas: {1}, reemplazadas: {2}).",
     ];
     ImportedWithSettingsMany => [
-        "Imported {0} entries ({1} new) and settings.",
-        "{0} kayıt ({1} yeni) ve ayarlar içe aktarıldı.",
-        "{0} Einträge ({1} neu) und Einstellungen importiert.",
-        "{0} entrées et paramètres importés (nouvelles : {1}).",
-        "{0} entradas y ajustes importados (nuevas: {1}).",
+        "Imported {0} entries and settings ({1} new, {2} replaced).",
+        "{0} kayıt ve ayarlar içe aktarıldı ({1} yeni, {2} değişen).",
+        "{0} Einträge und Einstellungen importiert (neu: {1}, ersetzt: {2}).",
+        "{0} entrées et paramètres importés (nouvelles : {1}, remplacées : {2}).",
+        "{0} entradas y configuración importadas (nuevas: {1}, reemplazadas: {2}).",
     ];
     FilterProfiles => [
         "Resonance profiles (*.json)",
