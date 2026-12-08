@@ -46,8 +46,10 @@ pub(crate) struct DialogOwner {
 struct OwnerState {
     /// The overlay's window, zero when there is none to own a dialog.
     window: isize,
-    /// Dialogs shown, or about to be, with `window` as their owner.
-    pins: usize,
+    /// The window of each dialog shown, or about to be, with it as owner:
+    /// one entry per dialog. A dialog left open by a panel that is gone
+    /// holds that panel's window only, never the next one's.
+    pins: Vec<isize>,
 }
 
 impl DialogOwner {
@@ -68,11 +70,17 @@ impl DialogOwner {
     /// A window let go owns no new dialog.
     pub(crate) fn release(&self) -> bool {
         let mut state = self.state();
-        if state.pins > 0 {
+        if state.window != 0 && state.pins.contains(&state.window) {
             return false;
         }
         state.window = 0;
         true
+    }
+
+    /// Whether a dialog owned by the window in effect is open.
+    pub(crate) fn is_pinned(&self) -> bool {
+        let state = self.state();
+        state.window != 0 && state.pins.contains(&state.window)
     }
 
     /// Takes the window as a dialog's owner until the pin is dropped, or
@@ -82,7 +90,8 @@ impl DialogOwner {
         if state.window == 0 {
             return None;
         }
-        state.pins += 1;
+        let window = state.window;
+        state.pins.push(window);
         Some(OwnerPin {
             owner: self,
             window: state.window,
@@ -105,7 +114,9 @@ impl OwnerPin<'_> {
 impl Drop for OwnerPin<'_> {
     fn drop(&mut self) {
         let mut state = self.owner.state();
-        state.pins = state.pins.saturating_sub(1);
+        if let Some(at) = state.pins.iter().position(|w| *w == self.window) {
+            state.pins.swap_remove(at);
+        }
     }
 }
 
@@ -363,5 +374,33 @@ mod tests {
         let _pin = owner.pin().unwrap();
         owner.publish(0);
         assert!(owner.pin().is_none());
+    }
+
+    /// A dialog still open from a panel that is gone holds only that
+    /// panel's window, never the next panel's.
+    #[test]
+    fn a_dialog_holds_only_its_own_window() {
+        let owner = DialogOwner::default();
+        owner.publish(1);
+        let old = owner.pin().unwrap();
+        owner.publish(0);
+        owner.publish(2);
+        assert!(!owner.is_pinned(), "the new window owns no dialog");
+        assert!(
+            owner.release(),
+            "the old dialog does not hold the new window"
+        );
+
+        owner.publish(2);
+        let new = owner.pin().unwrap();
+        assert!(owner.is_pinned());
+        assert!(!owner.release());
+        drop(old);
+        assert!(
+            !owner.release(),
+            "the new window's own dialog still holds it"
+        );
+        drop(new);
+        assert!(owner.release());
     }
 }
