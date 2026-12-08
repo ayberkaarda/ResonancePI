@@ -202,6 +202,8 @@ resonance-app.exe --overlay
 
 Saved levels and settings are kept in `%APPDATA%\Resonance\profiles.json`. Two more modes exist for checking the backend without any interface: `--dump-events` starts the audio core alone and prints device and session events, and `--run` runs the full backend without the interface. `resonance-app --help` describes them, and `RESONANCE_LOG` sets the log filter (default `info`).
 
+`resonance-app.exe` is a Windows GUI program: started from Explorer or at sign-in it opens no console window, and if it cannot start, a message box says why. `--help`, `--run` and `--dump-events` print to the terminal that starts them. cmd and PowerShell do not wait for a GUI program, so start the interactive mode with `start /wait resonance-app --run` (cmd) or `Start-Process -NoNewWindow -Wait resonance-app -ArgumentList --run` (PowerShell). The log goes to standard error, so `resonance-app --overlay 2> resonance.log` keeps it in a file; in Windows PowerShell 5.1 use `| Out-File`, because its `>` does not wait for a GUI program.
+
 ## Tech stack
 
 | Part | Path | Stack |
@@ -247,7 +249,7 @@ The other ignored `*_previews` tests in `crates/resonance-ui` draw every view in
 - No telemetry, no account, no analytics.
 - The only network request is the update check, and only when you turn it on or press "Check now": one `GET https://api.github.com/repos/ayberkaarda/ResonancePI/releases/latest` with `User-Agent: Resonance/<version>`, `Accept: application/vnd.github+json` and `X-GitHub-Api-Version: 2022-11-28`. No cookies, credentials, identifiers, settings, device names or app names are sent, and redirects are not followed. GitHub sees the address the request comes from, as with any connection.
 - The request uses WinHTTP and your system proxy settings and gives up after a few seconds. With "Automatically detect settings" on (the Windows default), Windows may first look for a proxy on your network (WPAD) and load its configuration file; if a proxy is used, it sees that the request is for `api.github.com`.
-- Saved levels and settings stay in `%APPDATA%\Resonance\profiles.json` (with a `.bak` copy of the previous version beside it, and a `.tmp` file while saving). Logs go to the console only. Apart from that file and the `Run` entry that "Start with Windows" adds, nothing is written.
+- Saved levels and settings stay in `%APPDATA%\Resonance\profiles.json` (with a `.bak` copy of the previous version beside it, and a `.tmp` file while saving). The log goes to standard error only, and is kept only if you redirect it. Apart from that file and the `Run` entry that "Start with Windows" adds, nothing is written.
 
 ## Known limitations
 
@@ -259,7 +261,6 @@ The other ignored `*_previews` tests in `crates/resonance-ui` draw every view in
 - **Protected, elevated or sandboxed processes** may not be identifiable by name. Their sessions are shown and controlled for the current run, but no level is saved for them, since a process id is not a stable identity.
 - **The panel does not grow with Windows display scaling.** It stays a fixed size at 125 %, 150 % and above.
 - **The corner widget's device rows all use one icon.** Nothing tells a headphone from a speaker reliably, so each row shows the device's name instead.
-- **A console window.** `resonance-app.exe` is a console program, so when it is started outside a terminal (from Explorer or at sign-in) Windows gives it a console window, which shows the log; closing that window ends Resonance.
 - **Not every path has been checked on real hardware.** The rules, device priority, microphones, profile transfer and update check are covered by unit tests; the hardware and desktop checks still open are marked *pending* in [docs/TEST-MATRIX.md](docs/TEST-MATRIX.md). The memory figures in ADR-0004 come from one AMD GPU and will differ on other drivers.
 - **Proxies that need credentials** cannot be used by the update check, which never sends credentials; it then reports that GitHub could not be reached.
 
