@@ -901,6 +901,21 @@ an older document reads as off). See ADR-0009 for the reasoning.
   entire reason it exists. A second launch of a guarded mode exits
   quietly (exit code 0) rather than fighting the first for either
   resource.
+- **No console window:** `resonance-app.exe` is built for the Windows GUI
+  subsystem (`windows_subsystem = "windows"` in `main.rs`), so starting it
+  from Explorer or the autostart entry creates no console, and there is no
+  console window whose closing would end the application. Every
+  invocation except `--overlay` calls `AttachConsole(ATTACH_PARENT_PROCESS)`
+  first and points any missing standard handle at `CONOUT$`/`CONIN$`;
+  handles that were set before attaching (a redirect, a pipe) are put
+  back, because attaching can replace a handle cmd's `>` passed down. `std`
+  re-reads the standard handles on every write, so `println!`, `eprintln!`
+  and the `tracing` output reach the terminal without further work. The
+  overlay never attaches: sharing the terminal's console would let closing
+  the terminal end it. With neither a parent console nor redirected output
+  (a double-click without arguments) the process exits quietly with a
+  failure code rather than showing a message box; see
+  `crates/resonance-app/src/console.rs`.
 - **Autostart:** a single `REG_SZ` value (`Resonance`) under the per-user
   `HKCU\...\Run` key, pointing at the current executable quoted plus
   `--overlay`. The setting itself (`Settings.autostart`) is reduced and
