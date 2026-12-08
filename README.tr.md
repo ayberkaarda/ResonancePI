@@ -202,6 +202,8 @@ resonance-app.exe --overlay
 
 Kayıtlı ses düzeyleri ve ayarlar `%APPDATA%\Resonance\profiles.json` dosyasında tutulur. Arka ucu arayüz olmadan denetlemek için iki mod daha vardır: `--dump-events` yalnızca ses çekirdeğini başlatıp cihaz ve oturum olaylarını yazdırır, `--run` ise tüm arka ucu arayüz olmadan çalıştırır. `resonance-app --help` bunları açıklar; `RESONANCE_LOG` günlük süzgecini ayarlar (varsayılan `info`).
 
+`resonance-app.exe` bir Windows GUI programıdır: Gezgin’den ya da oturum açılışında başlatıldığında konsol penceresi açmaz; başlatılamazsa nedenini bir ileti kutusu söyler. `--help`, `--run` ve `--dump-events` çıktılarını kendilerini başlatan terminale yazar. cmd ve PowerShell bir GUI programını beklemez; bu yüzden etkileşimli modu `start /wait resonance-app --run` (cmd) ya da `Start-Process -NoNewWindow -Wait resonance-app -ArgumentList --run` (PowerShell) ile başlatın. Günlük standart hataya yazılır; `resonance-app --overlay 2> resonance.log` onu bir dosyada tutar. Windows PowerShell 5.1’de `| Out-File` kullanın, çünkü onun `>` yönlendirmesi GUI programını beklemez.
+
 ## Teknoloji
 
 | Bölüm | Yol | Teknoloji |
@@ -247,7 +249,7 @@ RESONANCE_PREVIEW_DIR=<klasör> cargo test -p resonance-ui readme_ -- --ignored
 - Telemetri, hesap ya da analiz yok.
 - Tek ağ isteği güncelleme denetimidir; o da yalnızca onu açtığınızda ya da “Şimdi denetle”ye bastığınızda: `User-Agent: Resonance/<sürüm>`, `Accept: application/vnd.github+json` ve `X-GitHub-Api-Version: 2022-11-28` başlıklarıyla tek bir `GET https://api.github.com/repos/ayberkaarda/ResonancePI/releases/latest`. Çerez, kimlik bilgisi, tanımlayıcı, ayar, cihaz adı ya da uygulama adı gönderilmez; yönlendirmeler izlenmez. GitHub, her bağlantıda olduğu gibi isteğin geldiği adresi görür.
 - İstek WinHTTP’yi ve sistemin proxy ayarlarını kullanır, birkaç saniye içinde yanıt gelmezse vazgeçer. “Ayarları otomatik olarak algıla” açıksa (Windows’un varsayılanı), Windows önce ağınızda bir proxy arayabilir (WPAD) ve onun yapılandırma dosyasını yükleyebilir; proxy kullanılıyorsa proxy, isteğin `api.github.com` için olduğunu görür.
-- Kayıtlı ses düzeyleri ve ayarlar `%APPDATA%\Resonance\profiles.json` dosyasında kalır (yanında önceki sürümün `.bak` kopyası, kaydederken de bir `.tmp` dosyası bulunur). Günlük yalnızca konsola yazılır. Bu dosya ve “Windows ile başlat”ın eklediği `Run` kaydı dışında hiçbir şey yazılmaz.
+- Kayıtlı ses düzeyleri ve ayarlar `%APPDATA%\Resonance\profiles.json` dosyasında kalır (yanında önceki sürümün `.bak` kopyası, kaydederken de bir `.tmp` dosyası bulunur). Günlük yalnızca standart hataya yazılır ve ancak yönlendirirseniz saklanır. Bu dosya ve “Windows ile başlat”ın eklediği `Run` kaydı dışında hiçbir şey yazılmaz.
 
 ## Bilinen sınırlamalar
 
@@ -259,7 +261,6 @@ RESONANCE_PREVIEW_DIR=<klasör> cargo test -p resonance-ui readme_ -- --ignored
 - **Korumalı, yükseltilmiş yetkili ya da kum havuzundaki süreçler** adıyla tanınamayabilir. Oturumları o çalıştırma boyunca gösterilir ve denetlenir, ama onlar için ses düzeyi kaydedilmez; bir süreç kimliği kalıcı bir kimlik değildir.
 - **Panel Windows ekran ölçeklendirmesiyle büyümez.** %125, %150 ve üstünde de sabit boyutta kalır.
 - **Köşe simgesinin cihaz satırları aynı simgeyi kullanır.** Kulaklığı hoparlörden güvenilir biçimde ayırt eden bir bilgi yok; bu yüzden her satır cihazın adını gösterir.
-- **Konsol penceresi.** `resonance-app.exe` bir konsol programıdır; bir terminal dışından (Gezgin’den ya da oturum açılışında) başlatıldığında Windows ona günlüğü gösteren bir konsol penceresi açar; o pencereyi kapatmak Resonance’ı kapatır.
 - **Her yol gerçek donanımda denenmedi.** Kurallar, cihaz önceliği, mikrofonlar, profil aktarımı ve güncelleme denetimi birim testleriyle kapsanır; açık kalan donanım ve masaüstü denetimleri [docs/TEST-MATRIX.md](docs/TEST-MATRIX.md) dosyasında *pending* olarak işaretlidir. ADR-0004’teki bellek değerleri tek bir AMD ekran kartında ölçüldü, başka sürücülerde farklı olacaktır.
 - **Kimlik bilgisi isteyen proxy’ler** güncelleme denetimiyle kullanılamaz; denetim hiçbir zaman kimlik bilgisi göndermez ve bu durumda GitHub’a ulaşılamadığını bildirir.
 
