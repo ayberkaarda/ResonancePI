@@ -49,6 +49,7 @@ use crate::hotkey::{self, AssignError, HotkeyControl, Status};
 use crate::i18n::{self, Key, Lang};
 use crate::theme::{self, metrics, AccentId, Palette, ThemeId, Variant};
 use crate::transfer::{self, Busy, Transfer};
+use crate::update::{self, Checker, Failure};
 use crate::SharedSettings;
 
 /// Transparent border left around the panel in transparent mode, for its
@@ -261,6 +262,11 @@ pub(crate) struct OverlayState {
     focus_language_row: bool,
     /// The control of a priority row to give keyboard focus to next frame.
     priority_focus: Option<(EndpointId, PriorityControl)>,
+    /// Runs the update check when the user asks; none until the interface
+    /// hands one over.
+    update_checker: Option<Checker>,
+    /// Opens a release page in the browser.
+    open_page: fn(&str),
 }
 
 impl OverlayState {
@@ -300,6 +306,8 @@ impl OverlayState {
             focus_priority_row: false,
             focus_language_row: false,
             priority_focus: None,
+            update_checker: None,
+            open_page: update::open_release_page,
         }
     }
 
@@ -333,6 +341,33 @@ impl OverlayState {
     /// Records the overlay's window, the owner of the file dialogs.
     pub(crate) fn set_owner_window(&mut self, window: isize) {
         self.owner_window.store(window, Ordering::Release);
+    }
+
+    /// Hands over what runs the update check when the user asks.
+    pub(crate) fn set_update_checker(&mut self, checker: Checker) {
+        self.update_checker = Some(checker);
+    }
+
+    /// Turns the automatic update check on or off and asks the backend to
+    /// keep it.
+    fn set_check_for_updates(&self, enabled: bool) {
+        if self.shared.updates.set_enabled(enabled) {
+            self.send(UiCommand::SetCheckForUpdates(enabled));
+        }
+    }
+
+    /// Checks for updates now, on the checker's own thread.
+    fn check_for_updates_now(&self) {
+        if let Some(checker) = &self.update_checker {
+            checker.check_now();
+        }
+    }
+
+    /// Opens a release page in the browser and closes the panel, which
+    /// would otherwise stay above it.
+    fn open_release_page(&mut self, page: &str) {
+        (self.open_page)(page);
+        self.close_requested = true;
     }
 
     /// Names the profile store's own files, which an export never writes
@@ -1828,9 +1863,25 @@ fn draw_apps_title(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, bar
 
     close_button(ui, state, palette, bar);
     let gear = title_button_rect(bar, 1);
-    let settings = i18n::tr(lang, Key::SettingsTitle);
+    // A newer release is hinted at on the way into the settings, which say
+    // more.
+    let update = matches!(state.shared.updates.status(), update::Status::Available(_));
+    let settings = i18n::tr(
+        lang,
+        if update {
+            Key::SettingsUpdateAvailable
+        } else {
+            Key::SettingsTitle
+        },
+    );
     if icon_button(ui, palette, gear, "settings", settings, paint_gear).clicked() {
         state.view = View::Settings;
+    }
+    if update {
+        let dot = gear.center() + vec2(5.5, -5.5);
+        ui.painter()
+            .circle_filled(dot, 3.5, state.palette().surface);
+        ui.painter().circle_filled(dot, 2.5, palette.accent);
     }
 
     // Which devices the view lists: the outputs or the inputs.
@@ -3703,7 +3754,158 @@ fn draw_settings_cards(
         // Per-pixel transparency is decided when the window is created.
         state.restart_requested = true;
     }
-    card.bottom()
+
+    draw_updates(ui, state, palette, (left, right), card.bottom() + 12.0)
+}
+
+/// The updates card: the automatic check's switch, what the last check
+/// found with a button to check now, and — when a newer release exists — a
+/// link to its page; then what the check sends. Returns the bottom of what
+/// it drew.
+fn draw_updates(
+    ui: &mut Ui,
+    state: &mut OverlayState,
+    palette: &Palette,
+    (left, right): (f32, f32),
+    top: f32,
+) -> f32 {
+    let lang = state.lang();
+    let status = state.shared.updates.status();
+    let release = match &status {
+        update::Status::Available(release) => Some(release.clone()),
+        _ => None,
+    };
+
+    let title = i18n::tr(lang, Key::UpdatesSection);
+    let y = section_label(ui, palette, left, top, title);
+    let count = if release.is_some() { 3 } else { 2 };
+    let card = Rect::from_min_max(pos2(left, y), pos2(right, y + 40.0 * count as f32));
+    paint_card(ui, palette, state, card, count);
+    let rows = card_rows(card, count);
+
+    let enabled = state.shared.updates.enabled();
+    let label = i18n::tr(lang, Key::CheckForUpdates);
+    if setting_switch(ui, palette, rows[0], "check-for-updates", label, enabled) {
+        state.set_check_for_updates(!enabled);
+    }
+
+    // What the last check found, beside the button that checks again.
+    let row = rows[1];
+    let checking = status == update::Status::Checking;
+    let button = action_button(
+        ui,
+        palette,
+        (row.right() - metrics::SPACE_CARD_PAD, row.center().y),
+        "check-now",
+        (
+            i18n::tr(lang, Key::CheckNow),
+            i18n::tr(lang, Key::CheckForUpdatesNow),
+        ),
+        Tone::Quiet,
+        !checking,
+    );
+    if button.gained_focus() {
+        button.scroll_to_me(None);
+    }
+    if button.clicked() {
+        state.check_for_updates_now();
+    }
+    let installed = update::Version::current().to_string();
+    let (text, ink) = match &status {
+        update::Status::Idle => (
+            i18n::fmt(lang, Key::UpdateInstalledVersion, &[&installed]),
+            palette.ink_secondary,
+        ),
+        update::Status::Checking => (
+            i18n::tr(lang, Key::UpdateChecking).to_owned(),
+            palette.ink_secondary,
+        ),
+        update::Status::UpToDate => (
+            i18n::fmt(lang, Key::UpdateUpToDate, &[&installed]),
+            palette.ink_secondary,
+        ),
+        update::Status::Available(release) => (
+            i18n::fmt(lang, Key::UpdateAvailable, &[&release.version.to_string()]),
+            palette.ink_primary,
+        ),
+        update::Status::Failed(failure) => (
+            i18n::tr(
+                lang,
+                match failure {
+                    Failure::Offline => Key::UpdateOffline,
+                    Failure::RateLimited => Key::UpdateRateLimited,
+                    Failure::Unexpected => Key::UpdateUnexpected,
+                },
+            )
+            .to_owned(),
+            palette.danger,
+        ),
+    };
+    // A quieter line than the row labels, wrapped to a second one where a
+    // language needs it.
+    let start = row.left() + metrics::SPACE_CARD_PAD;
+    let width = button.rect.left() - 12.0 - start;
+    let galley = lines(ui, &text, (metrics::TYPE_LABEL, ink), width, 2);
+    draw_left(ui.painter(), galley, start, row.center().y);
+
+    if let Some(release) = &release {
+        if release_link_row(ui, state, palette, rows[2]) {
+            state.open_release_page(&release.page);
+        }
+    }
+
+    let note = paragraph(
+        ui,
+        i18n::tr(lang, Key::UpdatesNote),
+        metrics::TYPE_LABEL,
+        palette.ink_secondary,
+        card.width() - 8.0,
+    );
+    let bottom = card.bottom() + 8.0 + note.size().y;
+    ui.painter().galley(
+        pos2(left + 4.0, card.bottom() + 8.0),
+        note,
+        Color32::PLACEHOLDER,
+    );
+    bottom
+}
+
+/// The row that opens a newer release's page in the browser, in the accent,
+/// with an arrow that says it leaves the panel. Returns whether it was
+/// activated.
+fn release_link_row(ui: &mut Ui, state: &OverlayState, palette: &Palette, row: Rect) -> bool {
+    let lang = state.lang();
+    let label = i18n::tr(lang, Key::OpenReleasePage);
+    let hit = row.shrink2(vec2(4.0, 3.0));
+    let response = ui.interact(hit, ui.id().with("open-release-page"), Sense::click());
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    describe(&response, WidgetType::Link, label);
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(hit, control_radius(), palette.fill_hover);
+    }
+    let y = row.center().y;
+    let arrow = square(pos2(row.right() - metrics::SPACE_CARD_PAD - 6.0, y), 12.0);
+    paint_external(ui.painter(), arrow, palette.accent);
+    row_label(ui, row, label, palette.accent, arrow.left());
+    focus_ring(ui, palette, &response, control_radius());
+    response.clicked()
+}
+
+/// An arrow out of the corner: a link that opens outside the panel.
+fn paint_external(painter: &Painter, rect: Rect, color: Color32) {
+    let stroke = grid_stroke(rect, 1.6, color);
+    painter.line_segment([grid(rect, 5.0, 15.0), grid(rect, 15.0, 5.0)], stroke);
+    painter.add(Shape::line(
+        vec![
+            grid(rect, 8.0, 5.0),
+            grid(rect, 15.0, 5.0),
+            grid(rect, 15.0, 12.0),
+        ],
+        stroke,
+    ));
 }
 
 /// Splits a card into `count` rows of 40.
@@ -9969,6 +10171,11 @@ mod tests {
         shot(s, "settings", true);
         s.set_snapshot(profile_only);
         shot(s, "settings-profile-only", false);
+        for (name, status) in update_statuses() {
+            s.shared.updates.set_status(status);
+            shot(s, &format!("settings-updates-{name}"), false);
+        }
+        s.shared.updates.set_status(update::Status::Idle);
 
         // Shortcuts: key caps with named keys, the recorder, every notice.
         let mut keys = priority_snapshot(true);
@@ -10228,6 +10435,206 @@ mod tests {
         cut.sort();
         cut.dedup();
         assert!(cut.is_empty(), "cut short:\n{}", cut.join("\n"));
+    }
+
+    // --------------------------------------------------------- updates
+
+    /// Every state the updates card can be in, by name.
+    fn update_statuses() -> Vec<(&'static str, update::Status)> {
+        let next = update::Version::parse("v12.40.100").expect("a version");
+        vec![
+            ("idle", update::Status::Idle),
+            ("checking", update::Status::Checking),
+            ("up-to-date", update::Status::UpToDate),
+            (
+                "available",
+                update::Status::Available(update::Release {
+                    version: next,
+                    page: update::LATEST_RELEASE_PAGE.to_owned(),
+                }),
+            ),
+            ("offline", update::Status::Failed(Failure::Offline)),
+            ("rate-limited", update::Status::Failed(Failure::RateLimited)),
+            ("unexpected", update::Status::Failed(Failure::Unexpected)),
+        ]
+    }
+
+    thread_local! {
+        static OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Stands in for the browser.
+    fn record_opened(page: &str) {
+        OPENED.with(|opened| opened.borrow_mut().push(page.to_owned()));
+    }
+
+    /// A settings view whose update check asks `fetch` instead of GitHub.
+    fn updates_state(
+        fetch: update::fake::Canned,
+    ) -> (
+        OverlayState,
+        crossbeam_channel::Receiver<UiCommand>,
+        Arc<update::fake::Canned>,
+    ) {
+        let (mut s, rx) = state_with_channel();
+        let fetch = Arc::new(fetch);
+        s.set_update_checker(Checker::with_fetch(
+            Arc::clone(&s.shared),
+            s.tx.clone(),
+            Arc::new(std::sync::Mutex::new(None)),
+            None,
+            fetch.clone(),
+        ));
+        s.open_page = record_opened;
+        s.set_snapshot(rules_snapshot(true));
+        s.view = View::Settings;
+        (s, rx, fetch)
+    }
+
+    /// The automatic check is off until it is turned on, and the switch is
+    /// shared and stored.
+    #[test]
+    fn the_update_switch_is_off_until_turned_on_and_is_stored() {
+        let (mut s, rx, fetch) = updates_state(update::fake::Canned::release("v0.0.1"));
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        assert!(!s.shared.updates.enabled());
+
+        activate(&mut ui, &mut s, "Check for updates");
+        assert!(s.shared.updates.enabled());
+        assert!(rx
+            .try_iter()
+            .any(|command| matches!(command, UiCommand::SetCheckForUpdates(true))));
+        // Turning it on asks nothing by itself: the check runs at startup.
+        assert_eq!(fetch.calls.load(Ordering::Relaxed), 0);
+
+        activate(&mut ui, &mut s, "Check for updates");
+        assert!(!s.shared.updates.enabled());
+        assert!(rx
+            .try_iter()
+            .any(|command| matches!(command, UiCommand::SetCheckForUpdates(false))));
+    }
+
+    /// "Check now" asks once, on its own thread, and says what it found.
+    #[test]
+    fn check_now_says_what_it_found() {
+        let (mut s, rx, fetch) = updates_state(update::fake::Canned::release("v0.0.1"));
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        activate(&mut ui, &mut s, "Check for updates now");
+        settle(&mut ui, &mut s, |s| {
+            s.shared.updates.status() == update::Status::UpToDate
+        });
+        assert_eq!(fetch.calls.load(Ordering::Relaxed), 1);
+        assert!(rx
+            .try_iter()
+            .any(|command| matches!(command, UiCommand::UpdateChecked(_))));
+        let installed = update::Version::current().to_string();
+        let expected = format!("Up to date (version {installed})");
+        assert!(
+            drawn_texts(&mut ui, &mut s).contains(&expected),
+            "{expected}"
+        );
+    }
+
+    /// A newer release is named, hinted at on the gear, and its page opens
+    /// in the browser, closing the panel that would stay above it.
+    #[test]
+    fn a_newer_release_is_named_and_its_page_opens() {
+        let (mut s, rx, _fetch) = updates_state(update::fake::Canned::release("v999.0.0"));
+        let mut ui = Headless::new();
+        ui.frame(&mut s, Vec::new());
+        activate(&mut ui, &mut s, "Check for updates now");
+        settle(&mut ui, &mut s, |s| {
+            matches!(s.shared.updates.status(), update::Status::Available(_))
+        });
+        assert!(rx
+            .try_iter()
+            .any(|command| matches!(command, UiCommand::UpdateFound(ref v) if v == "999.0.0")));
+        assert!(drawn_texts(&mut ui, &mut s).contains(&"Version 999.0.0 is available".to_owned()));
+
+        activate(&mut ui, &mut s, "Open release page");
+        assert_eq!(
+            OPENED.with(|opened| opened.borrow().clone()),
+            [update::LATEST_RELEASE_PAGE]
+        );
+        assert!(s.take_close_request());
+
+        s.view = View::Apps;
+        ui.frame(&mut s, Vec::new());
+        assert!(ui.tab_to(&mut s, "Settings, update available"));
+    }
+
+    /// Every failure says which it was.
+    #[test]
+    fn a_failed_check_says_why() {
+        let (mut s, _rx, _fetch) = updates_state(update::fake::Canned::release("v0.0.1"));
+        let mut ui = Headless::new();
+        for (failure, text) in [
+            (Failure::Offline, "Could not reach GitHub"),
+            (Failure::RateLimited, "GitHub limit reached; try later"),
+            (Failure::Unexpected, "Unexpected answer from GitHub"),
+        ] {
+            s.shared.updates.set_status(update::Status::Failed(failure));
+            assert!(
+                drawn_texts(&mut ui, &mut s).contains(&text.to_owned()),
+                "{text}"
+            );
+        }
+    }
+
+    /// Draws the settings view scrolled to its updates card, in every state,
+    /// in English and Turkish, light and dark, for a person to look at. Off
+    /// by default; run with
+    /// `RESONANCE_PREVIEW_DIR=<dir> cargo test -p resonance-ui update_previews -- --ignored`.
+    #[test]
+    #[ignore = "writes preview images; run by hand"]
+    fn update_previews() {
+        let Some(dir) = std::env::var_os("RESONANCE_PREVIEW_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("preview directory");
+        let backdrop = Color32::from_rgb(0x5A, 0x6B, 0x7C);
+        for lang in [Lang::En, Lang::Tr, Lang::De] {
+            for (variant, mode) in [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)] {
+                let (mut s, _rx) = state_with_channel();
+                s.shared.set_language(setting_for(lang));
+                s.shared.appearance.set_mode(mode);
+                s.shared.updates.set_enabled(true);
+                s.set_snapshot(priority_snapshot(true));
+                let code = format!("{lang:?}").to_lowercase();
+                for (name, status) in update_statuses() {
+                    let mut preview = Preview::new(&s);
+                    s.view = View::Settings;
+                    s.shared.updates.set_status(status);
+                    // Scrolled to the bottom, where the card is.
+                    let wheel = egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, -2000.0),
+                        modifiers: egui::Modifiers::NONE,
+                        phase: egui::TouchPhase::Move,
+                    };
+                    let at = egui::Event::PointerMoved(pos2(170.0, 300.0));
+                    for _ in 0..3 {
+                        preview.frame(&mut s, vec![at.clone(), wheel.clone()]);
+                    }
+                    let file = format!("{code}-updates-{name}-{variant}.bmp");
+                    preview.write(&mut s, backdrop, &dir.join(file));
+                }
+                // The gear's hint, on the apps view.
+                let (_, available) = update_statuses().swap_remove(3);
+                s.shared.updates.set_status(available);
+                let mut preview = Preview::new(&s);
+                s.view = View::Apps;
+                s.set_snapshot(rules_snapshot(true));
+                preview.write(
+                    &mut s,
+                    backdrop,
+                    &dir.join(format!("{code}-updates-gear-{variant}.bmp")),
+                );
+            }
+        }
     }
 
     /// Picking a language applies it at once — this frame's words and

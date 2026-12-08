@@ -35,6 +35,7 @@ mod theme_presets;
 mod toast;
 mod transfer;
 mod tray;
+mod update;
 mod widget;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -98,6 +99,13 @@ pub struct InitialSettings {
     pub accent_override: Option<AccentId>,
     /// The language the interface is shown in.
     pub language: Language,
+    /// Whether the update check is on.
+    pub check_for_updates: bool,
+    /// When an update check last got an answer, in seconds since the Unix
+    /// epoch.
+    pub last_update_check: Option<u64>,
+    /// The newest release an update check has found.
+    pub known_update: Option<String>,
     /// The profile store's own files, which an export never writes over.
     pub protected_files: Vec<std::path::PathBuf>,
 }
@@ -116,6 +124,8 @@ pub(crate) struct SharedSettings {
     /// The Windows display language, read once at startup, which the
     /// setting's "same as Windows" stands for.
     system_lang: Lang,
+    /// The update check's setting and what it has found.
+    pub(crate) updates: update::Updates,
 }
 
 impl SharedSettings {
@@ -128,6 +138,7 @@ impl SharedSettings {
             widget_visible: AtomicBool::new(widget_visible),
             language: AtomicU8::new(0),
             system_lang: Lang::En,
+            updates: update::Updates::default(),
         }
     }
 
@@ -165,6 +176,12 @@ impl SharedSettings {
     /// The system language, which "same as Windows" stands for.
     pub(crate) fn system_lang(&self) -> Lang {
         self.system_lang
+    }
+
+    /// The same, with the update check's setting and record.
+    pub(crate) fn with_updates(mut self, updates: update::Updates) -> Self {
+        self.updates = updates;
+        self
     }
 }
 
@@ -236,7 +253,12 @@ pub fn run(
                 initial.accent_override,
             ),
         )
-        .with_language(initial.language, i18n::system_lang()),
+        .with_language(initial.language, i18n::system_lang())
+        .with_updates(update::Updates::new(
+            initial.check_for_updates,
+            initial.last_update_check,
+            initial.known_update.clone(),
+        )),
     );
 
     // The toast that confirms a device shortcut. Its thread starts the first
@@ -333,9 +355,20 @@ pub fn run(
         toast.set_anchor(widget.window());
     }
 
+    // The update check, when it is on and due, a little after startup; the
+    // settings view runs the same one when the user asks.
+    let updates = update::Checker::new(
+        Arc::clone(&shared),
+        ui_cmd_tx.clone(),
+        waker.clone(),
+        Some(Arc::clone(&toast)),
+    );
+    updates.at_startup();
+
     let mut overlay =
         OverlayState::new(ui_cmd_tx.clone(), Arc::clone(&hotkey), Arc::clone(&shared));
     overlay.set_protected_files(initial.protected_files.clone());
+    overlay.set_update_checker(updates);
     let state = Arc::new(Mutex::new(overlay));
 
     let result = main_loop(MainLoopContext {
@@ -622,6 +655,7 @@ fn apply_imported_settings(context: &ImportedContext, settings: &ImportedSetting
     shared.appearance.set_theme(settings.theme_id);
     shared.appearance.set_accent(settings.accent_override);
     shared.set_language(settings.language);
+    shared.updates.set_enabled(settings.check_for_updates);
     context.hotkey.replace(ShortcutSet {
         open_panel: settings.hotkey,
         cycle: settings.cycle_hotkey,
@@ -786,6 +820,7 @@ mod tests {
         assert_eq!(context.shared.language(), Language::Turkish);
         assert_eq!(context.shared.lang(), Lang::Tr);
         assert!(context.shared.autostart.load(Ordering::Relaxed));
+        assert!(context.shared.updates.enabled());
         assert_eq!(context.hotkey.config(), combo(0x50));
         assert_eq!(context.hotkey.shortcuts().cycle, Some(combo(0x4E)));
         assert_eq!(
@@ -903,6 +938,7 @@ mod tests {
             ("toast.rs", include_str!("toast.rs")),
             ("transfer.rs", include_str!("transfer.rs")),
             ("tray.rs", include_str!("tray.rs")),
+            ("update.rs", include_str!("update.rs")),
             ("widget.rs", include_str!("widget.rs")),
         ];
         const ALLOWED: &[&str] = &[
@@ -920,6 +956,10 @@ mod tests {
             "Segoe UI",
             // Errors that only reach the log.
             "COM could not be initialised: {}",
+            // What the update check calls itself and the headers it sends,
+            // the same in every language and never shown.
+            "Resonance/",
+            r"Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28",
             // Where Windows keeps its light/dark preference.
             // (as written in the source, escapes and all)
             r"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",

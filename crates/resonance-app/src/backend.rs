@@ -135,6 +135,12 @@ pub struct BackendHandles {
     /// The interface language as loaded from the profile store, so the tray
     /// menu and the corner widget speak it from the start.
     pub initial_language: Language,
+    /// Whether the update check is on, when it last got an answer and the
+    /// version it last announced, so the interface can tell whether one is
+    /// due at startup.
+    pub initial_check_for_updates: bool,
+    pub initial_last_update_check: Option<u64>,
+    pub initial_known_update: Option<String>,
     /// The profile store's own files, which an export must never write
     /// over.
     pub store_files: Vec<std::path::PathBuf>,
@@ -250,6 +256,9 @@ pub fn spawn_backend() -> Result<BackendHandles, BackendError> {
     let initial_theme_id = state_manager.settings().theme_id;
     let initial_accent_override = state_manager.settings().accent_override;
     let initial_language = state_manager.settings().language;
+    let initial_check_for_updates = state_manager.settings().check_for_updates;
+    let initial_last_update_check = state_manager.settings().last_update_check;
+    let initial_known_update = state_manager.settings().known_update.clone();
     let save_repo = JsonFileRepository::new(store_path);
     let store_files = save_repo.own_files();
 
@@ -302,6 +311,9 @@ pub fn spawn_backend() -> Result<BackendHandles, BackendError> {
         initial_theme_id,
         initial_accent_override,
         initial_language,
+        initial_check_for_updates,
+        initial_last_update_check,
+        initial_known_update,
         store_files,
         core,
         reducer,

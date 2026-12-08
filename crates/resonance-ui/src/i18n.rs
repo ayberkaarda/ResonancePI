@@ -520,6 +520,82 @@ catalog! {
         "Mostrar el icono de esquina",
     ];
     AppearanceTitle => ["Appearance", "Görünüm", "Darstellung", "Apparence", "Apariencia"];
+    SettingsUpdateAvailable => [
+        "Settings, update available",
+        "Ayarlar, güncelleme var",
+        "Einstellungen, Update verfügbar",
+        "Paramètres, mise à jour disponible",
+        "Configuración, actualización disponible",
+    ];
+
+    // ---- Settings view: updates.
+    UpdatesSection => ["Updates", "Güncellemeler", "Updates", "Mises à jour", "Actualizaciones"];
+    CheckForUpdates => [
+        "Check for updates",
+        "Güncellemeleri denetle",
+        "Nach Updates suchen",
+        "Rechercher les mises à jour",
+        "Buscar actualizaciones",
+    ];
+    CheckNow => ["Check now", "Şimdi denetle", "Jetzt suchen", "Vérifier", "Buscar ahora"];
+    CheckForUpdatesNow => [
+        "Check for updates now",
+        "Güncellemeleri şimdi denetle",
+        "Jetzt nach Updates suchen",
+        "Rechercher les mises à jour maintenant",
+        "Buscar actualizaciones ahora",
+    ];
+    UpdateInstalledVersion => ["Version {0}", "Sürüm {0}", "Version {0}", "Version {0}", "Versión {0}"];
+    UpdateChecking => ["Checking…", "Denetleniyor…", "Wird gesucht…", "Vérification…", "Buscando…"];
+    UpdateUpToDate => [
+        "Up to date (version {0})",
+        "Güncel (sürüm {0})",
+        "Aktuell (Version {0})",
+        "À jour (version {0})",
+        "Actualizado (versión {0})",
+    ];
+    UpdateAvailable => [
+        "Version {0} is available",
+        "Yeni sürüm çıktı: {0}",
+        "Version {0} ist verfügbar",
+        "La version {0} est disponible",
+        "La versión {0} está disponible",
+    ];
+    UpdateOffline => [
+        "Could not reach GitHub",
+        "GitHub’a ulaşılamadı",
+        "GitHub nicht erreichbar",
+        "GitHub injoignable",
+        "Sin conexión con GitHub",
+    ];
+    UpdateRateLimited => [
+        "GitHub limit reached; try later",
+        "GitHub sınırı doldu, sonra deneyin",
+        "GitHub-Limit erreicht; später erneut versuchen",
+        "Limite GitHub atteinte ; réessayez plus tard",
+        "Límite de GitHub alcanzado; inténtelo más tarde",
+    ];
+    UpdateUnexpected => [
+        "Unexpected answer from GitHub",
+        "GitHub’dan beklenmeyen yanıt",
+        "Unerwartete Antwort von GitHub",
+        "Réponse inattendue de GitHub",
+        "Respuesta inesperada de GitHub",
+    ];
+    OpenReleasePage => [
+        "Open release page",
+        "Sürüm sayfasını aç",
+        "Release-Seite öffnen",
+        "Ouvrir la page de la version",
+        "Abrir la página de la versión",
+    ];
+    UpdatesNote => [
+        "When on, Resonance asks GitHub for its newest release once a day, at startup. Only the app’s name and version are sent, and nothing is downloaded.",
+        "Açıkken Resonance günde bir kez, açılışta GitHub’a en yeni sürümü sorar. Yalnızca uygulamanın adı ve sürümü gönderilir; hiçbir şey indirilmez.",
+        "Wenn aktiv, fragt Resonance einmal täglich beim Start GitHub nach der neuesten Version. Gesendet werden nur Name und Version der App; nichts wird heruntergeladen.",
+        "Si activé, Resonance demande à GitHub sa dernière version une fois par jour, au démarrage. Seuls le nom et la version de l’app sont envoyés ; rien n’est téléchargé.",
+        "Si está activado, Resonance pregunta a GitHub por su última versión una vez al día, al iniciarse. Solo se envían el nombre y la versión de la app; no se descarga nada.",
+    ];
     OpaqueMode => ["Opaque mode", "Opak mod", "Deckender Modus", "Mode opaque", "Modo opaco"];
     LanguageTitle => ["Language", "Dil", "Sprache", "Langue", "Idioma"];
     LanguageWithName => [
@@ -1570,6 +1646,20 @@ catalog! {
         "Standard wechselte ständig",
         "Changements trop fréquents",
         "Demasiados cambios seguidos",
+    ];
+    ToastUpdateAvailable => [
+        "Update available",
+        "Güncelleme var",
+        "Update verfügbar",
+        "Mise à jour disponible",
+        "Actualización disponible",
+    ];
+    ToastUpdateVersion => [
+        "Resonance {0}",
+        "Resonance {0}",
+        "Resonance {0}",
+        "Resonance {0}",
+        "Resonance {0}",
     ];
 
     // ---- Tray menu and corner widget.

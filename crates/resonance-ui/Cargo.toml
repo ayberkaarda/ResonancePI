@@ -32,6 +32,11 @@ tray-icon = "0.25.0"
 # part of the build through eframe; named here only to read the handle.
 raw-window-handle = "0.6"
 
+# Reads the answer of the opt-in update check (see `update.rs` and
+# ADR-0009). Already part of the build through `resonance-state`, so it adds
+# no new crate to the binary.
+serde_json = "1"
+
 # Used to register a system-wide keyboard shortcut, and to create and draw the
 # corner widget's layered window, each on its own dedicated message-pump
 # thread. No audio or COM interface is touched here; those live entirely in the
@@ -48,6 +53,9 @@ raw-window-handle = "0.6"
 # dialogs the Profiles view saves and opens files with, and
 # `Win32_System_SystemInformation` the local date its export is named by.
 #
+# `Win32_Networking_WinHttp` is the opt-in update check's one HTTPS request,
+# made with the HTTP stack Windows ships rather than an HTTP crate (ADR-0009).
+#
 # `Win32_System_Registry` reads Windows' light/dark app mode for the theme.
 # `Win32_System_Com`, `Win32_UI_Shell` and `Win32_Storage_Packaging_Appx` are
 # what the overlay's application icons need: the shell's image factory, and
@@ -55,6 +63,7 @@ raw-window-handle = "0.6"
 windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_Storage_Packaging_Appx",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
