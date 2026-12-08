@@ -124,6 +124,26 @@ kullanır. Ayarlar › Dil, beşinden birini kendi adıyla seçmenizi sağlar.
 Değişiklik yeniden başlatma gerekmeden her yere anında uygulanır ve dışa
 aktarılan ayarlarla birlikte taşınır.
 
+## Güncellemeler
+
+Resonance, yeni bir sürüm çıktığında size haber verebilir. Ayarlar ›
+Güncellemeler › **Güncellemeleri denetle** açılana kadar kapalıdır; açıkken
+GitHub’a en fazla günde bir kez, açıldıktan kısa süre sonra sorar. **Şimdi
+denetle**, anahtar açık olsun ya da olmasın hemen sorar. Daha yeni bir sürüm
+varsa Ayarlar onu **Sürüm sayfasını aç** bağlantısıyla gösterir, ayarlar
+dişlisinde küçük bir nokta belirir ve bir bildirim bunu bir kez duyurur.
+Hiçbir şey kendiliğinden indirilmez veya kurulmaz: güncellemeyi sürüm
+sayfasından ya da winget ile kendiniz yaparsınız.
+
+Tam olarak gönderilen: tek bir HTTPS isteği,
+`GET https://api.github.com/repos/ayberkaarda/ResonancePI/releases/latest`;
+başlıkları `User-Agent: Resonance/<sürüm>`,
+`Accept: application/vnd.github+json` ve `X-GitHub-Api-Version: 2022-11-28`.
+Çerez, kimlik bilgisi, tanımlayıcı, ayar, cihaz adı ya da uygulama adı
+gönderilmez. GitHub, her bağlantıda olduğu gibi isteğin geldiği adresi
+görür. İstek Windows’un kendi HTTP altyapısını (WinHTTP) ve sistemin proxy
+ayarlarını kullanır, birkaç saniye içinde yanıt gelmezse vazgeçer.
+
 Arayüz olmadan arka ucu incelemek için iki ek komut satırı modu daha
 vardır — `resonance-app --run` ve `resonance-app --dump-events` — ayrıntılar
 için `resonance-app --help` komutuna bakın; bunlar geliştirme araçlarıdır,

@@ -116,6 +116,25 @@ other; Settings › Language pins one of the five instead, each listed by
 its own name. A change applies at once, everywhere, without a restart, and
 travels with the settings in an export.
 
+## Updates
+
+Resonance can tell you when a newer release is out. It is off until you
+turn on Settings › Updates › **Check for updates**; then it asks GitHub at
+most once a day, a little after it starts. **Check now** asks right away,
+whether the switch is on or not. When a newer release exists, Settings
+names it with an **Open release page** link, the settings gear gets a small
+dot, and a toast announces it once. Nothing is ever downloaded or
+installed: you update by hand, from the release page or with winget.
+
+What is sent, exactly: one HTTPS request,
+`GET https://api.github.com/repos/ayberkaarda/ResonancePI/releases/latest`,
+with the headers `User-Agent: Resonance/<version>`,
+`Accept: application/vnd.github+json` and `X-GitHub-Api-Version: 2022-11-28`.
+No cookies, credentials, identifiers, settings, device names or
+application names. GitHub sees the address the request comes from, as with
+any connection to it. The request uses Windows' own HTTP stack (WinHTTP)
+and your system proxy settings, and gives up after a few seconds.
+
 Two additional command-line modes exist for diagnosing the backend without
 any UI — `resonance-app --run` and `resonance-app --dump-events` — see
 `resonance-app --help` for details; they are development tools, not part
