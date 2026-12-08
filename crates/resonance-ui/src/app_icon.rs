@@ -101,6 +101,82 @@ fn unpremultiply(channel: u8, alpha: u8) -> u8 {
     ((u32::from(channel) * 255 + u32::from(alpha) / 2) / u32::from(alpha)).min(255) as u8
 }
 
+/// The edge length an executable's icon is extracted at before it is scaled
+/// down to the size a row draws it at.
+///
+/// Asked for a size the file does not hold, Windows scales the nearest image
+/// itself and averages the colours of edge pixels with the transparent black
+/// around them, which leaves a dark rim on a light background. Every modern
+/// executable holds a 256 pixel image, so extracting that one and scaling it
+/// down with [`scale_down`] avoids the rim at every display scale.
+const EXTRACT_SIZE: u32 = 256;
+
+/// `pixels` scaled down to `size` square: each target pixel the average of
+/// the source area it covers, weighted by alpha, so that transparent pixels
+/// lend an edge none of their colour. An image no larger than `size` is
+/// returned as it is; the larger one is dropped once scaled.
+pub(crate) fn scale_down(pixels: IconPixels, size: u32) -> IconPixels {
+    // How much of each source index along an axis of `from` pixels falls
+    // into each of `to` target pixels.
+    fn weights(from: u32, to: u32) -> Vec<Vec<(usize, f64)>> {
+        let step = f64::from(from) / f64::from(to);
+        (0..to)
+            .map(|target| {
+                let (start, end) = (f64::from(target) * step, f64::from(target + 1) * step);
+                (start.floor() as usize..(end.ceil() as usize).min(from as usize))
+                    .map(|source| {
+                        let lo = start.max(source as f64);
+                        let hi = end.min(source as f64 + 1.0);
+                        (source, (hi - lo).max(0.0))
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    if pixels.width <= size && pixels.height <= size {
+        return pixels;
+    }
+
+    let (columns, rows) = (weights(pixels.width, size), weights(pixels.height, size));
+    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+    for row in &rows {
+        for column in &columns {
+            let mut sum = [0.0f64; 4];
+            let mut area = 0.0;
+            for &(y, wy) in row {
+                for &(x, wx) in column {
+                    let at = (y * pixels.width as usize + x) * 4;
+                    let px = &pixels.rgba[at..at + 4];
+                    let weight = wx * wy;
+                    let alpha = f64::from(px[3]) * weight;
+                    for (channel, value) in sum.iter_mut().zip(&px[..3]) {
+                        *channel += f64::from(*value) * alpha;
+                    }
+                    sum[3] += alpha;
+                    area += weight;
+                }
+            }
+            if sum[3] <= 0.0 {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let straight = |channel: f64| (channel / sum[3]).round().clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[
+                straight(sum[0]),
+                straight(sum[1]),
+                straight(sum[2]),
+                (sum[3] / area).round().clamp(0.0, 255.0) as u8,
+            ]);
+        }
+    }
+    IconPixels {
+        width: size,
+        height: size,
+        rgba,
+    }
+}
+
 // ---------------------------------------------------------------- loader
 
 /// The cache key for an application's icon: the package identity for a
@@ -428,11 +504,6 @@ impl IconLoader {
 
 /// The icon of the executable at `path`, at `size` pixels, extracted on the
 /// calling thread the way the worker extracts a running program's.
-///
-/// It is extracted at the largest standard size and scaled down here: asked
-/// for a size the file does not hold, Windows averages the colours of the
-/// edge pixels with the transparent black around them, which leaves a dark
-/// rim on a light background.
 #[cfg(test)]
 pub(crate) fn executable_icon(path: &str, size: u32) -> Option<IconPixels> {
     let _com = platform::ComApartment::enter();
@@ -440,70 +511,7 @@ pub(crate) fn executable_icon(path: &str, size: u32) -> Option<IconPixels> {
         path: path.to_owned(),
         app_user_model_id: None,
     };
-    let large = platform::extract(&identity, 256)?;
-    Some(downscale(&large, size))
-}
-
-/// `pixels` scaled down to `size` square: each target pixel the average of
-/// the source area it covers, weighted by alpha, so that transparent pixels
-/// lend an edge none of their colour.
-#[cfg(test)]
-fn downscale(pixels: &IconPixels, size: u32) -> IconPixels {
-    // How much of each source index along an axis of `from` pixels falls
-    // into each of `to` target pixels.
-    fn weights(from: u32, to: u32) -> Vec<Vec<(usize, f64)>> {
-        let step = f64::from(from) / f64::from(to);
-        (0..to)
-            .map(|target| {
-                let (start, end) = (f64::from(target) * step, f64::from(target + 1) * step);
-                (start.floor() as usize..(end.ceil() as usize).min(from as usize))
-                    .map(|source| {
-                        let lo = start.max(source as f64);
-                        let hi = end.min(source as f64 + 1.0);
-                        (source, (hi - lo).max(0.0))
-                    })
-                    .collect()
-            })
-            .collect()
-    }
-
-    let (columns, rows) = (weights(pixels.width, size), weights(pixels.height, size));
-    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
-    for row in &rows {
-        for column in &columns {
-            let mut sum = [0.0f64; 4];
-            let mut area = 0.0;
-            for &(y, wy) in row {
-                for &(x, wx) in column {
-                    let at = (y * pixels.width as usize + x) * 4;
-                    let px = &pixels.rgba[at..at + 4];
-                    let weight = wx * wy;
-                    let alpha = f64::from(px[3]) * weight;
-                    for (channel, value) in sum.iter_mut().zip(&px[..3]) {
-                        *channel += f64::from(*value) * alpha;
-                    }
-                    sum[3] += alpha;
-                    area += weight;
-                }
-            }
-            if sum[3] <= 0.0 {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-                continue;
-            }
-            let straight = |channel: f64| (channel / sum[3]).round().clamp(0.0, 255.0) as u8;
-            rgba.extend_from_slice(&[
-                straight(sum[0]),
-                straight(sum[1]),
-                straight(sum[2]),
-                (sum[3] / area).round().clamp(0.0, 255.0) as u8,
-            ]);
-        }
-    }
-    IconPixels {
-        width: size,
-        height: size,
-        rgba,
-    }
+    platform::extract(&identity, size)
 }
 
 impl Drop for IconLoader {
@@ -578,7 +586,7 @@ mod platform {
         DestroyIcon, GetIconInfo, PrivateExtractIconsW, HICON, ICONINFO,
     };
 
-    use super::{bgra_to_rgba, AlphaSource, IconPixels};
+    use super::{bgra_to_rgba, scale_down, AlphaSource, IconPixels, EXTRACT_SIZE};
 
     /// Holds a single-threaded COM apartment for the worker's lifetime; the
     /// shell's image factory expects one.
@@ -668,7 +676,8 @@ mod platform {
         executable_icon(&identity.path, size).or_else(|| shell_image(&identity.path, size))
     }
 
-    /// The icon embedded in an executable, at exactly `size` pixels.
+    /// The icon embedded in an executable, at exactly `size` pixels: its
+    /// largest image, scaled down here rather than by Windows.
     fn executable_icon(path: &str, size: u32) -> Option<IconPixels> {
         let mut name = [0u16; 260];
         let wide: Vec<u16> = path.encode_utf16().collect();
@@ -684,8 +693,8 @@ mod platform {
             PrivateExtractIconsW(
                 &name,
                 0,
-                size as i32,
-                size as i32,
+                EXTRACT_SIZE as i32,
+                EXTRACT_SIZE as i32,
                 Some(&mut icons),
                 None,
                 0,
@@ -699,7 +708,7 @@ mod platform {
         // SAFETY: The icon was created by the call above for this thread and
         // is destroyed exactly once.
         let _ = unsafe { DestroyIcon(icons[0]) };
-        pixels
+        pixels.map(|pixels| scale_down(pixels, size))
     }
 
     /// The shell's picture of an item: a packaged application's logo through
@@ -879,14 +888,37 @@ mod tests {
 
     #[test]
     fn scaling_down_keeps_transparent_black_out_of_the_edges() {
-        // Two pixels side by side: opaque green and fully transparent.
+        let green = [0x20, 0xD0, 0x60];
+        let px = |alpha: u8| [green[0], green[1], green[2], alpha];
+        let clear = [0u8; 4];
+
+        // Opaque green beside a half-transparent green edge, over a row of
+        // nothing: the average keeps the edge's own colour, not a darker one.
         let source = IconPixels {
             width: 2,
-            height: 1,
-            rgba: vec![0x20, 0xD0, 0x60, 0xFF, 0, 0, 0, 0],
+            height: 2,
+            rgba: [px(0xFF), px(0x80), clear, clear].concat(),
         };
-        let half = downscale(&source, 1);
-        assert_eq!(half.rgba, vec![0x20, 0xD0, 0x60, 0x80]);
+        assert_eq!(scale_down(source, 1).rgba, px(0x60).to_vec());
+
+        // A half-transparent edge pixel alone among transparent ones only
+        // grows more transparent.
+        let edge = IconPixels {
+            width: 2,
+            height: 2,
+            rgba: [px(0x80), clear, clear, clear].concat(),
+        };
+        assert_eq!(scale_down(edge, 1).rgba, px(0x20).to_vec());
+    }
+
+    #[test]
+    fn an_icon_already_small_enough_is_not_scaled() {
+        let small = IconPixels {
+            width: 2,
+            height: 2,
+            rgba: vec![7; 16],
+        };
+        assert_eq!(scale_down(small.clone(), 20), small);
     }
 
     fn pixels() -> IconPixels {
