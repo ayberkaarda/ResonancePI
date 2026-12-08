@@ -21,6 +21,7 @@ use resonance_core::messages::{
 };
 
 use crate::file_dialog::{FileDialogs, OwnerWindow};
+use crate::i18n::{self, Key, Lang};
 
 /// How long a worker waits for the backend to answer.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -29,9 +30,86 @@ const SECONDS_PER_DAY: u64 = 86_400;
 
 /// The last thing an export or import did, shown under the buttons.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Status {
-    Done(String),
-    Failed(String),
+pub(crate) enum Status<T = Message> {
+    Done(T),
+    Failed(T),
+}
+
+#[cfg(test)]
+impl Status {
+    /// The status as it reads in `lang`.
+    pub(crate) fn text(&self, lang: Lang) -> Status<String> {
+        match self {
+            Status::Done(message) => Status::Done(message.text(lang)),
+            Status::Failed(message) => Status::Failed(message.text(lang)),
+        }
+    }
+}
+
+/// Something an export or import reports. Kept as what happened rather than
+/// as words, and put into words when it is shown, so it reads in whichever
+/// language is in effect by then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Message {
+    /// The export was written to the named file.
+    SavedTo(String),
+    /// An import was stored: how many entries, how many of them new (the
+    /// rest replaced one already saved), and whether the settings came too.
+    Imported {
+        entries: usize,
+        new: usize,
+        settings: bool,
+    },
+    SaveDialogFailed,
+    OpenDialogFailed,
+    NothingToExport,
+    TooManyToExport,
+    /// The file picked is one of the store's own.
+    ProtectedFile,
+    CouldNotSave(String),
+    CouldNotRead(String),
+    /// The named file is larger than a profile document can be.
+    FileTooLarge(String),
+    CouldNotStart,
+    /// The backend did not answer in time.
+    NoAnswer,
+    /// A document that cannot be imported.
+    Problem(ImportProblem),
+}
+
+impl Message {
+    /// The message in `lang`.
+    pub(crate) fn text(&self, lang: Lang) -> String {
+        let named = |key, name: &str| i18n::fmt(lang, key, &[name]);
+        match self {
+            Message::SavedTo(name) => named(Key::SavedTo, name),
+            Message::Imported {
+                entries,
+                new,
+                settings,
+            } => {
+                let keys = if *settings {
+                    (Key::ImportedWithSettingsOne, Key::ImportedWithSettingsMany)
+                } else {
+                    (Key::ImportedOne, Key::ImportedMany)
+                };
+                let single = *entries == 1 || (*entries == 0 && lang == Lang::Fr);
+                let key = if single { keys.0 } else { keys.1 };
+                i18n::fmt(lang, key, &[&entries.to_string(), &new.to_string()])
+            }
+            Message::SaveDialogFailed => i18n::tr(lang, Key::SaveDialogFailed).to_owned(),
+            Message::OpenDialogFailed => i18n::tr(lang, Key::OpenDialogFailed).to_owned(),
+            Message::NothingToExport => i18n::tr(lang, Key::NothingToExport).to_owned(),
+            Message::TooManyToExport => i18n::tr(lang, Key::TooManyToExport).to_owned(),
+            Message::ProtectedFile => i18n::tr(lang, Key::ProtectedFile).to_owned(),
+            Message::CouldNotSave(name) => named(Key::CouldNotSave, name),
+            Message::CouldNotRead(name) => named(Key::CouldNotRead, name),
+            Message::FileTooLarge(name) => named(Key::NamedFileTooLarge, name),
+            Message::CouldNotStart => i18n::tr(lang, Key::CouldNotStart).to_owned(),
+            Message::NoAnswer => i18n::tr(lang, Key::NoAnswer).to_owned(),
+            Message::Problem(problem) => problem_text(lang, *problem),
+        }
+    }
 }
 
 /// What the view is waiting for.
@@ -78,7 +156,7 @@ enum Report {
         summary: ImportSummary,
     },
     Cancelled,
-    Failed(String),
+    Failed(Message),
 }
 
 pub(crate) struct Transfer {
@@ -93,6 +171,9 @@ pub(crate) struct Transfer {
     pub(crate) include_settings: bool,
     pub(crate) pending: Option<PendingImport>,
     pub(crate) status: Option<Status>,
+    /// The language the file dialogs are shown in, set by the panel as it
+    /// draws.
+    pub(crate) lang: Lang,
 }
 
 impl Transfer {
@@ -108,6 +189,7 @@ impl Transfer {
             include_settings: true,
             pending: None,
             status: None,
+            lang: Lang::default(),
         }
     }
 
@@ -138,12 +220,13 @@ impl Transfer {
         let report_tx = self.report_tx.clone();
         let include_settings = self.include_settings;
         let protected = Arc::clone(&self.protected);
+        let lang = self.lang;
         self.spawn(waker, report_tx, move || {
             let Some(path) = dialogs
-                .save_path(&owner, &default_file_name(SystemTime::now()))
+                .save_path(&owner, &default_file_name(SystemTime::now()), lang)
                 .map_err(|err| {
                     tracing::warn!(error = %err, "the Save dialog failed");
-                    "Could not open the Save dialog.".to_owned()
+                    Message::SaveDialogFailed
                 })?
             else {
                 return Ok(Report::Cancelled);
@@ -156,20 +239,18 @@ impl Transfer {
             let document = asked
                 .ok()
                 .and_then(|()| answer.recv_timeout(REPLY_TIMEOUT).ok())
-                .ok_or_else(|| NO_ANSWER.to_owned())?
+                .ok_or(Message::NoAnswer)?
                 .map_err(|problem| match problem {
-                    ImportProblem::Empty => "Nothing is saved yet to export.".to_owned(),
-                    _ => "Too many saved levels to fit in one file.".to_owned(),
+                    ImportProblem::Empty => Message::NothingToExport,
+                    _ => Message::TooManyToExport,
                 })?;
             let name = file_name(&path);
             if is_protected(&path, &protected) {
-                return Err(format!(
-                    "{name} is Resonance's own profile file. Choose another name."
-                ));
+                return Err(Message::ProtectedFile);
             }
             write_file(&path, &document).map_err(|err| {
                 tracing::warn!(error = %err, "could not write the export");
-                format!("Could not save {name}.")
+                Message::CouldNotSave(name.clone())
             })?;
             Ok(Report::Exported(name))
         });
@@ -190,10 +271,11 @@ impl Transfer {
         self.pending = None;
         let dialogs = Arc::clone(&self.dialogs);
         let report_tx = self.report_tx.clone();
+        let lang = self.lang;
         self.spawn(waker, report_tx, move || {
-            let Some(path) = dialogs.open_path(&owner).map_err(|err| {
+            let Some(path) = dialogs.open_path(&owner, lang).map_err(|err| {
                 tracing::warn!(error = %err, "the Open dialog failed");
-                "Could not open the Open dialog.".to_owned()
+                Message::OpenDialogFailed
             })?
             else {
                 return Ok(Report::Cancelled);
@@ -208,14 +290,14 @@ impl Transfer {
             let preview = asked
                 .ok()
                 .and_then(|()| answer.recv_timeout(REPLY_TIMEOUT).ok())
-                .ok_or_else(|| NO_ANSWER.to_owned())?;
+                .ok_or(Message::NoAnswer)?;
             match preview {
                 Ok(summary) => Ok(Report::Previewed {
                     file_name: name,
                     document,
                     summary,
                 }),
-                Err(problem) => Err(problem_text(problem)),
+                Err(problem) => Err(Message::Problem(problem)),
             }
         });
     }
@@ -237,7 +319,7 @@ impl Transfer {
         };
         if tx.send(command).is_err() {
             self.pending = None;
-            self.status = Some(Status::Failed(NO_ANSWER.to_owned()));
+            self.status = Some(Status::Failed(Message::NoAnswer));
             return;
         }
         self.busy = Some(Busy::Importing);
@@ -259,7 +341,7 @@ impl Transfer {
             self.busy = None;
             match report {
                 Report::Exported(name) => {
-                    self.status = Some(Status::Done(format!("Saved to {name}.")));
+                    self.status = Some(Status::Done(Message::SavedTo(name)));
                 }
                 Report::Previewed {
                     file_name,
@@ -291,9 +373,13 @@ impl Transfer {
         self.busy = None;
         self.pending = None;
         self.status = Some(match outcome {
-            None => Status::Failed(NO_ANSWER.to_owned()),
-            Some(Ok(outcome)) => Status::Done(imported_text(&outcome)),
-            Some(Err(problem)) => Status::Failed(problem_text(problem)),
+            None => Status::Failed(Message::NoAnswer),
+            Some(Ok(outcome)) => Status::Done(Message::Imported {
+                entries: outcome.summary.entries,
+                new: outcome.summary.new_entries,
+                settings: outcome.settings.is_some(),
+            }),
+            Some(Err(problem)) => Status::Failed(Message::Problem(problem)),
         });
     }
 
@@ -302,7 +388,7 @@ impl Transfer {
         &mut self,
         waker: egui::Context,
         report_tx: Sender<Report>,
-        work: impl FnOnce() -> Result<Report, String> + Send + 'static,
+        work: impl FnOnce() -> Result<Report, Message> + Send + 'static,
     ) {
         let spawned = std::thread::Builder::new()
             .name("resonance-profile-file".into())
@@ -313,53 +399,27 @@ impl Transfer {
             });
         if spawned.is_err() {
             self.busy = None;
-            self.status = Some(Status::Failed("Could not start. Try again.".to_owned()));
+            self.status = Some(Status::Failed(Message::CouldNotStart));
         }
     }
 }
 
-/// Shown when the backend did not answer in time.
-const NO_ANSWER: &str = "Resonance did not answer. Try again.";
-
-/// What the user is told about a file that cannot be imported.
-pub(crate) fn problem_text(problem: ImportProblem) -> String {
-    match problem {
-        ImportProblem::NotJson => "This file is not valid JSON.".to_owned(),
-        ImportProblem::WrongFormat => "This is not a Resonance profile file.".to_owned(),
+/// What the user is told about a file that cannot be imported, in `lang`.
+pub(crate) fn problem_text(lang: Lang, problem: ImportProblem) -> String {
+    let key = match problem {
+        ImportProblem::NotJson => Key::NotJson,
+        ImportProblem::WrongFormat => Key::WrongFormat,
         // A version number that could not be read at all is reported as
         // the largest one; there is no format number worth showing.
-        ImportProblem::UnsupportedVersion(u32::MAX) => {
-            "This file needs a newer Resonance.".to_owned()
-        }
+        ImportProblem::UnsupportedVersion(u32::MAX) => Key::NeedsNewer,
         ImportProblem::UnsupportedVersion(version) => {
-            format!("This file needs a newer Resonance (format {version}).")
+            return i18n::fmt(lang, Key::NeedsNewerFormat, &[&version.to_string()]);
         }
-        ImportProblem::Empty => "This file holds no usable profiles.".to_owned(),
-        ImportProblem::TooLarge => "This file is too large to be a profile file.".to_owned(),
-        ImportProblem::NotSaved => {
-            "The import could not be saved. Resonance keeps trying.".to_owned()
-        }
-    }
-}
-
-fn imported_text(outcome: &ImportOutcome) -> String {
-    let summary = outcome.summary;
-    let mut text = format!(
-        "Imported {} ({} new, {} replaced)",
-        count(summary.entries, "entry", "entries"),
-        summary.new_entries,
-        summary.replaced_entries
-    );
-    if outcome.settings.is_some() {
-        text.push_str(" and settings");
-    }
-    text.push('.');
-    text
-}
-
-/// `n` and the noun that goes with it.
-pub(crate) fn count(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
+        ImportProblem::Empty => Key::NoUsableProfiles,
+        ImportProblem::TooLarge => Key::FileTooLarge,
+        ImportProblem::NotSaved => Key::ImportNotSaved,
+    };
+    i18n::tr(lang, key).to_owned()
 }
 
 fn file_name(path: &Path) -> String {
@@ -430,10 +490,10 @@ fn write_file(path: &Path, contents: &str) -> std::io::Result<()> {
 
 /// Reads a file to import, never more than a profile document can be, so a
 /// file that grows while it is read cannot run away with memory.
-fn read_file(path: &Path, name: &str) -> Result<String, String> {
+fn read_file(path: &Path, name: &str) -> Result<String, Message> {
     let unreadable = |err: std::io::Error| {
         tracing::warn!(error = %err, "could not read the import");
-        format!("Could not read {name}.")
+        Message::CouldNotRead(name.to_owned())
     };
     let file = std::fs::File::open(path).map_err(unreadable)?;
     let mut bytes = Vec::new();
@@ -441,9 +501,9 @@ fn read_file(path: &Path, name: &str) -> Result<String, String> {
         .read_to_end(&mut bytes)
         .map_err(unreadable)?;
     if bytes.len() > MAX_DOCUMENT_BYTES {
-        return Err(format!("{name} is too large to be a profile file."));
+        return Err(Message::FileTooLarge(name.to_owned()));
     }
-    let text = String::from_utf8(bytes).map_err(|_| problem_text(ImportProblem::NotJson))?;
+    let text = String::from_utf8(bytes).map_err(|_| Message::Problem(ImportProblem::NotJson))?;
     // An editor may have saved it with a byte-order mark.
     Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned())
 }
@@ -502,28 +562,30 @@ pub(crate) fn stale_entries(entries: &[u64], now: u64, days: u32) -> usize {
         .count()
 }
 
-/// When a saved row's application was last seen, in words.
-pub(crate) fn seen_caption(seen_at: u64, now: u64) -> String {
+/// When a saved row's application was last seen, in words. Every count it
+/// names is at least two, so the plural always fits.
+pub(crate) fn seen_caption(lang: Lang, seen_at: u64, now: u64) -> String {
     let days = now.saturating_sub(seen_at) / SECONDS_PER_DAY;
+    let ago = |key, n: u64| i18n::fmt(lang, key, &[&n.to_string()]);
     match days {
-        0 => "Seen today".to_owned(),
-        1 => "Seen yesterday".to_owned(),
-        2..=13 => format!("Seen {days} days ago"),
-        14..=59 => format!("Seen {} weeks ago", days / 7),
-        60..=364 => format!("Seen {} months ago", days / 30),
-        _ => "Seen over a year ago".to_owned(),
+        0 => i18n::tr(lang, Key::SeenToday).to_owned(),
+        1 => i18n::tr(lang, Key::SeenYesterday).to_owned(),
+        2..=13 => ago(Key::SeenDaysAgo, days),
+        14..=59 => ago(Key::SeenWeeksAgo, days / 7),
+        60..=364 => ago(Key::SeenMonthsAgo, days / 30),
+        _ => i18n::tr(lang, Key::SeenOverAYearAgo).to_owned(),
     }
 }
 
 /// The ages the cleanup stepper offers, shortest first; zero (never) last.
 pub(crate) const CLEANUP_STEPS: [u32; 8] = [7, 14, 30, 60, 90, 180, 365, 0];
 
-/// `days` as the stepper shows it.
-pub(crate) fn cleanup_label(days: u32) -> String {
+/// `days` as the stepper shows it. Every step but a year is several days.
+pub(crate) fn cleanup_label(lang: Lang, days: u32) -> String {
     match days {
-        0 => "Never".to_owned(),
-        365 => "1 year".to_owned(),
-        days => format!("{days} days"),
+        0 => i18n::tr(lang, Key::CleanupNever).to_owned(),
+        365 => i18n::tr(lang, Key::CleanupOneYear).to_owned(),
+        days => i18n::fmt(lang, Key::CleanupDays, &[&days.to_string()]),
     }
 }
 
@@ -552,11 +614,11 @@ mod tests {
     #[test]
     fn an_unreadable_version_is_not_shown_as_a_number() {
         assert_eq!(
-            problem_text(ImportProblem::UnsupportedVersion(2)),
+            problem_text(Lang::En, ImportProblem::UnsupportedVersion(2)),
             "This file needs a newer Resonance (format 2)."
         );
         assert_eq!(
-            problem_text(ImportProblem::UnsupportedVersion(u32::MAX)),
+            problem_text(Lang::En, ImportProblem::UnsupportedVersion(u32::MAX)),
             "This file needs a newer Resonance."
         );
     }
@@ -645,13 +707,16 @@ mod tests {
     fn seen_captions_read_naturally() {
         let now = 1000 * SECONDS_PER_DAY;
         let ago = |days: u64| now - days * SECONDS_PER_DAY;
-        assert_eq!(seen_caption(now + 50, now), "Seen today");
-        assert_eq!(seen_caption(ago(0), now), "Seen today");
-        assert_eq!(seen_caption(ago(1), now), "Seen yesterday");
-        assert_eq!(seen_caption(ago(6), now), "Seen 6 days ago");
-        assert_eq!(seen_caption(ago(21), now), "Seen 3 weeks ago");
-        assert_eq!(seen_caption(ago(95), now), "Seen 3 months ago");
-        assert_eq!(seen_caption(ago(400), now), "Seen over a year ago");
+        assert_eq!(seen_caption(Lang::En, now + 50, now), "Seen today");
+        assert_eq!(seen_caption(Lang::En, ago(0), now), "Seen today");
+        assert_eq!(seen_caption(Lang::En, ago(1), now), "Seen yesterday");
+        assert_eq!(seen_caption(Lang::En, ago(6), now), "Seen 6 days ago");
+        assert_eq!(seen_caption(Lang::En, ago(21), now), "Seen 3 weeks ago");
+        assert_eq!(seen_caption(Lang::En, ago(95), now), "Seen 3 months ago");
+        assert_eq!(
+            seen_caption(Lang::En, ago(400), now),
+            "Seen over a year ago"
+        );
     }
 
     #[test]
@@ -664,8 +729,43 @@ mod tests {
         assert_eq!(cleanup_step(0, false), Some(365));
         assert_eq!(cleanup_step(45, true), Some(60), "between steps");
         assert_eq!(cleanup_step(45, false), Some(30));
-        assert_eq!(cleanup_label(0), "Never");
-        assert_eq!(cleanup_label(365), "1 year");
-        assert_eq!(cleanup_label(30), "30 days");
+        assert_eq!(cleanup_label(Lang::En, 0), "Never");
+        assert_eq!(cleanup_label(Lang::En, 365), "1 year");
+        assert_eq!(cleanup_label(Lang::En, 30), "30 days");
+        assert_eq!(cleanup_label(Lang::Tr, 30), "30 gün");
+        assert_eq!(cleanup_label(Lang::De, 0), "Für immer");
+    }
+
+    /// A report is kept as what happened and worded when it is shown, so a
+    /// language picked afterwards applies to it too.
+    #[test]
+    fn reports_are_worded_in_the_language_they_are_shown_in() {
+        let imported = Message::Imported {
+            entries: 5,
+            new: 3,
+            settings: true,
+        };
+        assert_eq!(
+            imported.text(Lang::En),
+            "Imported 5 entries (3 new) and settings."
+        );
+        assert_eq!(
+            imported.text(Lang::Tr),
+            "5 kayıt (3 yeni) ve ayarlar içe aktarıldı."
+        );
+        let one = Message::Imported {
+            entries: 1,
+            new: 1,
+            settings: false,
+        };
+        assert_eq!(one.text(Lang::En), "Imported 1 entry (1 new).");
+        assert_eq!(
+            Message::SavedTo("backup.json".to_owned()).text(Lang::De),
+            "In backup.json gespeichert."
+        );
+        assert_eq!(
+            Message::Problem(ImportProblem::UnsupportedVersion(4)).text(Lang::Fr),
+            "Nécessite un Resonance plus récent (format 4)."
+        );
     }
 }
