@@ -893,19 +893,26 @@ an older document reads as off). See ADR-0009 for the reasoning.
 ## Hardening
 
 - **Single instance:** a named mutex (`Local\Resonance.SingleInstance`)
-  guards the two modes that start the backend (`--run`, `--overlay`) —
+  guards the two modes that start the backend (`--run`, and the overlay,
+  started with `--overlay` or with no arguments) —
   the modes that actually contend for the global hotkey and the on-disk
   profile store. The read-only diagnostic mode (`--dump-events`) is
   deliberately left unguarded: it starts the audio core alone, writes
   nothing, and running it alongside a live instance to observe it is the
   entire reason it exists. A second launch of a guarded mode exits
   quietly (exit code 0) rather than fighting the first for either
-  resource.
+  resource; this is also what a second double-click on the executable
+  does while Resonance runs.
+- **No arguments start the overlay:** a double-click in Explorer, the
+  WinGet alias `resonance` and a Start menu shortcut pass no arguments,
+  and that starts the overlay exactly like `--overlay` (no console
+  attach, fatal errors in a message box). `--overlay` stays, because the
+  autostart entry writes it.
 - **No console window:** `resonance-app.exe` is built for the Windows GUI
   subsystem (`windows_subsystem = "windows"` in `main.rs`), so starting it
   from Explorer or the autostart entry creates no console, and there is no
   console window whose closing would end the application. Every
-  invocation except `--overlay` calls `AttachConsole(ATTACH_PARENT_PROCESS)`
+  invocation except the overlay calls `AttachConsole(ATTACH_PARENT_PROCESS)`
   first and points any missing standard handle at `CONOUT$`/`CONIN$`;
   handles that were set before attaching (a redirect, a pipe) are put
   back, because attaching can replace a handle cmd's `>` passed down. `std`
@@ -913,7 +920,7 @@ an older document reads as off). See ADR-0009 for the reasoning.
   and the `tracing` output reach the terminal without further work. The
   overlay never attaches: sharing the terminal's console would let closing
   the terminal end it. With neither a parent console nor redirected output
-  (a double-click without arguments) the process exits quietly with a
+  (for example a shortcut to `--help`) the process exits quietly with a
   failure code rather than showing a message box; see
   `crates/resonance-app/src/console.rs`. `--run`, which reads its commands
   from standard input, exits with an error when it has output but no input
