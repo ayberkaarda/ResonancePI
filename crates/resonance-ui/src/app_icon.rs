@@ -101,15 +101,35 @@ fn unpremultiply(channel: u8, alpha: u8) -> u8 {
     ((u32::from(channel) * 255 + u32::from(alpha) / 2) / u32::from(alpha)).min(255) as u8
 }
 
-/// The edge length an executable's icon is extracted at before it is scaled
-/// down to the size a row draws it at.
+/// The edge length of the largest image an icon group directory lists, as
+/// an executable's `RT_GROUP_ICON` resource holds it: a six-byte header whose
+/// last field is the entry count, then fourteen bytes per image starting with
+/// its width and height, where 0 stands for 256.
+fn largest_in_group(directory: &[u8]) -> Option<u32> {
+    let count = u16::from_le_bytes([*directory.get(4)?, *directory.get(5)?]);
+    (0..usize::from(count))
+        .filter_map(|index| directory.get(6 + index * 14..6 + index * 14 + 2))
+        .map(|edge| {
+            let side = |byte: u8| if byte == 0 { 256 } else { u32::from(byte) };
+            side(edge[0]).max(side(edge[1]))
+        })
+        .max()
+}
+
+/// The edge length to extract an executable's icon at for a row `size`
+/// pixels wide, given the largest image the file holds.
 ///
-/// Asked for a size the file does not hold, Windows scales the nearest image
-/// itself and averages the colours of edge pixels with the transparent black
-/// around them, which leaves a dark rim on a light background. Every modern
-/// executable holds a 256 pixel image, so extracting that one and scaling it
-/// down with [`scale_down`] avoids the rim at every display scale.
-const EXTRACT_SIZE: u32 = 256;
+/// Asked for a size the file does not hold, Windows stretches the nearest
+/// image itself and averages the colours of edge pixels with the transparent
+/// black around them, which leaves a dark rim on a light background. So the
+/// largest image is taken as it is and [`scale_down`] does the shrinking.
+/// When even that image is smaller than the row, it is still taken as it is
+/// and the panel stretches the texture: egui samples it with premultiplied
+/// alpha, which is as sharp as Windows' stretch and leaves no rim. Only when
+/// the file's images cannot be read is Windows asked for `size` itself.
+fn extract_size(size: u32, largest: Option<u32>) -> u32 {
+    largest.unwrap_or(size)
+}
 
 /// `pixels` scaled down to `size` square: each target pixel the average of
 /// the source area it covers, weighted by alpha, so that transparent pixels
@@ -567,14 +587,20 @@ fn run_worker(requests: Receiver<Request>) {
 // -------------------------------------------------------------- platform
 
 mod platform {
-    use windows::core::{HSTRING, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, SIZE};
+    use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{
+        CloseHandle, FreeLibrary, ERROR_SUCCESS, HANDLE, HMODULE, SIZE,
+    };
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
     };
     use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::LibraryLoader::{
+        EnumResourceNamesW, FindResourceW, LoadLibraryExW, LoadResource, LockResource,
+        SizeofResource, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+    };
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
@@ -583,10 +609,12 @@ mod platform {
         IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        DestroyIcon, GetIconInfo, PrivateExtractIconsW, HICON, ICONINFO,
+        DestroyIcon, GetIconInfo, PrivateExtractIconsW, HICON, ICONINFO, RT_GROUP_ICON,
     };
 
-    use super::{bgra_to_rgba, scale_down, AlphaSource, IconPixels, EXTRACT_SIZE};
+    use super::{
+        bgra_to_rgba, extract_size, largest_in_group, scale_down, AlphaSource, IconPixels,
+    };
 
     /// Holds a single-threaded COM apartment for the worker's lifetime; the
     /// shell's image factory expects one.
@@ -679,6 +707,7 @@ mod platform {
     /// The icon embedded in an executable, at exactly `size` pixels: its
     /// largest image, scaled down here rather than by Windows.
     fn executable_icon(path: &str, size: u32) -> Option<IconPixels> {
+        let extract = extract_size(size, largest_icon(path));
         let mut name = [0u16; 260];
         let wide: Vec<u16> = path.encode_utf16().collect();
         if wide.len() >= name.len() {
@@ -693,8 +722,8 @@ mod platform {
             PrivateExtractIconsW(
                 &name,
                 0,
-                EXTRACT_SIZE as i32,
-                EXTRACT_SIZE as i32,
+                extract as i32,
+                extract as i32,
                 Some(&mut icons),
                 None,
                 0,
@@ -709,6 +738,75 @@ mod platform {
         // is destroyed exactly once.
         let _ = unsafe { DestroyIcon(icons[0]) };
         pixels.map(|pixels| scale_down(pixels, size))
+    }
+
+    struct Module(HMODULE);
+
+    impl Drop for Module {
+        fn drop(&mut self) {
+            // SAFETY: The module was loaded by LoadLibraryExW and is freed
+            // exactly once, here.
+            let _ = unsafe { FreeLibrary(self.0) };
+        }
+    }
+
+    /// The edge length of the largest image in an executable's first icon
+    /// group, the one PrivateExtractIconsW takes as index 0.
+    fn largest_icon(path: &str) -> Option<u32> {
+        let name = HSTRING::from(path);
+        // SAFETY: Loaded as data only, so none of its code runs; the guard
+        // frees it on every path.
+        let module = unsafe {
+            LoadLibraryExW(
+                &name,
+                None,
+                LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+            )
+        }
+        .ok()?;
+        let module = Module(module);
+
+        let mut largest: Option<u32> = None;
+        // SAFETY: The callback only runs during this call, while `largest`
+        // is alive, and is the only code that reads the pointer passed.
+        let _ = unsafe {
+            EnumResourceNamesW(
+                Some(module.0),
+                RT_GROUP_ICON,
+                Some(first_group),
+                std::ptr::from_mut(&mut largest) as isize,
+            )
+        };
+        largest
+    }
+
+    /// Reads the first icon group and stops the enumeration.
+    unsafe extern "system" fn first_group(
+        module: HMODULE,
+        kind: PCWSTR,
+        name: PCWSTR,
+        largest: isize,
+    ) -> BOOL {
+        // SAFETY: `name` and `kind` are valid for this callback; the resource
+        // data stays mapped while the module is loaded, and is read only
+        // within its reported size.
+        let found = unsafe {
+            let resource = FindResourceW(Some(module), name, kind);
+            if resource.is_invalid() {
+                None
+            } else {
+                let size = SizeofResource(Some(module), resource) as usize;
+                LoadResource(Some(module), resource)
+                    .ok()
+                    .map(|data| LockResource(data).cast::<u8>())
+                    .filter(|data| !data.is_null())
+                    .and_then(|data| largest_in_group(std::slice::from_raw_parts(data, size)))
+            }
+        };
+        // SAFETY: `largest` is the pointer `largest_icon` passed, to its own
+        // live local.
+        unsafe { *(largest as *mut Option<u32>) = found };
+        false.into()
     }
 
     /// The shell's picture of an item: a packaged application's logo through
@@ -909,6 +1007,43 @@ mod tests {
             rgba: [px(0x80), clear, clear, clear].concat(),
         };
         assert_eq!(scale_down(edge, 1).rgba, px(0x20).to_vec());
+    }
+
+    /// An icon group directory listing images of the given edge lengths.
+    fn group(sides: &[u8]) -> Vec<u8> {
+        let mut directory = vec![0, 0, 1, 0];
+        directory.extend_from_slice(&(sides.len() as u16).to_le_bytes());
+        for &side in sides {
+            directory.extend_from_slice(&[side, side, 0, 0, 1, 0, 32, 0]);
+            directory.extend_from_slice(&[0; 6]);
+        }
+        directory
+    }
+
+    #[test]
+    fn the_largest_image_of_a_group_is_found() {
+        assert_eq!(largest_in_group(&group(&[16, 48, 32])), Some(48));
+        // A width of 0 stands for 256.
+        assert_eq!(largest_in_group(&group(&[32, 0, 24])), Some(256));
+        assert_eq!(largest_in_group(&group(&[])), None);
+        // A directory cut short counts only the entries it holds.
+        let mut cut = group(&[16, 64]);
+        cut.truncate(6 + 14 + 1);
+        assert_eq!(largest_in_group(&cut), Some(16));
+        assert_eq!(largest_in_group(&[0, 0]), None);
+    }
+
+    #[test]
+    fn icons_are_extracted_at_the_largest_size_the_file_holds() {
+        // A file with a 256 pixel image is shrunk from that image, not by
+        // Windows.
+        assert_eq!(extract_size(40, Some(256)), 256);
+        // A file whose largest image is 48 pixels is never stretched to 256
+        // by Windows first, at any row size.
+        assert_eq!(extract_size(20, Some(48)), 48);
+        assert_eq!(extract_size(64, Some(48)), 48);
+        // Nothing readable: Windows is asked for the row's size, as before.
+        assert_eq!(extract_size(40, None), 40);
     }
 
     #[test]
