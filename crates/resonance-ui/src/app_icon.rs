@@ -606,7 +606,7 @@ mod platform {
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::Shell::{
-        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY,
+        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         DestroyIcon, GetIconInfo, PrivateExtractIconsW, HICON, ICONINFO, RT_GROUP_ICON,
@@ -811,6 +811,10 @@ mod platform {
 
     /// The shell's picture of an item: a packaged application's logo through
     /// its application folder entry, or a file's icon.
+    ///
+    /// The shell is allowed to return a larger image than asked for, which
+    /// it does rather than stretch one with GDI, and [`scale_down`] shrinks
+    /// it the way an executable's icon is shrunk.
     fn shell_image(parsing_name: &str, size: u32) -> Option<IconPixels> {
         let name = HSTRING::from(parsing_name);
         // SAFETY: `name` outlives the call; no bind context is passed.
@@ -823,10 +827,11 @@ mod platform {
         };
         // SAFETY: The factory is live on this thread's apartment; the bitmap
         // it returns is ours and deleted below.
-        let bitmap = unsafe { factory.GetImage(requested, SIIGBF_ICONONLY) }.ok()?;
+        let bitmap =
+            unsafe { factory.GetImage(requested, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) }.ok()?;
         let pixels = bitmap_pixels(bitmap, None, AlphaSource::Premultiplied);
         delete_bitmap(bitmap);
-        pixels
+        pixels.map(|pixels| scale_down(pixels, size))
     }
 
     /// Converts an icon handle into pixels. The caller still owns `icon`.
