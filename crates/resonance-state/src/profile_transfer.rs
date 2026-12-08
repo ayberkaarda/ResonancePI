@@ -25,6 +25,10 @@ pub const MAX_IMPORT_ENDPOINTS: usize = 1_000;
 pub const MAX_IMPORT_ENTRIES: usize = 10_000;
 /// Most application rules a document may hold.
 pub const MAX_IMPORT_APPS: usize = 10_000;
+/// Most JSON values (objects, arrays and scalars alike) a document may hold.
+/// A document at every limit above, every field filled in, holds about
+/// 100,000; this bounds the tree a compact file of tiny values could build.
+pub const MAX_IMPORT_VALUES: usize = 250_000;
 
 // A parsed import needs to carry settings presence alongside its default-filled
 // Settings. Zero is reserved for imports that omitted settings.
@@ -127,6 +131,7 @@ pub fn parse_import(text: &str) -> Result<ProfileStore, ImportError> {
     if text.len() > MAX_DOCUMENT_BYTES {
         return Err(ImportError::TooLarge);
     }
+    scan(text)?;
     let value: Value = serde_json::from_str(text).map_err(|_| ImportError::NotJson)?;
     let root = value.as_object().ok_or(ImportError::WrongFormat)?;
     let document = if root.contains_key("format")
@@ -158,7 +163,6 @@ pub fn parse_import(text: &str) -> Result<ProfileStore, ImportError> {
         return Err(ImportError::UnsupportedVersion(schema));
     }
 
-    check_limits(document)?;
     let endpoints: Map<String, Value> = document
         .get("endpoints")
         .and_then(Value::as_object)
@@ -235,35 +239,6 @@ fn is_program(process: &str) -> bool {
     !process.trim().is_empty() && !process.starts_with("pid:")
 }
 
-// Bounds what a document may hold before any of it is expanded.
-fn check_limits(document: &Map<String, Value>) -> Result<(), ImportError> {
-    let endpoints = document.get("endpoints").and_then(Value::as_object);
-    let entries: usize = endpoints
-        .into_iter()
-        .flat_map(|endpoints| endpoints.values())
-        .filter_map(|endpoint| endpoint.get("sessions").and_then(Value::as_object))
-        .map(Map::len)
-        .sum();
-    let apps = document
-        .get("apps")
-        .and_then(Value::as_object)
-        .map_or(0, Map::len);
-    let device_hotkeys = document
-        .get("settings")
-        .and_then(|settings| settings.get("device_hotkeys"))
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    let too_large = endpoints.map_or(0, Map::len) > MAX_IMPORT_ENDPOINTS
-        || entries > MAX_IMPORT_ENTRIES
-        || apps > MAX_IMPORT_APPS
-        || device_hotkeys > MAX_IMPORT_ENDPOINTS;
-    if too_large {
-        Err(ImportError::TooLarge)
-    } else {
-        Ok(())
-    }
-}
-
 /// Whether `store` fits the limits [`parse_import`] enforces, so an export of
 /// it can be imported again. Device shortcuts count only when the settings
 /// are exported with it.
@@ -280,6 +255,216 @@ pub fn fits_import_limits(store: &ProfileStore, with_settings: bool) -> bool {
         && entries <= MAX_IMPORT_ENTRIES
         && store.apps.len() <= MAX_IMPORT_APPS
         && (!with_settings || store.settings.device_hotkeys.len() <= MAX_IMPORT_ENDPOINTS)
+}
+
+/// Reads `text` once without keeping any of it, counting the devices,
+/// entries, application rules, device shortcuts and values it holds, and
+/// stops at the first one past its limit. Only a document that passes is
+/// built into a tree. Keys are matched where they are read and never
+/// stored; strings are bounded by the byte cap and nesting by the JSON
+/// reader's own depth limit.
+///
+/// Counted wherever a document could keep them: `endpoints`, `settings` and
+/// `apps` both at the top (a bare backup) and under `store` (an export).
+fn scan(text: &str) -> Result<(), ImportError> {
+    use serde::de::DeserializeSeed;
+    let mut counts = Counts::default();
+    let mut reader = serde_json::Deserializer::from_str(text);
+    let read = Scan {
+        place: Place::Root,
+        counts: &mut counts,
+    }
+    .deserialize(&mut reader)
+    .and_then(|()| reader.end());
+    match read {
+        Ok(()) => Ok(()),
+        Err(_) if counts.over => Err(ImportError::TooLarge),
+        Err(_) => Err(ImportError::NotJson),
+    }
+}
+
+/// What has been read so far; `over` once a limit was crossed.
+#[derive(Default)]
+struct Counts {
+    values: usize,
+    endpoints: usize,
+    entries: usize,
+    apps: usize,
+    device_hotkeys: usize,
+    over: bool,
+}
+
+impl Counts {
+    fn bump(&mut self, count: fn(&mut Self) -> &mut usize, limit: usize) -> bool {
+        let counter = count(self);
+        *counter += 1;
+        let over = *counter > limit;
+        self.over |= over;
+        !over
+    }
+}
+
+/// Where in a document a value sits, as far as the limits care.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Root,
+    Store,
+    Endpoints,
+    Endpoint,
+    Sessions,
+    Settings,
+    DeviceHotkeys,
+    Apps,
+    Other,
+}
+
+impl Place {
+    /// The place of the value under `key` in an object at `self`.
+    fn child(self, key: &str) -> Place {
+        match (self, key) {
+            (Place::Root, "store") => Place::Store,
+            (Place::Root | Place::Store, "endpoints") => Place::Endpoints,
+            (Place::Root | Place::Store, "settings") => Place::Settings,
+            (Place::Root | Place::Store, "apps") => Place::Apps,
+            (Place::Endpoints, _) => Place::Endpoint,
+            (Place::Endpoint, "sessions") => Place::Sessions,
+            (Place::Settings, "device_hotkeys") => Place::DeviceHotkeys,
+            _ => Place::Other,
+        }
+    }
+}
+
+const OVER_LIMIT: &str = "past the import limits";
+
+/// Reads one value at `place` and everything under it.
+struct Scan<'c> {
+    place: Place,
+    counts: &'c mut Counts,
+}
+
+impl Scan<'_> {
+    fn value<E: serde::de::Error>(self) -> Result<(), E> {
+        if self.counts.bump(|c| &mut c.values, MAX_IMPORT_VALUES) {
+            Ok(())
+        } else {
+            Err(E::custom(OVER_LIMIT))
+        }
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for Scan<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, reader: D) -> Result<(), D::Error> {
+        reader.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Scan<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+        self.value()
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+        self.value()
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+        self.value()
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+        self.value()
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
+        self.value()
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        self.value()
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
+        self.value()
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let Scan { place, counts } = self;
+        Scan {
+            place,
+            counts: &mut *counts,
+        }
+        .value()?;
+        while seq
+            .next_element_seed(Scan {
+                place: Place::Other,
+                counts: &mut *counts,
+            })?
+            .is_some()
+        {
+            if place == Place::DeviceHotkeys
+                && !counts.bump(|c| &mut c.device_hotkeys, MAX_IMPORT_ENDPOINTS)
+            {
+                return Err(serde::de::Error::custom(OVER_LIMIT));
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let Scan { place, counts } = self;
+        Scan {
+            place,
+            counts: &mut *counts,
+        }
+        .value()?;
+        while let Some(child) = map.next_key_seed(Key(place))? {
+            let within = match place {
+                Place::Endpoints => counts.bump(|c| &mut c.endpoints, MAX_IMPORT_ENDPOINTS),
+                Place::Sessions => counts.bump(|c| &mut c.entries, MAX_IMPORT_ENTRIES),
+                Place::Apps => counts.bump(|c| &mut c.apps, MAX_IMPORT_APPS),
+                _ => true,
+            };
+            if !within {
+                return Err(serde::de::Error::custom(OVER_LIMIT));
+            }
+            map.next_value_seed(Scan {
+                place: child,
+                counts: &mut *counts,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Reads a key and answers the place of its value, keeping nothing.
+struct Key(Place);
+
+impl<'de> serde::de::DeserializeSeed<'de> for Key {
+    type Value = Place;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, reader: D) -> Result<Place, D::Error> {
+        reader.deserialize_str(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Key {
+    type Value = Place;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object key")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Place, E> {
+        Ok(self.0.child(key))
+    }
 }
 
 fn persisted_schema_version(schema_version: u32) -> u32 {
@@ -873,6 +1058,69 @@ mod tests {
         assert_eq!(parse_import(&hotkeys), Err(ImportError::TooLarge));
 
         assert!(fits_import_limits(&sample_store(), true));
+    }
+
+    /// The limits are counted while the document is read: one past them is
+    /// refused at the record that crosses them, before the rest of the file
+    /// is even looked at, so a broken tail does not change the answer.
+    #[test]
+    fn limits_are_enforced_while_reading() {
+        let rules: Vec<String> = (0..=MAX_IMPORT_APPS)
+            .map(|i| format!("\"a{i}.exe\":{{}}"))
+            .collect();
+        let cut_short = format!("{{\"apps\":{{{}, \"tail\": [", rules.join(","));
+        assert_eq!(parse_import(&cut_short), Err(ImportError::TooLarge));
+
+        let sessions: Vec<String> = (0..=MAX_IMPORT_ENTRIES)
+            .map(|i| format!("\"app{i}.exe\":{{}}"))
+            .collect();
+        let spread = format!(
+            "{{\"store\":{{\"endpoints\":{{\"a\":{{\"sessions\":{{{}}}}},\"b\":{{\"sessions\":{{{}}}}}}}}},\"tail\": [",
+            sessions[..MAX_IMPORT_ENTRIES / 2].join(","),
+            sessions[MAX_IMPORT_ENTRIES / 2..].join(","),
+        );
+        assert_eq!(parse_import(&spread), Err(ImportError::TooLarge));
+    }
+
+    /// A compact file under the byte cap can still hold millions of tiny
+    /// values; it is refused by their count instead of being built first.
+    #[test]
+    fn a_file_of_many_small_values_is_refused_before_it_is_built() {
+        let zeros = vec!["0"; 2_000_000].join(",");
+        let padded = format!("{{\"apps\":{{\"music.exe\":{{}}}},\"pad\":[{zeros}]}}");
+        assert!(padded.len() < MAX_DOCUMENT_BYTES);
+        assert_eq!(parse_import(&padded), Err(ImportError::TooLarge));
+    }
+
+    /// A store at every limit at once, with every field filled in, still
+    /// fits the count of values an import reads.
+    #[test]
+    fn a_document_at_every_limit_is_still_read() {
+        let mut store = sample_store();
+        store.endpoints.clear();
+        let per_device = MAX_IMPORT_ENTRIES / MAX_IMPORT_ENDPOINTS;
+        for device in 0..MAX_IMPORT_ENDPOINTS {
+            let sessions: Vec<(String, SessionEntry)> = (0..per_device)
+                .map(|i| (format!("app{i}.exe"), session(0.5, 1_700_000_000)))
+                .collect();
+            let refs: Vec<(&str, SessionEntry)> =
+                sessions.iter().map(|(p, e)| (p.as_str(), *e)).collect();
+            store
+                .endpoints
+                .insert(EndpointId::from(format!("device{device}")), endpoint(&refs));
+        }
+        for app in 0..MAX_IMPORT_APPS {
+            store.apps.insert(
+                ProcessKey::from(format!("app{app}.exe")),
+                AppRules {
+                    preferred_endpoint: Some(EndpointId::from("device0")),
+                    clear_pending: true,
+                },
+            );
+        }
+        assert!(fits_import_limits(&store, true));
+        let export = export_document(&store, true, 1);
+        assert!(scan(&export).is_ok(), "an export at the limits is read");
     }
 
     #[test]
