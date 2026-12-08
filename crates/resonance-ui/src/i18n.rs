@@ -452,14 +452,28 @@ catalog! {
         "Volumes enregistrés, appliqués au lancement",
         "Volúmenes guardados que se aplican al iniciarse",
     ];
-    LiveLevelsSavedOn => [
+    LiveLevelsSavedOnOne => [
+        "{0} of {1} saved on {2}",
+        "{2}: {0}/{1} kayıtlı",
+        "{0} von {1} auf {2} gespeichert",
+        "{0} sur {1} enregistré sur {2}",
+        "{0} de {1} guardado en {2}",
+    ];
+    LiveLevelsSavedOnMany => [
         "{0} of {1} saved on {2}",
         "{2}: {0}/{1} kayıtlı",
         "{0} von {1} auf {2} gespeichert",
         "{0} sur {1} enregistrés sur {2}",
         "{0} de {1} guardados en {2}",
     ];
-    SavedLevelsOn => [
+    SavedLevelsOnOne => [
+        "{0} saved on {1}",
+        "{1}: {0} kayıtlı",
+        "{0} auf {1} gespeichert",
+        "{0} enregistré sur {1}",
+        "{0} guardado en {1}",
+    ];
+    SavedLevelsOnMany => [
         "{0} saved on {1}",
         "{1}: {0} kayıtlı",
         "{0} auf {1} gespeichert",
@@ -989,7 +1003,14 @@ catalog! {
         "Perfiles, {0}",
     ];
     ProfilesNoneSaved => ["None saved", "Kayıt yok", "Nichts gespeichert", "Aucun", "Ninguno"];
-    ProfilesSavedCount => [
+    ProfilesSavedCountOne => [
+        "{0} saved",
+        "{0} kayıtlı",
+        "{0} gespeichert",
+        "{0} enregistré",
+        "{0} guardado",
+    ];
+    ProfilesSavedCountMany => [
         "{0} saved",
         "{0} kayıtlı",
         "{0} gespeichert",
@@ -1225,8 +1246,16 @@ catalog! {
     ImportColumnDevicesMany => ["devices", "cihaz", "Geräte", "périphériques", "dispositivos"];
     ImportColumnEntriesOne => ["entry", "kayıt", "Eintrag", "entrée", "entrada"];
     ImportColumnEntriesMany => ["entries", "kayıt", "Einträge", "entrées", "entradas"];
-    ImportColumnNew => ["new", "yeni", "neu", "nouvelles", "nuevas"];
-    ImportColumnReplaced => ["replaced", "değişecek", "ersetzt", "remplacées", "reemplazadas"];
+    ImportColumnNewOne => ["new", "yeni", "neu", "nouvelle", "nueva"];
+    ImportColumnNewMany => ["new", "yeni", "neu", "nouvelles", "nuevas"];
+    ImportColumnReplacedOne => ["replaced", "değişecek", "ersetzt", "remplacée", "reemplazada"];
+    ImportColumnReplacedMany => [
+        "replaced",
+        "değişecek",
+        "ersetzt",
+        "remplacées",
+        "reemplazadas",
+    ];
     HowToImport => [
         "How to import",
         "İçe aktarma biçimi",
@@ -1632,11 +1661,31 @@ pub(crate) fn fmt(lang: Lang, key: Key, args: &[&str]) -> String {
     output
 }
 
-/// A count and its noun: `one` for a single thing, `many` otherwise, each
-/// taking the number as `{0}`. French counts zero as singular too.
-pub(crate) fn count(lang: Lang, (one, many): (Key, Key), n: usize) -> String {
+/// Of a pair of keys, the one for `n` things: `one` for a single thing,
+/// `many` otherwise. French counts zero as singular too.
+pub(crate) fn pick(lang: Lang, (one, many): (Key, Key), n: usize) -> Key {
     let single = n == 1 || (n == 0 && lang == Lang::Fr);
-    fmt(lang, if single { one } else { many }, &[&n.to_string()])
+    if single {
+        one
+    } else {
+        many
+    }
+}
+
+/// A count and its noun, from the pair of keys [`pick`] chooses between,
+/// each taking the number as `{0}`.
+pub(crate) fn count(lang: Lang, keys: (Key, Key), n: usize) -> String {
+    count_in(lang, keys, n, &[])
+}
+
+/// The same, for a sentence that takes more than the number: `rest` fills
+/// `{1}` onwards.
+pub(crate) fn count_in(lang: Lang, keys: (Key, Key), n: usize, rest: &[&str]) -> String {
+    let n_text = n.to_string();
+    let args: Vec<&str> = std::iter::once(n_text.as_str())
+        .chain(rest.iter().copied())
+        .collect();
+    fmt(lang, pick(lang, keys, n), &args)
 }
 
 /// A percentage written the way `lang` writes it: `64%`, `%64`, `64 %`.
@@ -1794,11 +1843,130 @@ mod tests {
     #[test]
     fn format_reorders_arguments_and_leaves_their_text_alone() {
         assert_eq!(
-            fmt(Lang::Tr, Key::LiveLevelsSavedOn, &["2", "3", "DAC {0}"]),
+            fmt(Lang::Tr, Key::LiveLevelsSavedOnMany, &["2", "3", "DAC {0}"]),
             "DAC {0}: 2/3 kayıtlı",
         );
-        assert_eq!(fmt(Lang::En, Key::SavedLevelsOn, &["2"]), "2 saved on {1}");
+        assert_eq!(
+            fmt(Lang::En, Key::SavedLevelsOnMany, &["2"]),
+            "2 saved on {1}"
+        );
         assert_eq!(fmt(Lang::En, Key::Close, &["unused"]), "Close");
+    }
+
+    /// One of anything reads in the singular where the language makes the
+    /// difference: French and Spanish make their nouns and participles
+    /// agree with the count.
+    #[test]
+    fn one_of_anything_reads_in_the_singular() {
+        let saved = (Key::ProfilesSavedCountOne, Key::ProfilesSavedCountMany);
+        assert_eq!(count(Lang::Fr, saved, 1), "1 enregistré");
+        assert_eq!(count(Lang::Es, saved, 1), "1 guardado");
+        assert_eq!(count(Lang::Fr, saved, 2), "2 enregistrés");
+        assert_eq!(count(Lang::En, saved, 1), "1 saved");
+
+        let on = (Key::SavedLevelsOnOne, Key::SavedLevelsOnMany);
+        assert_eq!(
+            count_in(Lang::Fr, on, 1, &["Enceintes"]),
+            "1 enregistré sur Enceintes"
+        );
+        assert_eq!(
+            count_in(Lang::Es, on, 1, &["Altavoces"]),
+            "1 guardado en Altavoces"
+        );
+        assert_eq!(
+            count_in(Lang::Es, on, 3, &["Altavoces"]),
+            "3 guardados en Altavoces"
+        );
+        assert_eq!(
+            count_in(Lang::Tr, on, 3, &["Hoparlör"]),
+            "Hoparlör: 3 kayıtlı"
+        );
+
+        let live = (Key::LiveLevelsSavedOnOne, Key::LiveLevelsSavedOnMany);
+        assert_eq!(
+            count_in(Lang::Fr, live, 1, &["1", "Enceintes"]),
+            "1 sur 1 enregistré sur Enceintes"
+        );
+        assert_eq!(
+            count_in(Lang::Es, live, 1, &["2", "Altavoces"]),
+            "1 de 2 guardado en Altavoces"
+        );
+        assert_eq!(
+            count_in(Lang::En, live, 2, &["4", "Speakers"]),
+            "2 of 4 saved on Speakers"
+        );
+
+        let new = (Key::ImportColumnNewOne, Key::ImportColumnNewMany);
+        let replaced = (Key::ImportColumnReplacedOne, Key::ImportColumnReplacedMany);
+        assert_eq!(tr(Lang::Fr, pick(Lang::Fr, new, 1)), "nouvelle");
+        assert_eq!(tr(Lang::Fr, pick(Lang::Fr, replaced, 0)), "remplacée");
+        assert_eq!(tr(Lang::Es, pick(Lang::Es, new, 1)), "nueva");
+        assert_eq!(tr(Lang::Es, pick(Lang::Es, replaced, 0)), "reemplazadas");
+        assert_eq!(tr(Lang::Es, pick(Lang::Es, new, 6)), "nuevas");
+    }
+
+    /// A template that opens on a number followed by a word ("{0} saved")
+    /// counts something, and so comes as a pair of keys picked by the
+    /// count, never one key filled with `fmt`. The few that open on a name
+    /// instead, or count only what is always several, are listed with why.
+    #[test]
+    fn counted_words_come_in_pairs() {
+        const NOT_COUNTS: &[(Key, &str)] = &[
+            (Key::NamedTheme, "{0} is a theme's name"),
+            (Key::NamedAccent, "{0} is an accent's name"),
+            (Key::AppVolume, "{0} is an application's name"),
+            (Key::AppMicLevel, "{0} is an application's name"),
+            (Key::PriorityFollowingDefault, "{0} is a device's name"),
+            (Key::PriorityManual, "{0} is a device's name"),
+            (Key::NamedFileTooLarge, "{0} is a file name"),
+            (Key::ProtectedFile, "{0} is a file name"),
+            (Key::CouldNotSave, "{0} is a file name"),
+            (Key::CouldNotRead, "{0} is a file name"),
+            (
+                Key::ShortcutSummaryCount,
+                "shown only for two shortcuts or more",
+            ),
+            (
+                Key::CleanupDays,
+                "every step but a year is seven days or more",
+            ),
+            (
+                Key::StoredSummary,
+                "{0} and {1} are counted phrases already",
+            ),
+        ];
+        let name = |key: Key| format!("{key:?}");
+        let mut found = Vec::new();
+        for &key in ALL_KEYS {
+            let english = tr(Lang::En, key);
+            let opens_on_count = english
+                .strip_prefix("{0} ")
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|c| c.is_ascii_lowercase());
+            let paired = name(key).ends_with("One") || name(key).ends_with("Many");
+            if opens_on_count && !paired && !NOT_COUNTS.iter().any(|(k, _)| *k == key) {
+                found.push(name(key));
+            }
+        }
+        assert!(found.is_empty(), "counted without a plural pair: {found:?}");
+
+        // Every singular has its plural, with the same placeholders.
+        for &key in ALL_KEYS {
+            let Some(stem) = name(key).strip_suffix("One").map(str::to_owned) else {
+                continue;
+            };
+            let many = ALL_KEYS
+                .iter()
+                .find(|other| name(**other) == format!("{stem}Many"))
+                .unwrap_or_else(|| panic!("{stem}One has no {stem}Many"));
+            for lang in Lang::ALL {
+                assert_eq!(
+                    placeholders(tr(lang, key)),
+                    placeholders(tr(lang, *many)),
+                    "{lang:?} {stem}"
+                );
+            }
+        }
     }
 
     #[test]

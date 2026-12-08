@@ -1027,14 +1027,11 @@ fn footer_summary(
     device: &str,
 ) -> String {
     if live > 0 {
-        let (saved, live) = (live_saved.to_string(), live.to_string());
-        i18n::fmt(lang, Key::LiveLevelsSavedOn, &[&saved, &live, device])
+        let keys = (Key::LiveLevelsSavedOnOne, Key::LiveLevelsSavedOnMany);
+        i18n::count_in(lang, keys, live_saved, &[&live.to_string(), device])
     } else if saved_total > 0 {
-        i18n::fmt(
-            lang,
-            Key::SavedLevelsOn,
-            &[&saved_total.to_string(), device],
-        )
+        let keys = (Key::SavedLevelsOnOne, Key::SavedLevelsOnMany);
+        i18n::count_in(lang, keys, saved_total, &[device])
     } else {
         i18n::fmt(lang, Key::NothingSavedOn, &[device])
     }
@@ -5657,7 +5654,8 @@ fn profiles_nav_row(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, ro
     let summary = if saved == 0 {
         i18n::tr(lang, Key::ProfilesNoneSaved).to_owned()
     } else {
-        i18n::fmt(lang, Key::ProfilesSavedCount, &[&saved.to_string()])
+        let keys = (Key::ProfilesSavedCountOne, Key::ProfilesSavedCountMany);
+        i18n::count(lang, keys, saved)
     };
 
     let hit = row.shrink2(vec2(4.0, 3.0));
@@ -6169,10 +6167,7 @@ fn draw_import_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, pa
     let summary = pending.summary;
     let card = Rect::from_min_max(pos2(left, y), pos2(right, y + IMPORT_STATS));
     paint_card(ui, palette, state, card, 1);
-    let noun = |(one, many): (Key, Key), n: usize| {
-        let single = n == 1 || (n == 0 && lang == Lang::Fr);
-        i18n::tr(lang, if single { one } else { many })
-    };
+    let noun = |keys: (Key, Key), n: usize| i18n::tr(lang, i18n::pick(lang, keys, n));
     let columns = [
         (
             summary.endpoints,
@@ -6188,10 +6183,19 @@ fn draw_import_view(ui: &mut Ui, state: &mut OverlayState, palette: &Palette, pa
                 summary.entries,
             ),
         ),
-        (summary.new_entries, i18n::tr(lang, Key::ImportColumnNew)),
+        (
+            summary.new_entries,
+            noun(
+                (Key::ImportColumnNewOne, Key::ImportColumnNewMany),
+                summary.new_entries,
+            ),
+        ),
         (
             summary.replaced_entries,
-            i18n::tr(lang, Key::ImportColumnReplaced),
+            noun(
+                (Key::ImportColumnReplacedOne, Key::ImportColumnReplacedMany),
+                summary.replaced_entries,
+            ),
         ),
     ];
     let width = card.width() / columns.len() as f32;
@@ -10311,6 +10315,57 @@ mod tests {
                     }
                 });
             }
+        }
+    }
+
+    /// One saved level, one new entry: the panel's counted words read in
+    /// the singular in French and Spanish.
+    #[test]
+    fn one_of_anything_reads_in_the_singular_in_the_panel() {
+        assert_eq!(
+            footer_summary(Lang::Fr, (0, 0, 1), "Enceintes"),
+            "1 enregistré sur Enceintes"
+        );
+        assert_eq!(
+            footer_summary(Lang::Es, (1, 1, 1), "Altavoces"),
+            "1 de 1 guardado en Altavoces"
+        );
+        assert_eq!(
+            footer_summary(Lang::Fr, (3, 0, 2), "Enceintes"),
+            "0 sur 3 enregistré sur Enceintes"
+        );
+
+        let (mut s, _rx, _dialogs) = profiles_state(vec![]);
+        let mut snap = s.snapshot.clone().unwrap();
+        snap.stored_entries = Arc::from(vec![transfer::unix_now()]);
+        s.set_snapshot(snap);
+        let mut ui = Headless::new();
+        for (language, saved, new, replaced) in [
+            (Language::French, "1 enregistré", "nouvelle", "remplacée"),
+            (Language::Spanish, "1 guardado", "nueva", "reemplazadas"),
+        ] {
+            s.shared.set_language(language);
+            s.view = View::Settings;
+            let texts = drawn_texts(&mut ui, &mut s);
+            assert!(texts.iter().any(|t| t == saved), "{texts:?}");
+
+            s.transfer.pending = Some(transfer::PendingImport::for_preview(
+                "backup.json",
+                ImportSummary {
+                    endpoints: 1,
+                    entries: 1,
+                    new_entries: 1,
+                    replaced_entries: 0,
+                    has_settings: false,
+                    changed_routes: 0,
+                    replace_routes: 0,
+                },
+            ));
+            s.view = View::ImportPreview;
+            let texts = drawn_texts(&mut ui, &mut s);
+            assert!(texts.iter().any(|t| t == new), "{texts:?}");
+            assert!(texts.iter().any(|t| t == replaced), "{texts:?}");
+            s.transfer.pending = None;
         }
     }
 }
