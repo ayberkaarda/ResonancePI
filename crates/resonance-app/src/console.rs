@@ -17,7 +17,7 @@
 //! to `io::stdout()`/`io::stderr()` and every read from `io::stdin()` asks
 //! `GetStdHandle` again, and a write to a missing (null) handle is silently
 //! treated as written. So `println!`, `eprintln!` and the `tracing` output
-//! (which writes through `io::stderr()`) reach the console as soon as the
+//! (pointed at `io::stderr()` in `main`) reach the console as soon as the
 //! process's standard handles point at it, with no re-initialisation of
 //! `std`.
 //!
@@ -42,6 +42,14 @@
 //! which the autostart entry and any shortcut use), and a message box would
 //! be one more window, string table entry and focus-taking code path to
 //! maintain for a case that only a developer reaches.
+//!
+//! A parent without a console may still redirect the output and leave the
+//! input missing (a scheduler, an IDE runner, a script host). `--run` reads
+//! its commands from standard input and would see the end of input at once,
+//! shutting the backend down right after starting it; it reports that it
+//! needs a console and exits instead. It does not call `AllocConsole`: that
+//! would open a console window of its own, which is what this binary is
+//! built to avoid. `--dump-events` keeps streaming events without input.
 //!
 //! # Terminal behaviour
 //!
@@ -68,10 +76,11 @@ use windows::Win32::System::Console::{
 /// Attaches to the console of the parent process, if it has one, and points
 /// any missing standard handle at it.
 ///
-/// Returns whether standard output now has somewhere to go: the parent's
-/// console, or a redirect the process was started with. `false` means the
-/// process was started with neither, and anything printed would be lost.
-pub(crate) fn attach_to_parent() -> bool {
+/// Returns which standard streams are usable now: each is either the
+/// parent's console or a redirect the process was started with. Output
+/// missing means anything printed would be lost; input missing means a read
+/// sees end of input at once.
+pub(crate) fn attach_to_parent() -> Streams {
     let streams = [
         (STD_INPUT_HANDLE, w!("CONIN$")),
         (STD_OUTPUT_HANDLE, w!("CONOUT$")),
@@ -94,7 +103,19 @@ pub(crate) fn attach_to_parent() -> bool {
             }
         }
     }
-    current(STD_OUTPUT_HANDLE).is_some()
+    Streams {
+        output: current(STD_OUTPUT_HANDLE).is_some(),
+        input: current(STD_INPUT_HANDLE).is_some(),
+    }
+}
+
+/// Which standard streams a process has after [`attach_to_parent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Streams {
+    /// Standard output has somewhere to go.
+    pub(crate) output: bool,
+    /// Standard input has something to read from.
+    pub(crate) input: bool,
 }
 
 /// The standard handle, if it refers to something (`GetStdHandle` reports

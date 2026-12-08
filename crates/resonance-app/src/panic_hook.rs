@@ -56,13 +56,31 @@ static EMERGENCY_FLUSH: OnceLock<EmergencyFlush> = OnceLock::new();
 ///
 /// The previously installed hook is kept and called last, so the standard
 /// panic message and any backtrace still reach stderr as usual.
-pub fn install() {
+///
+/// With `report_in_message_box` (the overlay, which has no console), the
+/// panic is also shown in a message box once the flush has been attempted,
+/// so the application does not vanish without a word; see `crate::fatal`.
+pub fn install(report_in_message_box: bool) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         log_panic(info);
         flush_state();
+        if report_in_message_box {
+            crate::fatal::report(panic_report(&panic_location(info), &panic_message(info)));
+        }
         previous(info);
     }));
+}
+
+/// What a panic is reported as in the message box.
+fn panic_report(location: &str, message: &str) -> String {
+    format!("a panic at {location}: {message}")
+}
+
+fn panic_location(info: &PanicHookInfo<'_>) -> String {
+    info.location()
+        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+        .unwrap_or_else(|| "<unknown location>".to_owned())
 }
 
 /// Publishes the flush handle to the hook. Called by `main` right after the
@@ -76,10 +94,7 @@ pub fn set_emergency_flush(flush: EmergencyFlush) {
 }
 
 fn log_panic(info: &PanicHookInfo<'_>) {
-    let location = info
-        .location()
-        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-        .unwrap_or_else(|| "<unknown location>".to_owned());
+    let location = panic_location(info);
 
     let thread = std::thread::current();
     let thread = thread.name().unwrap_or("<unnamed>").to_owned();
@@ -121,6 +136,24 @@ fn flush_state() {
         error!(
             timeout_ms = FLUSH_TIMEOUT.as_millis() as u64,
             "flush not confirmed before exit, the most recent change may be lost"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_is_reported_with_its_location_and_message() {
+        let report = panic_report("crates/resonance-ui/src/overlay.rs:10:5", "boom");
+        assert_eq!(
+            report,
+            "a panic at crates/resonance-ui/src/overlay.rs:10:5: boom"
+        );
+        assert_eq!(
+            crate::fatal::message(report),
+            "Resonance could not start: a panic at crates/resonance-ui/src/overlay.rs:10:5: boom"
         );
     }
 }
