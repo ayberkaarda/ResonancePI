@@ -458,8 +458,11 @@ only thing that applies it, so the store keeps one owner.
   when the settings are exported), or with nothing an import would take
   (`profile_transfer::has_content`, which the import goes by too). The worker refuses a target
   that is one of the store's own files (`profiles.json`, `.bak`, `.tmp`),
-  compared by file identity (volume serial number and file index) when the
-  target exists, by its folder's identity and its name when it does not,
+  compared by file identity (the volume serial number with the 128-bit
+  `FILE_ID_INFO` id, or the 64-bit file index where that is missing; a zero
+  id counts as unknown) when the target exists, and by its folder's
+  identity and its name (trailing dots and spaces dropped, as Windows
+  does) when it does not,
   so a network share exposing the store's folder is no way around it, and
   as canonical paths without regard to case where no identity can be read.
   It writes to a staging
@@ -485,7 +488,13 @@ only thing that applies it, so the store keeps one owner.
   in a first reading that counts as it goes and keeps nothing, one past
   1,000 devices (or device shortcuts), 10,000 entries, 10,000 application
   rules or 250,000 JSON values, at the record that crosses the limit; only
-  a document within them is built into a tree. A damaged record (an entry without a level
+  a document within them is built into a tree. The first reading counts
+  the top level and an export's `store` apart and a repeated key once, as
+  the parser reads them; it is stricter only for files Resonance never
+  writes (an ignored section past the limits, a repeated device). A file
+  it has already seen is foreign (a top level that is not an object, or a
+  `format` that is not ours) is refused as not a profile file rather than
+  as too large. A damaged record (an entry without a level
   in range, a mute or lock that is not a flag, a device that is not an
   object, settings that are not an object) is skipped, never read as a
   default full-volume entry, as is an entry or rule under a blank or `pid:`
@@ -586,10 +595,16 @@ only thing that applies it, so the store keeps one owner.
 The dialog's owner is shared with the worker as a `DialogOwner`. The
 worker pins it from before it reads the window's handle until `Show`
 returns, and the panel lets its window go before it closes; while a dialog
-holds the window, a close (the panel's own, its shortcut, Quit, or one
-Windows asks for) waits until the dialog has closed, so the handle can
-never be freed and given to another window under the dialog. A panel that
-has already let its window go owns no new dialog: it is shown without an
+holds the window, a close (the panel's own, its shortcut, a restart, or
+one Windows asks for) waits until the dialog has closed, so the handle can
+never be freed and given to another window under the dialog. Quit waits
+too, and also for an export or import in flight, before it stops the
+backend, so a file the user confirmed is never silently left unwritten. A
+waiting exit is tried again every 100 ms, so it follows the dialog as soon
+as it returns, and a second press of the panel's shortcut takes back a
+close that is still waiting. Pins are counted per window: a dialog left
+open by a panel that is gone never holds the next one. A panel that has
+already let its window go owns no new dialog: it is shown without an
 owner. The pinned handle is still checked (a window, of this process)
 right before `Show`, for a window lost some other way; on any doubt the
 dialog has no owner. A worker that cannot enter its
