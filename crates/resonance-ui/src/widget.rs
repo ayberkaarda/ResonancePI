@@ -36,7 +36,7 @@ use resonance_core::messages::{EndpointId, Snapshot, UiCommand};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FW_NORMAL,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 // Declared with the common controls rather than with the other window
@@ -58,8 +58,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::app::lock;
 use crate::hotkey::{self, HotkeyControl};
+use crate::i18n::{self, Key, Lang};
 use crate::icon::{widget_badge, Canvas};
-use crate::layered::{paint, rgba, work_area, Frame, TextRun};
+use crate::layered::{measure_text, paint, rgba, work_area, Frame, TextRun};
 use crate::pump::PumpThread;
 use crate::theme::{metrics, Palette, WM_THEME_CHANGED};
 use crate::{wake, SharedSettings, UiSignal, Waker};
@@ -625,7 +626,7 @@ fn zone_at(rows: usize, profile_only: bool, y: i32) -> Option<Zone> {
 /// clearer than a panel with nothing in it.
 /// The rows the list offers: present devices known to play, never one whose
 /// flow could not be read (it may be a microphone), or a placeholder.
-fn rows_for(snapshot: Option<&Snapshot>) -> Vec<Row> {
+fn rows_for(snapshot: Option<&Snapshot>, lang: Lang) -> Vec<Row> {
     let mut rows: Vec<Row> = snapshot
         .map(|snapshot| {
             snapshot
@@ -645,7 +646,7 @@ fn rows_for(snapshot: Option<&Snapshot>) -> Vec<Row> {
     if rows.is_empty() {
         rows.push(Row {
             id: None,
-            name: "No devices".to_owned(),
+            name: i18n::tr(lang, Key::WidgetNoDevices).to_owned(),
             is_default: false,
         });
     }
@@ -658,7 +659,8 @@ fn read_rows(context: &Context) -> (Vec<Row>, ListInfo) {
     // drawing or Win32 call happens while it is held.
     let current = lock(&context.snapshot).clone();
 
-    let rows = rows_for(current.as_ref());
+    let lang = context.shared.lang();
+    let rows = rows_for(current.as_ref(), lang);
 
     let info = ListInfo {
         // Until the first snapshot arrives nothing is known; offering the
@@ -667,7 +669,7 @@ fn read_rows(context: &Context) -> (Vec<Row>, ListInfo) {
         shortcut: context
             .hotkey
             .is_registered()
-            .then(|| hotkey::describe(context.hotkey.config())),
+            .then(|| hotkey::describe(lang, context.hotkey.config())),
     };
 
     (rows, info)
@@ -678,6 +680,8 @@ fn read_rows(context: &Context) -> (Vec<Row>, ListInfo) {
 /// What [`compose`] draws.
 struct View<'a> {
     palette: &'a Palette,
+    /// The language the panel's own words are in.
+    lang: Lang,
     /// The work area the grown panel is kept inside.
     area: Option<RECT>,
     origin: (i32, i32),
@@ -686,6 +690,11 @@ struct View<'a> {
     hovered: Option<Zone>,
     dwelling: bool,
     progress: i32,
+}
+
+/// How wide `text` is drawn at `size`, or `fallback` when GDI cannot say.
+fn text_width(text: &str, size: f32, fallback: i32) -> i32 {
+    measure_text(text, size, FW_NORMAL).unwrap_or(fallback)
 }
 
 /// Composes whatever the widget currently looks like.
@@ -759,15 +768,32 @@ fn compose_panel(view: &View<'_>, rect: (i32, i32, i32, i32)) -> Frame {
         right: inner_right,
         bottom: ROWS_TOP,
     };
+    let lang = view.lang;
+    // What sits at the header's right — the chip or the hint — is measured
+    // first, so the heading at its left stops short of it.
+    let right_text = if profile_only {
+        i18n::tr(lang, Key::WidgetProfileOnly)
+    } else {
+        i18n::tr(lang, Key::WidgetClickToSwitch)
+    };
+    let right_width = text_width(right_text, metrics::TYPE_CAPTION, 74);
+    let right_extent = if profile_only {
+        right_width + 16
+    } else {
+        right_width
+    };
     texts.push(TextRun::new(
-        header,
-        "Output devices",
+        RECT {
+            right: (inner_right - right_extent - 8).max(inner_left),
+            ..header
+        },
+        i18n::tr(lang, Key::OutputDevices),
         p.ink_secondary,
         metrics::TYPE_CAPTION,
     ));
     if profile_only {
         // A neutral chip: this is a fact about the machine, not a problem.
-        let chip_width = 74;
+        let chip_width = right_extent;
         let chip = RECT {
             left: inner_right - chip_width,
             top: PANEL_PADDING + (HEADER_HEIGHT - 16) / 2,
@@ -783,18 +809,13 @@ fn compose_panel(view: &View<'_>, rect: (i32, i32, i32, i32)) -> Frame {
             rgba(p.fill_pressed),
         );
         texts.push(
-            TextRun::new(chip, "Profile-only", p.ink_secondary, metrics::TYPE_CAPTION)
+            TextRun::new(chip, right_text, p.ink_secondary, metrics::TYPE_CAPTION)
                 .with_format(DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX),
         );
     } else {
         texts.push(
-            TextRun::new(
-                header,
-                "Click to switch",
-                p.ink_secondary,
-                metrics::TYPE_CAPTION,
-            )
-            .with_format(DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX),
+            TextRun::new(header, right_text, p.ink_secondary, metrics::TYPE_CAPTION)
+                .with_format(DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX),
         );
     }
 
@@ -846,14 +867,16 @@ fn compose_panel(view: &View<'_>, rect: (i32, i32, i32, i32)) -> Frame {
         let mut text_right = inner_right;
         if row.is_default {
             if profile_only {
+                let label_text = i18n::tr(lang, Key::Default);
+                let label_width = text_width(label_text, metrics::TYPE_CAPTION, 50);
                 let label = RECT {
-                    left: inner_right - 50,
+                    left: inner_right - label_width,
                     top,
                     right: inner_right,
                     bottom: top + ROW_HEIGHT,
                 };
                 texts.push(
-                    TextRun::new(label, "Default", p.ink_secondary, metrics::TYPE_CAPTION)
+                    TextRun::new(label, label_text, p.ink_secondary, metrics::TYPE_CAPTION)
                         .with_format(DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX),
                 );
                 text_right = label.left - 8;
@@ -904,7 +927,7 @@ fn compose_panel(view: &View<'_>, rect: (i32, i32, i32, i32)) -> Frame {
                     right: inner_right,
                     bottom: height - PANEL_PADDING,
                 },
-                "Change the device in Windows Settings. Levels still follow it.",
+                i18n::tr(lang, Key::WidgetSwitchInWindows),
                 p.ink_secondary,
                 metrics::TYPE_CAPTION,
             )
@@ -932,7 +955,12 @@ fn compose_panel(view: &View<'_>, rect: (i32, i32, i32, i32)) -> Frame {
         } else {
             p.ink_secondary
         };
-        texts.push(TextRun::new(footer, "Open panel", ink, metrics::TYPE_LABEL));
+        texts.push(TextRun::new(
+            footer,
+            i18n::tr(lang, Key::WidgetOpenPanel),
+            ink,
+            metrics::TYPE_LABEL,
+        ));
 
         if let Some(shortcut) = &view.info.shortcut {
             // A key-cap outline around the shortcut, sized to its text at
@@ -987,6 +1015,7 @@ fn repaint(hwnd: HWND) {
 
     let frame = compose(&View {
         palette: &palette,
+        lang: context.shared.lang(),
         area: work_area(),
         origin,
         rows: &rows,
@@ -1055,6 +1084,8 @@ fn build_window(origin: (i32, i32), palette: &Palette) -> Result<(HINSTANCE, HWN
 
     let frame = compose(&View {
         palette,
+        // The badge it starts as has no words.
+        lang: Lang::default(),
         area: work_area(),
         origin,
         rows: &[],
@@ -1580,9 +1611,10 @@ fn show_context_menu(hwnd: HWND) {
         return;
     };
 
-    // SAFETY: `menu` was just created, and the label is a static literal that
+    let label = windows::core::HSTRING::from(i18n::tr(context.shared.lang(), Key::WidgetHideIcon));
+    // SAFETY: `menu` was just created, and the label is a live string that
     // the system copies.
-    let appended = unsafe { AppendMenuW(menu, MF_STRING, HIDE_COMMAND_ID, w!("Hide icon")) };
+    let appended = unsafe { AppendMenuW(menu, MF_STRING, HIDE_COMMAND_ID, &label) };
 
     if appended.is_err() {
         // SAFETY: Destroying the menu created just above, which is not on
@@ -1684,6 +1716,7 @@ mod tests {
     ) -> View<'a> {
         View {
             palette: preset_palette(ThemeId::Violet, variant),
+            lang: Lang::En,
             area: Some(SCREEN),
             origin: (100, 100),
             rows,
@@ -1983,9 +2016,141 @@ mod tests {
             priority: Default::default(),
             revision: 1,
         };
-        let rows = rows_for(Some(&snapshot));
+        let rows = rows_for(Some(&snapshot), Lang::En);
         let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
         assert_eq!(names, ["speakers"]);
+    }
+
+    /// How tall `run`'s text comes out drawn in its own rectangle's width,
+    /// and how wide its widest line is.
+    fn drawn_extent(run: &TextRun) -> (i32, i32) {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, DeleteDC, DeleteObject, DrawTextW, SelectObject, DT_CALCRECT,
+            HGDIOBJ,
+        };
+        let font = crate::layered::create_font(run.size, run.weight, crate::layered::font_face());
+        let mut text = run.text.clone();
+        let mut rect = RECT {
+            right: run.rect.right - run.rect.left,
+            ..RECT::default()
+        };
+        // SAFETY: A memory context and a font made here, used to measure
+        // only, and both released before returning.
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let previous = SelectObject(dc, HGDIOBJ::from(font));
+            DrawTextW(dc, &mut text, &mut rect, run.format | DT_CALCRECT);
+            SelectObject(dc, previous);
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(HGDIOBJ::from(font));
+        }
+        (rect.right - rect.left, rect.bottom - rect.top)
+    }
+
+    /// Every line of the widget's own words fits where it is drawn, in
+    /// every language, with switching and in profile-only mode, and the
+    /// header's two halves never meet.
+    #[test]
+    fn the_widgets_words_fit_in_every_language() {
+        use crate::i18n::{tr, Key};
+        let mut long = Vec::new();
+        for lang in Lang::ALL {
+            for profile_only in [false, true] {
+                let list = rows(3);
+                let info = ListInfo {
+                    profile_only,
+                    shortcut: Some(hotkey::describe(
+                        lang,
+                        resonance_core::messages::HotkeyConfig::default(),
+                    )),
+                };
+                let frame = compose(&View {
+                    lang,
+                    ..view(&list, &info, Variant::Dark, None, ANIMATION_STEPS)
+                });
+                for run in &frame.texts {
+                    let text = String::from_utf16_lossy(&run.text);
+                    let (width, height) = drawn_extent(run);
+                    let room = (
+                        run.rect.right - run.rect.left,
+                        run.rect.bottom - run.rect.top,
+                    );
+                    if width > room.0 || height > room.1 {
+                        long.push(format!("{lang:?} {text}: {width}x{height} in {room:?}"));
+                    }
+                }
+                let header: Vec<&TextRun> = frame
+                    .texts
+                    .iter()
+                    .filter(|run| run.rect.top < ROWS_TOP && run.rect.bottom <= ROWS_TOP + 1)
+                    .collect();
+                let heading = header
+                    .iter()
+                    .find(|run| String::from_utf16_lossy(&run.text) == tr(lang, Key::OutputDevices))
+                    .expect("the heading");
+                let (heading_width, _) = drawn_extent(heading);
+                let right_word = if profile_only {
+                    Key::WidgetProfileOnly
+                } else {
+                    Key::WidgetClickToSwitch
+                };
+                let right = header
+                    .iter()
+                    .find(|run| String::from_utf16_lossy(&run.text) == tr(lang, right_word))
+                    .expect("the header's right half");
+                let (right_width, _) = drawn_extent(right);
+                assert!(
+                    heading.rect.left + heading_width + 8 <= right.rect.right - right_width,
+                    "{lang:?} the header's halves meet"
+                );
+            }
+            let placeholder = rows_for(None, lang);
+            assert_eq!(placeholder[0].name, tr(lang, Key::WidgetNoDevices));
+        }
+        assert!(long.is_empty(), "{}", long.join("\n"));
+    }
+
+    /// Draws the grown widget in every language, light and dark, with
+    /// switching and in profile-only mode, for a person to look at. Off by
+    /// default; run with
+    /// `RESONANCE_PREVIEW_DIR=<dir> cargo test -p resonance-ui widget_previews -- --ignored`.
+    #[test]
+    #[ignore = "writes preview images; run by hand"]
+    fn widget_previews() {
+        let Some(dir) = std::env::var_os("RESONANCE_PREVIEW_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("preview directory");
+        for lang in Lang::ALL {
+            for (variant_name, variant) in [("dark", Variant::Dark), ("light", Variant::Light)] {
+                for (mode, profile_only) in [("switch", false), ("profile-only", true)] {
+                    let list = rows(3);
+                    let info = ListInfo {
+                        profile_only,
+                        shortcut: Some(hotkey::describe(
+                            lang,
+                            resonance_core::messages::HotkeyConfig::default(),
+                        )),
+                    };
+                    let frame = compose(&View {
+                        lang,
+                        ..view(&list, &info, variant, Some(Zone::Footer), ANIMATION_STEPS)
+                    });
+                    let pixels = crate::layered::render_offscreen(&frame).expect("rendered");
+                    let code = format!("{lang:?}").to_lowercase();
+                    let path = dir.join(format!("{code}-widget-{mode}-{variant_name}.bmp"));
+                    let width = frame.canvas.width;
+                    crate::layered::write_bmp(&path, width, frame.canvas.height, |x, y| {
+                        let i = ((y * width + x) * 4) as usize;
+                        let a = u32::from(pixels[i + 3]);
+                        let over =
+                            |src: u8| (u32::from(src) + 0x6B * (255 - a) / 255).min(255) as u8;
+                        [over(pixels[i + 2]), over(pixels[i + 1]), over(pixels[i])]
+                    });
+                }
+            }
+        }
     }
 
     #[test]
