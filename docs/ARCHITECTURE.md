@@ -444,8 +444,12 @@ only thing that applies it, so the store keeps one owner.
   imported again: past the size limits below (device shortcuts count only
   when the settings are exported), or with nothing an import would take
   (`profile_transfer::has_content`, which the import goes by too). The worker refuses a target
-  that is one of the store's own files (`profiles.json`, `.bak`, `.tmp`,
-  compared as canonical paths, without regard to case), writes to a staging
+  that is one of the store's own files (`profiles.json`, `.bak`, `.tmp`),
+  compared by file identity (volume serial number and file index) when the
+  target exists, by its folder's identity and its name when it does not,
+  so a network share exposing the store's folder is no way around it, and
+  as canonical paths without regard to case where no identity can be read.
+  It writes to a staging
   file of its own (a fresh, uniquely named file, created exclusively, so no
   existing file is ever truncated) and moves it into place. The document is
   `{ "format": "resonance-profiles", "version": 1, "exported_at", "store" }`,
@@ -464,9 +468,11 @@ only thing that applies it, so the store keeps one owner.
   (`ImportSummary`: devices, entries, new, replaced, whether it holds
   settings, how many applications would play on another output after a
   Merge and after a Replace, a newly pending release included) without
-  changing anything. The parser refuses, before expanding anything, a
-  document over 8 MiB, 1,000 devices (or device shortcuts), 10,000 entries
-  or 10,000 application rules. A damaged record (an entry without a level
+  changing anything. The parser refuses a document over 8 MiB, and then,
+  in a first reading that counts as it goes and keeps nothing, one past
+  1,000 devices (or device shortcuts), 10,000 entries, 10,000 application
+  rules or 250,000 JSON values, at the record that crosses the limit; only
+  a document within them is built into a tree. A damaged record (an entry without a level
   in range, a mute or lock that is not a flag, a device that is not an
   object, settings that are not an object) is skipped, never read as a
   default full-volume entry, as is an entry or rule under a blank or `pid:`
@@ -493,9 +499,12 @@ only thing that applies it, so the store keeps one owner.
   the backup the import's own write rotates into `.bak` holds them; the
   import waits for that write (and any already in flight) and is refused as
   not saved if it fails, so the edits are never lost from both files. The
-  reducer then sends each playing application whose entry changed its
-  level (whatever the live view shows, since a restore may still be in
-  flight), restarts the lock's loop limit of those sessions only, and
+  reducer then sends every live session whose entry the file carries its
+  level, even when the saved level was already the same: a resync may have
+  saved it while an older restore is still queued, and an outside change
+  may have moved only one session of the application. The core runs
+  commands in order, so this write lands after any queued restore. It
+  restarts the lock's loop limit only of sessions whose entry changed, and
   routes applications whose rules changed. The import is written at once,
   and answered only when the persistence thread confirms that write; a
   failed write is answered as not saved (and retried as usual).
@@ -554,9 +563,16 @@ only thing that applies it, so the store keeps one owner.
 - **Last seen.** A saved row of an application that is not playing shows
   that time as a caption ("Seen 3 days ago") when it is known.
 
-The dialog's owner is shared with the worker and read right before the
-dialog is shown; it is used only if it is still a window of this process,
-since the panel may have closed meanwhile. A worker that cannot enter its
+The dialog's owner is shared with the worker as a `DialogOwner`. The
+worker pins it from before it reads the window's handle until `Show`
+returns, and the panel lets its window go before it closes; while a dialog
+holds the window, a close (the panel's own, its shortcut, Quit, or one
+Windows asks for) waits until the dialog has closed, so the handle can
+never be freed and given to another window under the dialog. A panel that
+has already let its window go owns no new dialog: it is shown without an
+owner. The pinned handle is still checked (a window, of this process)
+right before `Show`, for a window lost some other way; on any doubt the
+dialog has no owner. A worker that cannot enter its
 single-threaded apartment reports that instead of trying the dialog.
 The file dialogs sit behind the `FileDialogs` trait (`file_dialog.rs`), and
 the flow around them in `transfer.rs`; the tests replace the dialogs with a
