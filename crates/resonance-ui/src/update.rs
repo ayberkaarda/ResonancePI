@@ -1,9 +1,10 @@
 //! The opt-in update check: one HTTPS request to GitHub's releases API that
 //! says whether a newer release than this build exists.
 //!
-//! Off until the user turns it on. When it is on, it runs at most once a day,
-//! a little after startup; the settings view's "Check now" runs it at any
-//! time. It never downloads or installs anything: a newer release is named in
+//! Off until the user turns it on. When it is on, it runs a little after
+//! startup and then about once a day (when the last answer is 20 hours old)
+//! for as long as Resonance runs; the settings view's "Check now" runs it at
+//! any time. It never downloads or installs anything: a newer release is named in
 //! the settings view, with a link that opens its page in the browser, and
 //! announced once with a toast.
 //!
@@ -44,11 +45,17 @@ const RELEASE_PAGES: &str = "https://github.com/ayberkaarda/ResonancePI/releases
 /// The newest release's page, for a release remembered from an earlier run.
 pub(crate) const LATEST_RELEASE_PAGE: &str =
     "https://github.com/ayberkaarda/ResonancePI/releases/latest";
-/// How long a check stays fresh: the next automatic one is due a day later.
-pub(crate) const CHECK_INTERVAL: u64 = 24 * 60 * 60;
-/// How long after startup the automatic check waits, so a start at sign-in
-/// does not race the network coming up.
+/// How long a check stays fresh. A little under a day, so a machine started
+/// a little earlier each morning still checks every day, and never twice in
+/// one working day.
+pub(crate) const CHECK_INTERVAL: u64 = 20 * 60 * 60;
+/// How long after startup the automatic check first looks, so a start at
+/// sign-in does not race the network coming up.
 const STARTUP_DELAY: Duration = Duration::from_secs(20);
+/// How often the automatic check looks again while Resonance keeps running,
+/// so a session that lasts for days still checks daily. Looking costs a
+/// clock read; only a due check sends anything.
+const RECHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 /// The largest answer read; a release's description and its assets are far
 /// smaller.
 pub(crate) const MAX_ANSWER_BYTES: usize = 1024 * 1024;
@@ -300,8 +307,8 @@ pub(crate) fn judge(reply: Result<Reply, Failure>, current: &Version) -> Outcome
 // ------------------------------------------------------------ schedule
 
 /// Whether the automatic check is due at `now`, given when a check last got
-/// an answer (both in seconds since the Unix epoch): never checked, a day or
-/// more ago, or at a time still ahead of the clock, which only a clock that
+/// an answer (both in seconds since the Unix epoch): never checked,
+/// [`CHECK_INTERVAL`] or more ago, or at a time still ahead of the clock, which only a clock that
 /// was set back can leave behind and which would otherwise hold the check
 /// back until that day comes.
 pub(crate) fn is_due(last_checked: Option<u64>, now: u64) -> bool {
@@ -424,10 +431,10 @@ pub(crate) trait Fetch: Send + Sync {
     fn fetch(&self) -> Result<Reply, Failure>;
 }
 
-/// Whether a check runs by itself after startup or because the user asked.
+/// Whether a check runs by itself or because the user asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Trigger {
-    Startup,
+    Automatic,
     Manual,
 }
 
@@ -483,21 +490,32 @@ impl Checker {
         wake(&self.waker);
     }
 
-    /// The automatic check: when it is on and due, waits a little and then
-    /// checks, if it is still on and due and no check is running by then.
-    pub(crate) fn at_startup(&self) {
-        if !self.shared.updates.due(unix_now()) {
-            return;
-        }
+    /// Starts the automatic check's thread: a little after startup, and
+    /// every [`RECHECK_EVERY`] after that, it checks when the switch is on
+    /// and a check is due. It sleeps in between and lives as long as the
+    /// process.
+    pub(crate) fn start_automatic(&self) {
         let checker = self.clone();
         self.spawn(move || {
             std::thread::sleep(STARTUP_DELAY);
-            let updates = &checker.shared.updates;
-            if updates.due(unix_now()) && updates.begin() {
-                wake(&checker.waker);
-                checker.run(Trigger::Startup);
+            loop {
+                checker.automatic();
+                std::thread::sleep(RECHECK_EVERY);
             }
         });
+    }
+
+    /// One look of the automatic check, on the calling thread: checks when
+    /// the switch is on, a check is due and none is running. Returns whether
+    /// it checked.
+    pub(crate) fn automatic(&self) -> bool {
+        let updates = &self.shared.updates;
+        if !(updates.due(unix_now()) && updates.begin()) {
+            return false;
+        }
+        wake(&self.waker);
+        self.run(Trigger::Automatic);
+        true
     }
 
     fn spawn(&self, work: impl FnOnce() + Send + 'static) {
@@ -517,7 +535,8 @@ impl Checker {
     pub(crate) fn run(&self, trigger: Trigger) {
         let reply = self.fetch.fetch();
         // Only an answer counts as a check: one that never reached GitHub
-        // is tried again at the next start rather than a day later.
+        // is tried again at the automatic check's next look rather than a
+        // day later.
         let answered = reply.is_ok();
         let outcome = judge(reply, &Version::current());
         tracing::info!(?outcome, ?trigger, "update check finished");
@@ -534,7 +553,7 @@ impl Checker {
                 *lock(&updates.known) = Some(version.clone());
                 self.send(UiCommand::UpdateFound(version.clone()));
                 // The user who asked is looking at the answer already.
-                if trigger == Trigger::Startup {
+                if trigger == Trigger::Automatic {
                     self.announce(&version);
                 }
             }
@@ -1120,11 +1139,19 @@ mod tests {
 
     #[test]
     fn a_check_is_due_once_a_day() {
-        let day = CHECK_INTERVAL;
+        let hour = 60 * 60;
+        let day = 24 * hour;
         let now = 1_765_000_000;
         assert!(is_due(None, now), "never checked");
         assert!(!is_due(Some(now), now), "just checked");
-        assert!(!is_due(Some(now - day + 1), now), "a second short of a day");
+        assert!(!is_due(Some(now - 12 * hour), now), "half a day ago");
+        assert!(
+            !is_due(Some(now - 20 * hour + 1), now),
+            "a second short of 20 h"
+        );
+        assert!(is_due(Some(now - 20 * hour), now), "20 h ago");
+        // A machine started a little earlier each day still checks daily.
+        assert!(is_due(Some(now - day + 60), now), "a minute short of a day");
         assert!(is_due(Some(now - day), now), "a day ago");
         assert!(is_due(Some(now - 30 * day), now), "a month ago");
         // A time ahead of the clock: the clock was set back.
@@ -1132,6 +1159,27 @@ mod tests {
         assert!(is_due(Some(u64::MAX), now));
         assert!(!is_due(Some(0), 0));
         assert!(is_due(Some(0), day));
+    }
+
+    /// The automatic check runs when it is on and due, and then not again
+    /// until it is due once more; off, it asks nothing.
+    #[test]
+    fn the_automatic_check_runs_only_when_on_and_due() {
+        let (checker, canned, _rx) = checker(reply(404, None, ""), Updates::default());
+        assert!(!checker.automatic(), "off");
+        assert_eq!(canned.calls.load(Ordering::Relaxed), 0);
+
+        checker.shared.updates.set_enabled(true);
+        assert!(checker.automatic(), "on and never checked");
+        assert_eq!(canned.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(checker.shared.updates.status(), Status::UpToDate);
+        assert!(!checker.automatic(), "checked just now");
+        assert_eq!(canned.calls.load(Ordering::Relaxed), 1);
+
+        // Due again once the last answer is old enough.
+        *lock(&checker.shared.updates.last_checked) = Some(unix_now() - CHECK_INTERVAL);
+        assert!(checker.automatic());
+        assert_eq!(canned.calls.load(Ordering::Relaxed), 2);
     }
 
     // ----------------------------------------------------------- checker
@@ -1184,7 +1232,7 @@ mod tests {
 
         // The same release again is not recorded again.
         assert!(updates.begin());
-        checker.run(Trigger::Startup);
+        checker.run(Trigger::Automatic);
         let commands: Vec<_> = rx.try_iter().collect();
         assert_eq!(commands.len(), 1);
         assert!(matches!(commands[0], UiCommand::UpdateChecked(_)));
@@ -1198,7 +1246,7 @@ mod tests {
     fn a_check_that_never_reached_github_is_not_recorded() {
         let (checker, _, rx) = checker(Err(Failure::Offline), Updates::new(true, None, None));
         assert!(checker.shared.updates.begin());
-        checker.run(Trigger::Startup);
+        checker.run(Trigger::Automatic);
         assert_eq!(
             checker.shared.updates.status(),
             Status::Failed(Failure::Offline)
@@ -1247,7 +1295,7 @@ mod tests {
     fn a_rate_limited_check_counts_as_a_check() {
         let (checker, _, rx) = checker(reply(403, Some(0), "{}"), Updates::new(true, None, None));
         assert!(checker.shared.updates.begin());
-        checker.run(Trigger::Startup);
+        checker.run(Trigger::Automatic);
         assert_eq!(
             checker.shared.updates.status(),
             Status::Failed(Failure::RateLimited)
@@ -1269,12 +1317,6 @@ mod tests {
             "checked a minute ago"
         );
         assert!(Updates::new(true, Some(now - CHECK_INTERVAL), None).due(now));
-
-        // Off, it starts nothing at all.
-        let (checker, canned, _rx) = checker(Err(Failure::Offline), Updates::default());
-        checker.at_startup();
-        assert_eq!(checker.shared.updates.status(), Status::Idle);
-        assert_eq!(canned.calls.load(Ordering::Relaxed), 0);
     }
 
     #[test]
