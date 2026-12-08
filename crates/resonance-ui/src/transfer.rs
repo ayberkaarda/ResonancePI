@@ -443,19 +443,24 @@ fn file_name(path: &Path) -> String {
 /// exist yet. Canonical paths, without regard to case, remain the fallback
 /// where an identity cannot be read.
 fn is_protected(target: &Path, protected: &[PathBuf]) -> bool {
-    let same_name = |a: &Path, b: &Path| match (a.file_name(), b.file_name()) {
-        (Some(a), Some(b)) => {
-            a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-        }
-        _ => false,
+    // Windows drops trailing dots and spaces from a name: `profiles.json.`
+    // is `profiles.json`.
+    let trimmed = target.file_name().map(|name| {
+        let name = name.to_string_lossy();
+        target.with_file_name(name.trim_end_matches(['.', ' ']))
+    });
+    let target = trimmed.as_deref().unwrap_or(target);
+    let name = |path: &Path| path.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let same = |a: &Option<identity::Identity>, b: Option<identity::Identity>| {
+        a.as_ref().zip(b).is_some_and(|(a, b)| a.same(&b))
     };
     let target_id = identity::of(target);
     let target_folder = folder(target).and_then(identity::of);
     let by_identity = protected.iter().any(|path| {
-        let same_file = target_id.is_some() && identity::of(path) == target_id;
-        let same_place = target_folder.is_some()
-            && same_name(target, path)
-            && folder(path).and_then(identity::of) == target_folder;
+        let same_file = same(&target_id, identity::of(path));
+        let same_place = name(target).is_some()
+            && name(target) == name(path)
+            && same(&target_folder, folder(path).and_then(identity::of));
         same_file || same_place
     });
     by_identity || same_canonical_path(target, protected)
@@ -497,15 +502,45 @@ mod identity {
 
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
-    /// The volume serial number and file index of what `path` names, read
-    /// through a handle that asks for no access and shares everything, so
-    /// it never stands in the way of a writer. `None` when there is nothing
-    /// there or it cannot be opened.
-    pub(super) fn of(path: &Path) -> Option<(u32, u64)> {
+    /// A file's identity: the volume serial number with the 128-bit file
+    /// id (`FILE_ID_INFO`), and with the 64-bit file index, as far as the
+    /// file system gives them. A zero id is taken as unknown: some network
+    /// servers answer with one for every file.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct Identity {
+        full: Option<(u64, u128)>,
+        basic: Option<(u32, u64)>,
+    }
+
+    impl Identity {
+        pub(super) fn from_parts(full: Option<(u64, u128)>, basic: Option<(u32, u64)>) -> Self {
+            Self {
+                full: full.filter(|(_, id)| *id != 0),
+                basic: basic.filter(|(_, index)| *index != 0),
+            }
+        }
+
+        /// Whether both name the same file, by the widest identity both
+        /// have; never when neither is known on both sides.
+        pub(super) fn same(&self, other: &Self) -> bool {
+            match ((self.full, other.full), (self.basic, other.basic)) {
+                ((Some(a), Some(b)), _) => a == b,
+                (_, (Some(a), Some(b))) => a == b,
+                _ => false,
+            }
+        }
+    }
+
+    /// The identity of what `path` names, read through a handle that asks
+    /// for no access and shares everything, so it never stands in the way
+    /// of a writer. `None` when there is nothing there, it cannot be
+    /// opened, or the file system gives no usable id.
+    pub(super) fn of(path: &Path) -> Option<Identity> {
         let file = std::fs::OpenOptions::new()
             .access_mode(0)
             .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
@@ -513,12 +548,38 @@ mod identity {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
             .open(path)
             .ok()?;
+        let handle = HANDLE(file.as_raw_handle());
+
+        let mut ex = FILE_ID_INFO::default();
+        // SAFETY: The handle is open for the whole call, and `ex` is a valid
+        // place of the size given for the class asked for.
+        let full = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileIdInfo,
+                (&raw mut ex).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        }
+        .ok()
+        .map(|()| {
+            (
+                ex.VolumeSerialNumber,
+                u128::from_le_bytes(ex.FileId.Identifier),
+            )
+        });
+
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: The handle is open for the whole call and `info` is a
-        // valid place for the answer.
-        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
-        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-        Some((info.dwVolumeSerialNumber, index))
+        // SAFETY: As above; `info` is a valid place for the answer.
+        let basic = unsafe { GetFileInformationByHandle(handle, &mut info) }
+            .ok()
+            .map(|()| {
+                let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+                (info.dwVolumeSerialNumber, index)
+            });
+
+        let identity = Identity::from_parts(full, basic);
+        (identity.full.is_some() || identity.basic.is_some()).then_some(identity)
     }
 }
 
@@ -772,9 +833,11 @@ mod tests {
         std::fs::write(&store, "{}").unwrap();
         let protected = vec![store.clone(), dir.join("profiles.json.bak")];
 
-        let local = dir.to_string_lossy().into_owned();
-        let (drive, rest) = local.split_once(":\\").expect("a drive path");
-        let share = PathBuf::from(format!(r"\\localhost\{drive}$\{rest}"));
+        let Some(share) = admin_share(&dir) else {
+            eprintln!("skipped: the temporary folder is not on a drive letter");
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        };
         if std::fs::metadata(share.join("profiles.json")).is_err() {
             eprintln!("skipped: the administrative share is not reachable here");
             let _ = std::fs::remove_dir_all(dir);
@@ -784,6 +847,58 @@ mod tests {
         assert!(is_protected(&share.join("PROFILES.JSON.BAK"), &protected));
         assert!(!is_protected(&share.join("other.json"), &protected));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The same folder through the administrative share of its drive, or
+    /// `None` for a folder that is not on a drive letter.
+    fn admin_share(dir: &Path) -> Option<PathBuf> {
+        let local = dir.to_str()?;
+        let (drive, rest) = local.split_once(":\\")?;
+        let letter = drive.len() == 1 && drive.chars().all(|c| c.is_ascii_alphabetic());
+        letter.then(|| PathBuf::from(format!(r"\\localhost\{drive}$\{rest}")))
+    }
+
+    #[test]
+    fn only_a_drive_folder_has_an_administrative_share() {
+        assert_eq!(
+            admin_share(Path::new(r"C:\Temp\x")),
+            Some(PathBuf::from(r"\\localhost\C$\Temp\x"))
+        );
+        assert_eq!(admin_share(Path::new(r"\\server\share\x")), None);
+        assert_eq!(admin_share(Path::new(r"\\?\C:\Temp\x")), None);
+    }
+
+    /// Windows drops trailing dots and spaces from a name, so these name
+    /// the store's backup even while it does not exist yet.
+    #[test]
+    fn trailing_dots_and_spaces_do_not_hide_a_store_file() {
+        let dir = scratch("trailing");
+        let protected = vec![dir.join("profiles.json"), dir.join("profiles.json.bak")];
+        for name in [
+            "profiles.json.bak.",
+            "profiles.json.bak ",
+            "profiles.json.bak . .",
+        ] {
+            assert!(is_protected(&dir.join(name), &protected), "{name:?}");
+        }
+        assert!(!is_protected(&dir.join("profiles.json.bak2"), &protected));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The 128-bit identity decides when both sides have it, the 64-bit
+    /// one only otherwise, and a zero id is no identity at all.
+    #[test]
+    fn identities_compare_by_the_widest_both_have() {
+        use identity::Identity;
+        let both = |id: u128, index: u64| Identity::from_parts(Some((9, id)), Some((9, index)));
+        assert!(both(5, 1).same(&both(5, 1)));
+        assert!(!both(5, 1).same(&both(6, 1)), "the 128-bit ids differ");
+        let basic = Identity::from_parts(None, Some((9, 1)));
+        assert!(basic.same(&both(5, 1)), "only the 64-bit one is on both");
+        let zero = Identity::from_parts(Some((9, 0)), Some((9, 0)));
+        assert!(!zero.same(&zero), "a zero id says nothing");
+        let none = Identity::from_parts(None, None);
+        assert!(!none.same(&none));
     }
 
     #[test]
