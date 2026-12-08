@@ -343,6 +343,17 @@ impl OverlayState {
         self.owner_window.publish(window);
     }
 
+    /// Whether the panel may take `exit` now. Never while a file dialog
+    /// its window owns is open; a quit also waits for an export or import
+    /// in flight, so the backend is not stopped before it has answered and
+    /// a file the user chose is never silently left unwritten.
+    pub(crate) fn may_exit(&self, exit: crate::app::Exit) -> bool {
+        if self.owner_window.is_pinned() {
+            return false;
+        }
+        exit != crate::app::Exit::Quit || self.transfer.busy.is_none()
+    }
+
     /// Lets the window go before it closes; `false` while a file dialog it
     /// owns is open, and the window must stay until that dialog closes.
     pub(crate) fn release_owner_window(&mut self) -> bool {
@@ -9032,6 +9043,32 @@ mod tests {
         s.set_snapshot(snap);
         s.view = View::Profiles;
         (s, rx, dialogs)
+    }
+
+    /// Quit waits for a dialog the panel owns and for a transfer in flight,
+    /// so an export the user confirmed is never dropped by a stopping
+    /// backend; a close waits for the dialog only.
+    #[test]
+    fn quit_waits_for_the_dialog_and_the_transfer() {
+        let (mut s, _rx, _dialogs) = profiles_state(vec![]);
+        s.set_owner_window(1);
+        assert!(s.may_exit(crate::app::Exit::Quit));
+
+        let pin = s.owner_window.pin().unwrap();
+        assert!(!s.may_exit(crate::app::Exit::Quit));
+        assert!(!s.may_exit(crate::app::Exit::Close));
+        drop(pin);
+
+        s.set_owner_window(1);
+        s.transfer.busy = Some(transfer::Busy::Exporting);
+        assert!(
+            !s.may_exit(crate::app::Exit::Quit),
+            "the export is in flight"
+        );
+        assert!(
+            s.may_exit(crate::app::Exit::Close),
+            "a close leaves it running"
+        );
     }
 
     /// Draws frames until `done` holds, for what a worker thread brings back.
