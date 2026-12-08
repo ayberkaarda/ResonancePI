@@ -12,7 +12,7 @@ English | [Türkçe](README.tr.md)
 [![cargo deny](https://img.shields.io/github/check-runs/ayberkaarda/ResonancePI/main?nameFilter=cargo%20deny&label=cargo%20deny)](https://github.com/ayberkaarda/ResonancePI/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-<img src="docs/images/hero-panel.png" alt="Two Resonance panels side by side. Left, dark: the Headphones output with Spotify, Discord and Firefox on volume sliders and a saved level for Zoom, which is not playing. Right, light: the same panel with Spotify's rules open, Lock volume switched on and the Play on list showing Default, Speakers, Headphones and USB Headset" width="900">
+<img src="docs/images/hero-panel.png" alt="Two Resonance panels side by side. Left, dark: the Headphones output with Spotify, Discord and Chrome on volume sliders and a saved level for Microsoft Edge, which is not playing. Right, light: the same panel with Spotify's rules open, Lock volume switched on and the Play on list showing Default, Speakers, Headphones and USB Headset" width="900">
 
 </div>
 
@@ -90,19 +90,19 @@ Windows calls back on its own threads; those callbacks only queue an `AudioEvent
 
 ## Screenshots
 
-Every image is drawn offscreen, without opening a window, by the app's own drawing code (the egui panel rasterised from its own tessellation, the widget and toast through GDI) with sample devices and apps; app icons show as letter tiles because the sample has none. They come from the `readme_previews`, `readme_widget_previews` and `readme_toast_previews` tests in `crates/resonance-ui`.
+Every image is drawn offscreen, without opening a window, by the app's own drawing code (the egui panel rasterised from its own tessellation, the widget and toast through GDI) from a sample machine; the app icons are read from the programs installed where the images are made. They come from the `readme_previews`, `readme_widget_previews` and `readme_toast_previews` tests in `crates/resonance-ui`.
 
 ### Panel, outputs
 
 | Light | Dark |
 |---|---|
-| ![Panel with the Headphones output: Spotify with a locked level, Discord, Firefox not saved yet, and Zoom saved but not playing, light](docs/images/panel-outputs-light.png) | ![Panel with the Headphones output, dark](docs/images/panel-outputs-dark.png) |
+| ![Panel with the Headphones output: Spotify with a locked level, Discord, Chrome not saved yet, and Microsoft Edge saved but not playing, light](docs/images/panel-outputs-light.png) | ![Panel with the Headphones output, dark](docs/images/panel-outputs-dark.png) |
 
 ### Panel, inputs
 
 | Light | Dark |
 |---|---|
-| ![Input view of the default microphone with Discord and Firefox recording at the same level and the note that the microphone has one level, light](docs/images/panel-inputs-light.png) | ![Input view of the default microphone, dark](docs/images/panel-inputs-dark.png) |
+| ![Input view of the default microphone with Discord and Chrome recording at the same level and the note that the microphone has one level, light](docs/images/panel-inputs-light.png) | ![Input view of the default microphone, dark](docs/images/panel-inputs-dark.png) |
 
 ### App rules: volume lock and output
 
