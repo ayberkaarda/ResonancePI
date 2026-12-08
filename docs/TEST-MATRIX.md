@@ -291,6 +291,29 @@ default is *pending* until run on a desktop. Policy: ADR-0008.
 | A build without the `switching` feature hides the Device priority row | Manual, default-feature build | *pending* |
 | The Device priority view renders and responds at 100%, 125% and 150% DPI | Manual, release build | *pending* |
 
+## Localization
+
+Rows marked *passing* are covered by the automated suites; everything that
+needs a real desktop, a real tray or another display scale is *pending*.
+
+| Test | Method | Result |
+|---|---|---|
+| Every key has text in all five languages, no stray spaces; placeholders match English and are numbered from zero; translations stay near the English length | `i18n::tests` | Passing |
+| The Windows display language maps by primary language (every regional variant), anything else falls back to English; the setting resolves against it | `i18n::tests`, `tests` in `resonance-ui/src/lib.rs` | Passing |
+| A document without `language`, with an unknown code or a wrong type loads as System and keeps the other settings; every language round-trips; `SetLanguage` is stored; an import brings the file's language | `store::tests`, `manager::tests`, `tests` in `resonance-ui/src/lib.rs` | Passing |
+| No capitalised string literal outside the catalog in the interface's code (short allowlist) | `tests::user_facing_words_live_only_in_the_catalog` | Passing |
+| Every view and state in every language keeps the interface's own words whole (embedded face, 100% DPI) | `overlay::tests::every_view_fits_in_every_language` | Passing |
+| The widget's words fit their rectangles and its header halves never meet; the toast's own words fit the widest toast, every language (GDI measurement) | `widget::tests`, `toast::tests` | Passing |
+| Picking a language in the panel applies at once, is stored, and Escape lands on its row; a report already shown is reworded | `overlay::tests` (headless) | Passing |
+| The tray menu re-labels itself in the new language before it opens | `tray::tests` (menu items, no icon shown) | Passing |
+| Shortcut key names per language (`Strg+Umschalt+Leertaste`, `Ctrl+Maj+Espace`) | `hotkey::tests` | Passing |
+| Key views (apps, rules, inputs, settings, shortcuts, appearance, profiles, import, device priority, language) and the widget in all five languages, dark and light | Offscreen renders (`language_previews`, `widget_previews`, run by hand) | Matches the design |
+| Switching the language in the panel changes the panel, the corner icon, the tray menu and the next toast live, without a restart | Manual, release build | *pending* |
+| The tray menu shows the new language the next time it is opened, also when the language changed from an import | Manual, release build | *pending* |
+| With the setting on System, a Turkish, German, French or Spanish Windows display language is picked up at startup, any other shows English | Manual, display language changed in Windows Settings | *pending* |
+| The Save and Open dialogs show their title and file types in the chosen language | Manual, release build | *pending* |
+| German at 100%, 125% and 150% DPI: no word cut short in the panel, widget, tray menu or toasts | Manual, release build, display scale changed in Windows Settings | *pending* |
+
 ## Known limitations carried into the release
 
 See `README.md`'s "Known limitations" section: `IPolicyConfig` dependency
