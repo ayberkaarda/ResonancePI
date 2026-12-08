@@ -2161,4 +2161,73 @@ mod tests {
         );
         assert_eq!(panel_height(0, false), panel_height(1, false));
     }
+
+    /// Draws the widget for the README: at rest, and grown under the pointer
+    /// with the README's three outputs, in light and dark, in English and
+    /// Turkish, with its transparency. Off by default; run with
+    /// `RESONANCE_PREVIEW_DIR=<dir> cargo test -p resonance-ui readme_widget_previews -- --ignored`.
+    #[test]
+    #[ignore = "writes preview images; run by hand"]
+    fn readme_widget_previews() {
+        let Some(dir) = std::env::var_os("RESONANCE_PREVIEW_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("preview directory");
+        // The outputs as a Windows in English, or in Turkish, names them.
+        let list = |names: [&str; 3]| -> Vec<Row> {
+            ["spk", "hp", "usb"]
+                .into_iter()
+                .zip(names)
+                .map(|(id, name)| Row {
+                    id: Some(EndpointId::from(id)),
+                    name: name.to_owned(),
+                    is_default: id == "hp",
+                })
+                .collect()
+        };
+        let english = list([
+            "Speakers (High Definition Audio Device)",
+            "Headphones (Bluetooth)",
+            "USB Headset (USB Audio Device)",
+        ]);
+        let turkish = list([
+            "Hoparlörler (High Definition Audio Aygıtı)",
+            "Kulaklık (Bluetooth)",
+            "USB Kulaklık Seti (USB Ses Aygıtı)",
+        ]);
+        let write = |frame: &Frame, file: String| {
+            let pixels = crate::layered::render_offscreen(frame).expect("rendered");
+            crate::layered::write_png(
+                &dir.join(file),
+                frame.canvas.width,
+                frame.canvas.height,
+                &crate::layered::straight_rgba(&pixels),
+            );
+        };
+        for (variant_name, variant) in [("light", Variant::Light), ("dark", Variant::Dark)] {
+            let info = ListInfo {
+                profile_only: false,
+                shortcut: None,
+            };
+            write(
+                &compose(&view(&english, &info, variant, None, 0)),
+                format!("widget-rest-{variant_name}.png"),
+            );
+            for (lang, suffix, list) in [(Lang::En, "", &english), (Lang::Tr, "-tr", &turkish)] {
+                let info = ListInfo {
+                    profile_only: false,
+                    shortcut: Some(hotkey::describe(
+                        lang,
+                        resonance_core::messages::HotkeyConfig::default(),
+                    )),
+                };
+                let frame = compose(&View {
+                    lang,
+                    ..view(list, &info, variant, Some(Zone::Row(2)), ANIMATION_STEPS)
+                });
+                write(&frame, format!("widget-hover{suffix}-{variant_name}.png"));
+            }
+        }
+    }
 }

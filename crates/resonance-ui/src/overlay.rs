@@ -7868,10 +7868,25 @@ mod tests {
     struct Preview {
         ctx: egui::Context,
         textures: std::collections::HashMap<egui::TextureId, (usize, usize, Vec<Color32>)>,
+        /// Physical pixels per point, as on a display scaled to that factor.
+        scale: f32,
+    }
+
+    /// A rasterised panel: its size in pixels and its premultiplied RGBA,
+    /// each channel from 0 to 255.
+    struct Raster {
+        width: usize,
+        height: usize,
+        pixels: Vec<[f32; 4]>,
     }
 
     impl Preview {
         fn new(state: &OverlayState) -> Self {
+            Self::scaled(state, 1.0)
+        }
+
+        /// A preview drawn at `scale` physical pixels per point.
+        fn scaled(state: &OverlayState, scale: f32) -> Self {
             let ctx = egui::Context::default();
             crate::app::install_fonts(&ctx);
             let appearance = &state.shared.appearance;
@@ -7879,6 +7894,7 @@ mod tests {
             Self {
                 ctx,
                 textures: std::collections::HashMap::new(),
+                scale,
             }
         }
 
@@ -7887,11 +7903,15 @@ mod tests {
             state: &mut OverlayState,
             events: Vec<egui::Event>,
         ) -> egui::FullOutput {
-            let raw = egui::RawInput {
+            let mut raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window_size(false))),
                 events,
                 ..Default::default()
             };
+            raw.viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(self.scale);
             let mut icons = IconLoader::new(Arc::new(std::sync::Mutex::new(None)));
             let mut output = self.ctx.run_ui(raw, |ui| draw(ui, state, &mut icons));
             for (id, deltas) in &output.textures_delta.set {
@@ -7921,28 +7941,57 @@ mod tests {
         /// Settles the layout for a few frames, then rasterises the last
         /// one over `backdrop` and writes it to `path`.
         fn write(&mut self, state: &mut OverlayState, backdrop: Color32, path: &std::path::Path) {
+            let Raster {
+                width: w,
+                height: h,
+                pixels: canvas,
+            } = self.rasterise(state, Some(backdrop));
+            crate::layered::write_bmp(path, w as u32, h as u32, |x, y| {
+                let c = canvas[y as usize * w + x as usize];
+                [
+                    c[0].clamp(0.0, 255.0) as u8,
+                    c[1].clamp(0.0, 255.0) as u8,
+                    c[2].clamp(0.0, 255.0) as u8,
+                ]
+            });
+        }
+
+        /// Settles the layout for a few frames, then rasterises the last
+        /// one at the preview's scale, over `backdrop` or, without one, over
+        /// nothing: the margin around the panel keeps only its shadow.
+        fn rasterise(&mut self, state: &mut OverlayState, backdrop: Option<Color32>) -> Raster {
             self.frame(state, Vec::new());
             self.frame(state, Vec::new());
             let output = self.frame(state, Vec::new());
-            let size = window_size(false);
-            let (w, h) = (size.x as usize, size.y as usize);
-            let mut canvas = vec![
-                [
-                    f32::from(backdrop.r()),
-                    f32::from(backdrop.g()),
-                    f32::from(backdrop.b())
-                ];
-                w * h
-            ];
-            let primitives = self.ctx.tessellate(output.shapes, 1.0);
+            let scale = self.scale;
+            let size = window_size(false) * scale;
+            let (w, h) = (size.x.round() as usize, size.y.round() as usize);
+            let ground = backdrop.map_or([0.0; 4], |b| {
+                [f32::from(b.r()), f32::from(b.g()), f32::from(b.b()), 255.0]
+            });
+            let mut canvas = vec![ground; w * h];
+            let primitives = self.ctx.tessellate(output.shapes, scale);
             for primitive in primitives {
-                let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive else {
+                let egui::epaint::Primitive::Mesh(mut mesh) = primitive.primitive else {
                     continue;
                 };
                 let Some((tw, th, texture)) = self.textures.get(&mesh.texture_id) else {
                     continue;
                 };
-                let clip = primitive.clip_rect;
+                // Tessellation is in points; the canvas is in pixels.
+                for vertex in &mut mesh.vertices {
+                    vertex.pos = pos2(vertex.pos.x * scale, vertex.pos.y * scale);
+                }
+                let clip = Rect::from_min_max(
+                    pos2(
+                        primitive.clip_rect.min.x * scale,
+                        primitive.clip_rect.min.y * scale,
+                    ),
+                    pos2(
+                        primitive.clip_rect.max.x * scale,
+                        primitive.clip_rect.max.y * scale,
+                    ),
+                );
                 for tri in mesh.indices.as_chunks::<3>().0 {
                     let v = [
                         &mesh.vertices[tri[0] as usize],
@@ -8007,19 +8056,53 @@ mod tests {
                             dst[0] = channel(0, tex.r()) + dst[0] * (1.0 - a);
                             dst[1] = channel(1, tex.g()) + dst[1] * (1.0 - a);
                             dst[2] = channel(2, tex.b()) + dst[2] * (1.0 - a);
+                            dst[3] = a * 255.0 + dst[3] * (1.0 - a);
                         }
                     }
                 }
             }
-            crate::layered::write_bmp(path, w as u32, h as u32, |x, y| {
-                let c = canvas[y as usize * w + x as usize];
-                [
-                    c[0].clamp(0.0, 255.0) as u8,
-                    c[1].clamp(0.0, 255.0) as u8,
-                    c[2].clamp(0.0, 255.0) as u8,
-                ]
-            });
+            Raster {
+                width: w,
+                height: h,
+                pixels: canvas,
+            }
         }
+
+        /// Rasterises the panel over nothing and writes it to `path` as a
+        /// PNG with its transparency.
+        fn write_png(&mut self, state: &mut OverlayState, path: &std::path::Path) {
+            let raster = self.rasterise(state, None);
+            write_rasters_png(path, raster.width, raster.height, &[(0, 0, &raster)]);
+        }
+    }
+
+    /// Writes `rasters`, each at its offset, side by side on one transparent
+    /// canvas of `width` x `height` pixels, as a PNG.
+    fn write_rasters_png(
+        path: &std::path::Path,
+        width: usize,
+        height: usize,
+        rasters: &[(usize, usize, &Raster)],
+    ) {
+        let mut rgba = vec![0u8; width * height * 4];
+        for (left, top, raster) in rasters {
+            for y in 0..raster.height {
+                for x in 0..raster.width {
+                    let [r, g, b, a] = raster.pixels[y * raster.width + x];
+                    let i = ((top + y) * width + left + x) * 4;
+                    if a <= 0.0 {
+                        continue;
+                    }
+                    // Premultiplied in, straight out.
+                    let straight = |c: f32| (c * 255.0 / a).round().clamp(0.0, 255.0) as u8;
+                    rgba[i] = straight(r);
+                    rgba[i + 1] = straight(g);
+                    rgba[i + 2] = straight(b);
+                    rgba[i + 3] = a.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        crate::layered::write_png(path, width as u32, height as u32, &rgba);
     }
 
     /// Renders the shortcuts view in its states, and the settings view, for
@@ -10781,6 +10864,290 @@ mod tests {
             assert!(texts.iter().any(|t| t == new), "{texts:?}");
             assert!(texts.iter().any(|t| t == replaced), "{texts:?}");
             s.transfer.pending = None;
+        }
+    }
+
+    // --------------------------------------------------- README screenshots
+
+    /// The name Windows gives the README machine's device `id`, in the
+    /// language a Windows set to `lang` would.
+    fn readme_device(lang: Lang, id: &str) -> &'static str {
+        match (lang, id) {
+            (Lang::Tr, "spk") => "Hoparlörler (High Definition Audio Aygıtı)",
+            (Lang::Tr, "hp") => "Kulaklık (Bluetooth)",
+            (Lang::Tr, "usb") => "USB Kulaklık Seti (USB Ses Aygıtı)",
+            (Lang::Tr, "mic") => "Mikrofon (High Definition Audio Aygıtı)",
+            (Lang::Tr, "usbmic") => "Kulaklık Seti Mikrofonu (USB Ses Aygıtı)",
+            (Lang::Tr, "tv") => "TV (HDMI Ses)",
+            (_, "spk") => "Speakers (High Definition Audio Device)",
+            (_, "hp") => "Headphones (Bluetooth)",
+            (_, "usb") => "USB Headset (USB Audio Device)",
+            (_, "mic") => "Microphone (High Definition Audio Device)",
+            (_, "usbmic") => "Headset Microphone (USB Audio Device)",
+            (_, "tv") => "TV (HDMI Audio)",
+            _ => unreachable!("no such device: {id}"),
+        }
+    }
+
+    /// The machine the README's screenshots show: three outputs and two
+    /// microphones with plausible names, a few common apps, and nobody's
+    /// real device or file.
+    fn readme_snapshot(lang: Lang) -> Snapshot {
+        use resonance_core::messages::PrioritySnapshot;
+        let now = transfer::unix_now();
+        let name = |id: &str| readme_device(lang, id);
+        let mut snap = snapshot(
+            vec![
+                endpoint("spk", name("spk")),
+                endpoint("hp", name("hp")),
+                endpoint("usb", name("usb")),
+            ],
+            Some("hp"),
+            vec![
+                SessionView {
+                    volume: 0.42,
+                    pid: 1204,
+                    ..session("s1", "spotify.exe", "hp")
+                },
+                SessionView {
+                    volume: 0.8,
+                    pid: 2310,
+                    ..session("s2", "discord.exe", "hp")
+                },
+                SessionView {
+                    volume: 0.65,
+                    pid: 3388,
+                    ..session("s3", "firefox.exe", "hp")
+                },
+            ],
+        );
+        let saved = |process: &str, volume: f32, locked: bool, seen: Option<u64>| SavedEntryView {
+            endpoint: Arc::from("hp"),
+            process: Arc::from(process),
+            volume,
+            muted: false,
+            locked,
+            seen_at: seen,
+        };
+        // Spotify's level is locked; Zoom is saved and not playing.
+        snap.saved = Arc::from(vec![
+            saved("spotify.exe", 0.42, true, Some(now)),
+            saved("discord.exe", 0.8, false, Some(now)),
+            saved("zoom.exe", 0.55, false, Some(now - 2 * DAY)),
+        ]);
+        snap.routing_available = true;
+
+        let microphone = |id: &str, name: &str| EndpointView {
+            flow: Some(DataFlow::Capture),
+            ..endpoint(id, name)
+        };
+        snap.capture_endpoints = Arc::from(vec![
+            microphone("mic", name("mic")),
+            microphone("usbmic", name("usbmic")),
+        ]);
+        snap.capture_default = Some(Arc::from("mic"));
+        snap.capture_role_defaults = all_roles(Some("mic"));
+        // Windows ties every app's microphone level to the microphone's own,
+        // so the two read the same.
+        let mut sessions = snap.live_sessions.to_vec();
+        sessions.extend([
+            SessionView {
+                volume: 0.72,
+                pid: 2310,
+                ..session("i1", "discord.exe", "mic")
+            },
+            SessionView {
+                volume: 0.72,
+                pid: 3388,
+                ..session("i2", "firefox.exe", "mic")
+            },
+        ]);
+        snap.live_sessions = sessions.into();
+
+        snap.priority = Arc::new(PrioritySnapshot {
+            outputs: PriorityView {
+                enabled: true,
+                devices: vec![
+                    device("hp", name("hp"), true),
+                    device("usb", name("usb"), true),
+                    device("spk", name("spk"), true),
+                ],
+                others: vec![device("tv", name("tv"), false)],
+                status: PriorityStatus::Following(Arc::from("hp")),
+            },
+            inputs: PriorityView {
+                enabled: false,
+                devices: Vec::new(),
+                others: vec![
+                    device("mic", name("mic"), true),
+                    device("usbmic", name("usbmic"), true),
+                ],
+                status: PriorityStatus::Off,
+            },
+            last_event: None,
+            sequence: 0,
+        });
+
+        let mut entries: Vec<u64> = (0..14).map(|i| now - i * 2 * DAY).collect();
+        entries.extend([now - 120 * DAY, now - 150 * DAY]);
+        snap.stored_entries = entries.into();
+        snap.stored_devices = 3;
+        snap
+    }
+
+    /// A panel in `lang`, in `theme`'s `mode`, showing the README's machine
+    /// fully opaque, with its device shortcuts set.
+    fn readme_state(lang: Lang, mode: ThemeMode, theme: ThemeId) -> OverlayState {
+        let (mut s, _rx) = state_with_channel();
+        s.shared.set_language(setting_for(lang));
+        s.shared.appearance.set_mode(mode);
+        s.shared.appearance.set_theme(theme);
+        s.shared.appearance.set_accent(None);
+        s.set_opacity(1.0);
+        s.set_snapshot(readme_snapshot(lang));
+        s.start_recording(ShortcutAction::CycleDevice);
+        s.store_recorded(HotkeyConfig {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            win: false,
+            key: 0x4E,
+        });
+        for (id, key) in [("hp", 0x31), ("spk", 0x32)] {
+            s.start_recording(to(id));
+            s.store_recorded(HotkeyConfig {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                win: false,
+                key,
+            });
+        }
+        s
+    }
+
+    /// Draws the images the README shows: every view in light and dark, in
+    /// English and Turkish, at twice the size of a 100% display; the six
+    /// presets side by side; and the picture at the top. Off by default;
+    /// run with
+    /// `RESONANCE_PREVIEW_DIR=<dir> cargo test -p resonance-ui readme_previews -- --ignored`.
+    #[test]
+    #[ignore = "writes preview images; run by hand"]
+    fn readme_previews() {
+        let Some(dir) = std::env::var_os("RESONANCE_PREVIEW_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("preview directory");
+        const SCALE: f32 = 2.0;
+
+        for lang in [Lang::En, Lang::Tr] {
+            let suffix = match lang {
+                Lang::En => String::new(),
+                other => format!("-{}", format!("{other:?}").to_lowercase()),
+            };
+            for (variant, mode) in [("light", ThemeMode::Light), ("dark", ThemeMode::Dark)] {
+                let mut s = readme_state(lang, mode, ThemeId::Violet);
+                let mut preview = Preview::scaled(&s, SCALE);
+                let mut shot = |s: &mut OverlayState, name: &str| {
+                    let file = format!("{name}{suffix}-{variant}.png");
+                    preview.write_png(s, &dir.join(file));
+                };
+
+                s.view = View::Apps;
+                shot(&mut s, "panel-outputs");
+                s.toggle_rules(RulesRow::Session(Arc::from("s1")));
+                s.output_list_open = true;
+                shot(&mut s, "app-rules");
+                s.rules_open = None;
+                s.output_list_open = false;
+                s.set_flow(DataFlow::Capture);
+                shot(&mut s, "panel-inputs");
+                s.set_flow(DataFlow::Render);
+
+                s.view = View::Settings;
+                shot(&mut s, "settings");
+                s.view = View::Shortcuts;
+                shot(&mut s, "shortcuts");
+                s.view = View::Appearance;
+                shot(&mut s, "appearance");
+                s.view = View::Profiles;
+                s.transfer.status = Some(transfer::Status::Done(transfer::Message::SavedTo(
+                    "resonance-profiles-2026-12-01.json".to_owned(),
+                )));
+                shot(&mut s, "profiles");
+                s.transfer.status = None;
+                s.view = View::Priority;
+                shot(&mut s, "device-priority");
+                s.view = View::Language;
+                shot(&mut s, "language");
+
+                // The settings scrolled down to the updates card, with a
+                // newer release found.
+                s.shared.updates.set_enabled(true);
+                s.shared
+                    .updates
+                    .set_status(update::Status::Available(update::Release {
+                        version: update::Version::parse("v0.2.0").expect("a version"),
+                        page: update::LATEST_RELEASE_PAGE.to_owned(),
+                    }));
+                s.view = View::Settings;
+                let mut preview = Preview::scaled(&s, SCALE);
+                let wheel = egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -2000.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                };
+                let at = egui::Event::PointerMoved(pos2(170.0, 300.0));
+                for _ in 0..3 {
+                    preview.frame(&mut s, vec![at.clone(), wheel.clone()]);
+                }
+                preview.write_png(&mut s, &dir.join(format!("updates{suffix}-{variant}.png")));
+            }
+        }
+
+        // The six presets, two to a row, in each variant.
+        for (variant, mode) in [("light", ThemeMode::Light), ("dark", ThemeMode::Dark)] {
+            let rasters: Vec<Raster> = ThemeId::ALL
+                .iter()
+                .map(|&theme| {
+                    let mut s = readme_state(Lang::En, mode, theme);
+                    Preview::new(&s).rasterise(&mut s, None)
+                })
+                .collect();
+            let (w, h, gap) = (rasters[0].width, rasters[0].height, 16);
+            let placed: Vec<(usize, usize, &Raster)> = rasters
+                .iter()
+                .enumerate()
+                .map(|(i, r)| ((i % 2) * (w + gap), (i / 2) * (h + gap), r))
+                .collect();
+            let rows = rasters.len().div_ceil(2);
+            write_rasters_png(
+                &dir.join(format!("themes-{variant}.png")),
+                2 * w + gap,
+                rows * h + (rows - 1) * gap,
+                &placed,
+            );
+        }
+
+        // The picture at the top: the outputs in dark beside an app's rules
+        // in light, about 900 pixels wide.
+        const HERO_SCALE: f32 = 1.25;
+        for (lang, suffix) in [(Lang::En, ""), (Lang::Tr, "-tr")] {
+            let mut dark = readme_state(lang, ThemeMode::Dark, ThemeId::Violet);
+            let left = Preview::scaled(&dark, HERO_SCALE).rasterise(&mut dark, None);
+            let mut light = readme_state(lang, ThemeMode::Light, ThemeId::Violet);
+            light.toggle_rules(RulesRow::Session(Arc::from("s1")));
+            light.output_list_open = true;
+            let right = Preview::scaled(&light, HERO_SCALE).rasterise(&mut light, None);
+            let gap = 24;
+            write_rasters_png(
+                &dir.join(format!("hero-panel{suffix}.png")),
+                left.width + gap + right.width,
+                left.height,
+                &[(0, 0, &left), (left.width + gap, 0, &right)],
+            );
         }
     }
 }

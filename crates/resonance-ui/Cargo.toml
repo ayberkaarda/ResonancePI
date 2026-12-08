@@ -76,3 +76,8 @@ windows = { version = "=0.62.2", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+# Writes the README's screenshots from the preview tests. Already part of the
+# build through eframe, so it adds no new crate.
+png = "0.18"
