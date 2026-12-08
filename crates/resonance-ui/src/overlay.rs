@@ -10941,9 +10941,6 @@ mod tests {
         let path = match process {
             "spotify.exe" => env("APPDATA")?.join(r"Spotify\Spotify.exe"),
             "chrome.exe" => env("ProgramFiles")?.join(r"Google\Chrome\Application\chrome.exe"),
-            "msedge.exe" => {
-                env("ProgramFiles(x86)")?.join(r"Microsoft\Edge\Application\msedge.exe")
-            }
             // Discord keeps each version in its own `app-<version>` folder.
             "discord.exe" => {
                 let root = env("LOCALAPPDATA")?.join("Discord");
@@ -11009,11 +11006,12 @@ mod tests {
             locked,
             seen_at: seen,
         };
-        // Spotify's level is locked; Edge is saved and not playing.
+        // Spotify's level is locked; Zoom is saved and not playing, so its row
+        // shows the initial tile and needs no installed program.
         snap.saved = Arc::from(vec![
             saved("spotify.exe", 0.42, true, Some(now)),
             saved("discord.exe", 0.8, false, Some(now)),
-            saved("msedge.exe", 0.55, false, Some(now - 2 * DAY)),
+            saved("zoom.exe", 0.55, false, Some(now - 2 * DAY)),
         ]);
         snap.routing_available = true;
 
