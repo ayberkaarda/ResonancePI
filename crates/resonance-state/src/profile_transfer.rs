@@ -310,6 +310,9 @@ struct Tally {
     device_hotkeys: usize,
 }
 
+/// Picks one count out of a [`Tally`].
+type Counter = fn(&mut Tally) -> &mut usize;
+
 /// What has been read so far; `over` once a limit was crossed, `foreign`
 /// once the document showed it is not a profile document.
 #[derive(Default)]
@@ -322,7 +325,7 @@ struct Counts {
 
 impl Counts {
     /// Counts one more in `section` and says whether it is within `limit`.
-    fn add(&mut self, section: Section, count: fn(&mut Tally) -> &mut usize, limit: usize) -> bool {
+    fn add(&mut self, section: Section, count: Counter, limit: usize) -> bool {
         let counter = count(&mut self.sections[section as usize]);
         *counter += 1;
         let within = *counter <= limit;
@@ -482,7 +485,7 @@ impl<'de> serde::de::Visitor<'de> for Scan<'_> {
             counts: &mut *counts,
         }
         .value(Kind::Map)?;
-        let counted: Option<(Section, fn(&mut Tally) -> &mut usize, usize)> = match place {
+        let counted: Option<(Section, Counter, usize)> = match place {
             Place::Endpoints(section) => {
                 Some((section, |t| &mut t.endpoints, MAX_IMPORT_ENDPOINTS))
             }
