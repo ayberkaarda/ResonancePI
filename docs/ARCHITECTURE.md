@@ -611,7 +611,10 @@ its executable path
 (and, for a packaged application, its AppUserModelID), extracts the icon at
 the slot's pixel size — the package logo through the shell first, then the
 executable's embedded icon, then the shell's image for the file — and hands
-straight RGBA back; the panel uploads it once as a texture cached by
+straight RGBA back. An executable's icon is extracted at 256 pixels and scaled
+down on the worker with alpha-weighted averaging, because Windows' own
+scaling to a size the file lacks darkens the edges against transparent
+black; the panel uploads it once as a texture cached by
 executable path (or package identity). The textures belong to the panel's
 window and are dropped with it, and while it is open the textures of
 programs whose sessions have ended are released at each new snapshot. The
