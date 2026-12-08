@@ -12,7 +12,7 @@
 [![cargo deny](https://img.shields.io/github/check-runs/ayberkaarda/ResonancePI/main?nameFilter=cargo%20deny&label=cargo%20deny)](https://github.com/ayberkaarda/ResonancePI/actions/workflows/ci.yml)
 [![Lisans: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#lisans)
 
-<img src="docs/images/hero-panel-tr.png" alt="Yan yana iki Resonance paneli. Solda, koyu: Kulaklık çıkışında Spotify, Discord ve Chrome ses düzeyi kaydırıcılarıyla, şu an çalmayan Microsoft Edge için kayıtlı bir ses düzeyi. Sağda, açık: aynı panelde Spotify’ın kuralları açık, Ses düzeyini kilitle açık ve Çıkış listesinde Varsayılan, Hoparlörler, Kulaklık ve USB Kulaklık Seti" width="900">
+<img src="docs/images/hero-panel-tr.png" alt="Yan yana iki Resonance paneli. Solda, koyu: Kulaklık çıkışında Spotify, Discord ve Chrome ses düzeyi kaydırıcılarıyla, şu an çalmayan Zoom için kayıtlı bir ses düzeyi. Sağda, açık: aynı panelde Spotify’ın kuralları açık, Ses düzeyini kilitle açık ve Çıkış listesinde Varsayılan, Hoparlörler, Kulaklık ve USB Kulaklık Seti" width="900">
 
 </div>
 
@@ -96,7 +96,7 @@ Görüntülerin hepsi, hiçbir pencere açılmadan, uygulamanın kendi çizim ko
 
 | Açık | Koyu |
 |---|---|
-| ![Kulaklık çıkışında panel: kilitli ses düzeyiyle Spotify, Discord, henüz kaydedilmemiş Chrome ve kayıtlı ama çalmayan Microsoft Edge, açık](docs/images/panel-outputs-tr-light.png) | ![Kulaklık çıkışında panel, koyu](docs/images/panel-outputs-tr-dark.png) |
+| ![Kulaklık çıkışında panel: kilitli ses düzeyiyle Spotify, Discord, henüz kaydedilmemiş Chrome ve kayıtlı ama çalmayan Zoom, açık](docs/images/panel-outputs-tr-light.png) | ![Kulaklık çıkışında panel, koyu](docs/images/panel-outputs-tr-dark.png) |
 
 ### Panel, girişler
 
