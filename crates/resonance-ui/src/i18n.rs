@@ -232,7 +232,7 @@ catalog! {
     MakeDefault => [
         "Make default",
         "Varsayılan yap",
-        "Als Standard",
+        "Als Standard festlegen",
         "Définir par défaut",
         "Predeterminar",
     ];
@@ -279,7 +279,7 @@ catalog! {
     ];
     SavedNotRecording => [
         "Saved, not recording",
-        "Kayıtlı, şu an kayıt yapmıyor",
+        "Kayıtlı, şu an ses almıyor",
         "Gespeichert, nimmt nicht auf",
         "Enregistrés, sans capture",
         "Guardados, sin grabar",
@@ -597,7 +597,7 @@ catalog! {
     ];
     ProfileOnlyShortcutHelp => [
         "Profile-only: device shortcuts can only explain.",
-        "Profil modunda kısayollar yalnızca bilgi verir.",
+        "Yalnızca profil modunda cihaz kısayolları sadece bilgi verir.",
         "Nur-Profil-Modus: Gerätekürzel geben nur Hinweise.",
         "Profils seuls : les raccourcis ne font qu’informer.",
         "Solo perfiles: los atajos solo informan.",
@@ -1072,7 +1072,7 @@ catalog! {
     CleanUpSection => ["Clean up", "Temizlik", "Bereinigen", "Nettoyage", "Limpieza"];
     CleanupNote => [
         "Checked each time Resonance starts. A level counts as seen whenever its app plays.",
-        "Resonance her açıldığında denetlenir. Uygulaması ses çaldığında düzey görülmüş sayılır.",
+        "Resonance her açıldığında denetlenir. Bir ses düzeyi, uygulaması her ses çaldığında görülmüş sayılır.",
         "Wird bei jedem Start von Resonance geprüft. Eine Lautstärke gilt als gesehen, sobald ihre App etwas abspielt.",
         "Vérifié à chaque démarrage de Resonance. Un volume compte comme vu dès que son application joue du son.",
         "Se comprueba cada vez que se inicia Resonance. Un volumen cuenta como visto cuando su aplicación suena.",
@@ -1263,21 +1263,21 @@ catalog! {
         "Mode d’importation",
         "Cómo importar",
     ];
-    Merge => ["Merge", "Birleştir", "Ergänzen", "Fusionner", "Añadir"];
+    Merge => ["Merge", "Birleştir", "Ergänzen", "Fusionner", "Combinar"];
     Replace => ["Replace", "Değiştir", "Ersetzen", "Remplacer", "Reemplazar"];
     AddToWhatIsSaved => [
         "Add to what is saved",
         "Kayıtlı olana ekle",
         "Vorhandenes ergänzen",
         "Ajouter à l’existant",
-        "Se suma a lo guardado",
+        "Suma a lo actual",
     ];
     ReplaceWhatIsSaved => [
         "Replace what is saved",
         "Kayıtlı olanı değiştir",
         "Vorhandenes ersetzen",
         "Remplacer l’existant",
-        "Sustituye lo guardado",
+        "Sustituye todo",
     ];
     AlsoImportSettings => [
         "Also import settings",
@@ -1438,7 +1438,7 @@ catalog! {
     ];
     NeedsNewerFormat => [
         "This file needs a newer Resonance (format {0}).",
-        "Daha yeni bir Resonance gerekiyor (biçim {0}).",
+        "Daha yeni bir Resonance sürümü gerekiyor (biçim {0}).",
         "Erfordert ein neueres Resonance (Format {0}).",
         "Nécessite un Resonance plus récent (format {0}).",
         "Necesita un Resonance más nuevo (formato {0}).",
@@ -1524,7 +1524,7 @@ catalog! {
     ];
     ToastCouldNotSwitch => [
         "Could not switch",
-        "Geçilemedi",
+        "Geçiş yapılamadı",
         "Wechsel fehlgeschlagen",
         "Changement impossible",
         "No se pudo cambiar",
@@ -1568,7 +1568,7 @@ catalog! {
         "The default kept changing",
         "Varsayılan sürekli değişti",
         "Standard wechselte ständig",
-        "Le défaut changeait sans cesse",
+        "Changements trop fréquents",
         "Demasiados cambios seguidos",
     ];
 
@@ -1610,7 +1610,7 @@ catalog! {
     ];
     WidgetClickToSwitch => [
         "Click to switch",
-        "Geçmek için tıklayın",
+        "Değiştirmek için tıklayın",
         "Zum Wechseln klicken",
         "Cliquez pour changer",
         "Haz clic para cambiar",
