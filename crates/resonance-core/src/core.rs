@@ -1216,6 +1216,10 @@ impl Drop for SessionHandle {
 /// would route the session a second time. A gate that is never opened (the
 /// session expired while it was hooked, or was hooked twice) drops what it
 /// holds, as the reducer never heard of the session.
+///
+/// No COM method is ever called while the lock is held: a callback waits on
+/// it, and the audio service may deliver that callback while holding a lock
+/// of its own that the method needs.
 struct SessionEventGate {
     tx: Sender<AudioEvent>,
     /// `Some` while closed, holding the events in arrival order.
@@ -1253,11 +1257,18 @@ impl SessionEventGate {
         self.open_with(|held| held);
     }
 
+    /// How many events are held so far. Taken before the session is read
+    /// again, it splits the held events into those the reading covers and
+    /// those that may have come after it.
+    fn held_count(&self) -> usize {
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.as_ref().map_or(0, Vec::len)
+    }
+
     /// Hands what was held to `settle`, sends what it returns, and lets every
     /// later event through. `settle` runs under the lock, so a callback that
-    /// fires meanwhile waits and is sent after it: whatever `settle` reads
-    /// is never sent after a later change. The lock is only ever waited on by
-    /// a callback, never by the core thread, so it cannot deadlock.
+    /// fires meanwhile waits and is sent after it; it must therefore never
+    /// call into COM (see the type's documentation).
     fn open_with(&self, settle: impl FnOnce(Vec<AudioEvent>) -> Vec<AudioEvent>) {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(queue) = held.take() {
@@ -1269,48 +1280,72 @@ impl SessionEventGate {
 }
 
 /// What the reducer is told after a session's announcement, from what its
-/// callbacks said while it was hooked (`held`) and a reading taken after
-/// them (`state`, `level`), against what the announcement carried
-/// (`reported`).
+/// callbacks said while it was hooked (`held`), a reading taken after the
+/// first `covered` of them (`state`, `level`), and what the announcement
+/// carried (`reported`). Pure, so it may run under the gate's lock.
 ///
-/// A held level or state change is already in the fresh reading, so it is
+/// A held level or state change from before the reading is in it, so it is
 /// not sent as such. Where the reading differs from the announcement, the
 /// state goes as a state change and the level as a reading
-/// (`SessionVolumeRead`), which a restore in flight does not record. An
-/// expiry or a disconnect is sent as it came: the session is over, and an
-/// expiry read without its callback is left to the callback still to come.
+/// (`SessionVolumeRead`), which a restore in flight does not record. A
+/// change held after the reading started may or may not be in it, so it is
+/// sent only where it differs from what the reducer has been told by then,
+/// a level again as a reading: the reducer's last word is the latest, and
+/// nothing it already has is repeated. An expiry or a disconnect is sent as
+/// it came: the session is over, and an expiry read without its callback is
+/// left to the callback still to come.
 fn settle_held_events(
     reported: &SessionInfo,
     state: SessionState,
     level: Option<(f32, bool)>,
     held: Vec<AudioEvent>,
+    covered: usize,
 ) -> Vec<AudioEvent> {
+    let instance = &reported.instance;
+    let mut told_state = reported.state;
+    let mut told_level = (reported.volume, reported.muted);
     let mut events = Vec::new();
-    if state != reported.state && state != SessionState::Expired {
-        events.push(AudioEvent::SessionStateChanged {
-            instance: reported.instance.clone(),
-            state,
-        });
-    }
-    if let Some((volume, muted)) = level {
-        if (volume, muted) != (reported.volume, reported.muted) {
+    let mut tell_state = |state: SessionState, events: &mut Vec<AudioEvent>| {
+        if state != told_state {
+            told_state = state;
+            events.push(AudioEvent::SessionStateChanged {
+                instance: instance.clone(),
+                state,
+            });
+        }
+    };
+    let mut tell_level = |volume: f32, muted: bool, events: &mut Vec<AudioEvent>| {
+        if (volume, muted) != told_level {
+            told_level = (volume, muted);
             events.push(AudioEvent::SessionVolumeRead {
-                instance: reported.instance.clone(),
+                instance: instance.clone(),
                 volume,
                 muted,
             });
         }
+    };
+
+    if state != SessionState::Expired {
+        tell_state(state, &mut events);
     }
-    events.extend(held.into_iter().filter(|event| {
-        matches!(
-            event,
+    if let Some((volume, muted)) = level {
+        tell_level(volume, muted, &mut events);
+    }
+    for (index, event) in held.into_iter().enumerate() {
+        match event {
             AudioEvent::SessionDisconnected { .. }
-                | AudioEvent::SessionStateChanged {
-                    state: SessionState::Expired,
-                    ..
-                }
-        )
-    }));
+            | AudioEvent::SessionStateChanged {
+                state: SessionState::Expired,
+                ..
+            } => events.push(event),
+            _ if index < covered => {}
+            AudioEvent::SessionStateChanged { state, .. } => tell_state(state, &mut events),
+            AudioEvent::SessionVolumeChanged { volume, muted, .. } => {
+                tell_level(volume, muted, &mut events);
+            }
+            other => events.push(other),
+        }
+    }
     events
 }
 
@@ -1603,11 +1638,15 @@ fn announce_session(tx: &Sender<AudioEvent>, info: SessionInfo, handle: &Session
         endpoint: info.endpoint.clone(),
         session: info,
     });
-    handle.events.open_with(|held| {
-        let state = session_state(&handle.control);
-        let level = handle.read_volume().ok();
-        settle_held_events(&reported, state, level, held)
-    });
+    // Read outside the gate's lock (see `SessionEventGate`). A callback that
+    // comes between the count and the lock is held after `covered`, and
+    // settled as possibly newer than the reading.
+    let covered = handle.events.held_count();
+    let state = session_state(&handle.control);
+    let level = handle.read_volume().ok();
+    handle
+        .events
+        .open_with(|held| settle_held_events(&reported, state, level, held, covered));
 }
 
 /// A session's state. One that cannot be read is taken as inactive, the
@@ -2509,6 +2548,16 @@ mod tests {
         sink: Mutex<Option<IAudioSessionEvents>>,
         registered: AtomicUsize,
         unregistered: AtomicUsize,
+        /// A gate whose lock must never be held while one of this session's
+        /// methods runs: a callback the audio service delivers then would
+        /// wait on it, and the service may hold a lock the method needs.
+        watched_gate: Mutex<Option<Arc<SessionEventGate>>>,
+        /// Methods called while the watched gate was locked, and in all.
+        calls_under_gate_lock: AtomicUsize,
+        reads: AtomicUsize,
+        /// A level its application sets while `GetMute` is being answered,
+        /// once: a change that comes after the level was read.
+        set_during_mute_read: Mutex<Option<f32>>,
     }
 
     impl ScriptedSession {
@@ -2520,6 +2569,26 @@ mod tests {
                 sink: Mutex::new(None),
                 registered: AtomicUsize::new(0),
                 unregistered: AtomicUsize::new(0),
+                watched_gate: Mutex::new(None),
+                calls_under_gate_lock: AtomicUsize::new(0),
+                reads: AtomicUsize::new(0),
+                set_during_mute_read: Mutex::new(None),
+            }
+        }
+
+        fn watch_gate(&self, gate: &Arc<SessionEventGate>) {
+            *self.watched_gate.lock().unwrap() = Some(Arc::clone(gate));
+        }
+
+        /// Notes a read, and whether the watched gate's lock was held.
+        fn read(&self) {
+            self.reads.fetch_add(1, AtomicOrdering::SeqCst);
+            let gate = self.watched_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                if gate.held.try_lock().is_err() {
+                    self.calls_under_gate_lock
+                        .fetch_add(1, AtomicOrdering::SeqCst);
+                }
             }
         }
 
@@ -2578,6 +2647,7 @@ mod tests {
     #[allow(non_snake_case)]
     impl IAudioSessionControl_Impl for ScriptedSession_Impl {
         fn GetState(&self) -> ComResult<AudioSessionState> {
+            self.read();
             Ok(*self.state.lock().unwrap())
         }
         fn GetDisplayName(&self) -> ComResult<PWSTR> {
@@ -2652,12 +2722,18 @@ mod tests {
             not_implemented()
         }
         fn GetMasterVolume(&self) -> ComResult<f32> {
+            self.read();
             Ok(*self.volume.lock().unwrap())
         }
         fn SetMute(&self, _mute: BOOL, _context: *const GUID) -> ComResult<()> {
             not_implemented()
         }
         fn GetMute(&self) -> ComResult<BOOL> {
+            self.read();
+            let later = self.set_during_mute_read.lock().unwrap().take();
+            if let Some(volume) = later {
+                self.change_volume(volume);
+            }
             Ok(false.into())
         }
     }
@@ -2841,6 +2917,107 @@ mod tests {
                 AudioEvent::SessionDisconnected { .. },
             ]
         ));
+    }
+
+    /// The session is read again when it is announced, but never while the
+    /// gate's lock is held: a callback waits on that lock, and the audio
+    /// service may deliver one while holding a lock the reads need.
+    #[test]
+    fn no_session_method_runs_while_the_gate_is_locked() {
+        let session = ComObject::new(ScriptedSession::new(
+            AudioSessionStateInactive,
+            OnRegister::Nothing,
+        ));
+        let (hooked, rx, _raw) = hook_scripted(&session);
+        let (info, handle) = hooked.expect("kept");
+        session.change_volume(0.2);
+        session.watch_gate(&handle.events);
+        let before = session.reads.load(AtomicOrdering::SeqCst);
+
+        announce(info, &handle, &rx);
+        assert!(
+            session.reads.load(AtomicOrdering::SeqCst) > before,
+            "the session is read again"
+        );
+        assert_eq!(
+            session.calls_under_gate_lock.load(AtomicOrdering::SeqCst),
+            0
+        );
+    }
+
+    /// A callback that comes while the session is read again, after the
+    /// level was read, may be newer than the reading: it is still sent, as
+    /// a reading, so the reducer ends on the latest level. One the reading
+    /// already holds is not repeated.
+    #[test]
+    fn a_change_during_the_second_reading_is_sent_as_a_reading() {
+        let session = ComObject::new(ScriptedSession::new(
+            AudioSessionStateInactive,
+            OnRegister::Nothing,
+        ));
+        let (hooked, rx, _raw) = hook_scripted(&session);
+        let (info, handle) = hooked.expect("kept");
+        session.change_state(AudioSessionStateActive);
+        *session.set_during_mute_read.lock().unwrap() = Some(0.9);
+
+        let events = announce(info, &handle, &rx);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    AudioEvent::SessionCreated { .. },
+                    AudioEvent::SessionStateChanged {
+                        state: SessionState::Active,
+                        ..
+                    },
+                    AudioEvent::SessionVolumeRead { volume, .. },
+                ] if *volume == 0.9
+            ),
+            "the Active held before the reading is sent once, the later level as a reading"
+        );
+    }
+
+    /// Settling sends a change held after the reading only where it differs
+    /// from what the reducer was told by then.
+    #[test]
+    fn settling_repeats_nothing_the_reducer_already_has() {
+        let reported = SessionInfo {
+            instance: Arc::from(TEST_INSTANCE),
+            process: ProcessKey::from("a.exe"),
+            pid: 1,
+            endpoint: Arc::from(TEST_ID),
+            volume: 0.5,
+            muted: false,
+            state: SessionState::Inactive,
+        };
+        let state = |state| AudioEvent::SessionStateChanged {
+            instance: Arc::from(TEST_INSTANCE),
+            state,
+        };
+        let volume = |volume| AudioEvent::SessionVolumeChanged {
+            instance: Arc::from(TEST_INSTANCE),
+            volume,
+            muted: false,
+            own_change: false,
+        };
+        let held = vec![
+            volume(0.3),
+            state(SessionState::Active),
+            state(SessionState::Active),
+            volume(0.5),
+        ];
+        // Read after the first two: Active, at 0.3.
+        let events =
+            settle_held_events(&reported, SessionState::Active, Some((0.3, false)), held, 2);
+        let told: Vec<String> = events
+            .iter()
+            .map(|event| match event {
+                AudioEvent::SessionStateChanged { state, .. } => format!("{state:?}"),
+                AudioEvent::SessionVolumeRead { volume, .. } => format!("read {volume}"),
+                _ => "other".to_owned(),
+            })
+            .collect();
+        assert_eq!(told, ["Active", "read 0.3", "read 0.5"]);
     }
 
     /// The gate holds events in order while closed, sends them in that order
