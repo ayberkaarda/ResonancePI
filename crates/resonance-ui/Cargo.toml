@@ -56,6 +56,10 @@ serde_json = "1"
 # `Win32_Networking_WinHttp` is the opt-in update check's one HTTPS request,
 # made with the HTTP stack Windows ships rather than an HTTP crate (ADR-0009).
 #
+# `Win32_Storage_FileSystem` reads a file's identity (volume serial number
+# and file index), by which an export recognises the store's own files under
+# any name, a network share's included.
+#
 # `Win32_System_Registry` reads Windows' light/dark app mode for the theme.
 # `Win32_System_Com`, `Win32_UI_Shell` and `Win32_Storage_Packaging_Appx` are
 # what the overlay's application icons need: the shell's image factory, and
@@ -64,6 +68,7 @@ windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
+    "Win32_Storage_FileSystem",
     "Win32_Storage_Packaging_Appx",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
