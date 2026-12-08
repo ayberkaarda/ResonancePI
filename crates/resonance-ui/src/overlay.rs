@@ -340,7 +340,13 @@ impl OverlayState {
 
     /// Records the overlay's window, the owner of the file dialogs.
     pub(crate) fn set_owner_window(&mut self, window: isize) {
-        self.owner_window.store(window, Ordering::Release);
+        self.owner_window.publish(window);
+    }
+
+    /// Lets the window go before it closes; `false` while a file dialog it
+    /// owns is open, and the window must stay until that dialog closes.
+    pub(crate) fn release_owner_window(&mut self) -> bool {
+        self.owner_window.release()
     }
 
     /// Hands over what runs the update check when the user asks.
