@@ -90,7 +90,7 @@ Windows calls back on its own threads; those callbacks only queue an `AudioEvent
 
 ## Screenshots
 
-Every image is drawn offscreen, without opening a window, by the app's own drawing code (the egui panel rasterised from its own tessellation, the widget and toast through GDI) from a sample machine; the app icons are read from the programs installed where the images are made. They come from the `readme_previews`, `readme_widget_previews` and `readme_toast_previews` tests in `crates/resonance-ui`.
+Every image is drawn offscreen, without opening a window, by the app's own drawing code (the egui panel rasterised from its own tessellation, the widget and toast through GDI) from a sample machine; the app icons are read from the programs installed where the images are made, so an app missing there shows its letter tile instead. They come from the `readme_previews`, `readme_widget_previews` and `readme_toast_previews` tests in `crates/resonance-ui`.
 
 ### Panel, outputs
 

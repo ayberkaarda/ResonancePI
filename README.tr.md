@@ -90,7 +90,7 @@ Windows geri çağrılarını kendi iş parçacıklarında yapar; bu geri çağr
 
 ## Ekran görüntüleri
 
-Görüntülerin hepsi, hiçbir pencere açılmadan, uygulamanın kendi çizim koduyla (egui paneli kendi üçgenlerinden CPU’da, köşe simgesi ve bildirim GDI ile) örnek bir makineden ekran dışında çizildi; uygulama simgeleri, görüntülerin üretildiği bilgisayarda kurulu programlardan okunur. `crates/resonance-ui` içindeki `readme_previews`, `readme_widget_previews` ve `readme_toast_previews` testleri üretir.
+Görüntülerin hepsi, hiçbir pencere açılmadan, uygulamanın kendi çizim koduyla (egui paneli kendi üçgenlerinden CPU’da, köşe simgesi ve bildirim GDI ile) örnek bir makineden ekran dışında çizildi; uygulama simgeleri, görüntülerin üretildiği bilgisayarda kurulu programlardan okunur, orada kurulu olmayan bir uygulama baş harf kutusuyla görünür. `crates/resonance-ui` içindeki `readme_previews`, `readme_widget_previews` ve `readme_toast_previews` testleri üretir.
 
 ### Panel, çıkışlar
 
