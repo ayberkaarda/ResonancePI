@@ -7887,6 +7887,9 @@ mod tests {
         textures: std::collections::HashMap<egui::TextureId, (usize, usize, Vec<Color32>)>,
         /// Physical pixels per point, as on a display scaled to that factor.
         scale: f32,
+        /// Icons held for the sessions drawn; without them each frame starts
+        /// an empty loader and every row shows its initial tile.
+        icons: Option<IconLoader>,
     }
 
     /// A rasterised panel: its size in pixels and its premultiplied RGBA,
@@ -7912,7 +7915,42 @@ mod tests {
                 ctx,
                 textures: std::collections::HashMap::new(),
                 scale,
+                icons: None,
             }
+        }
+
+        /// Shows the live sessions of `state`'s snapshot with the icons of
+        /// the programs installed on this machine, extracted at the size the
+        /// panel asks for. A program that is not installed keeps its initial
+        /// tile, with a note.
+        fn with_sample_icons(mut self, state: &OverlayState) -> Self {
+            let size = crate::app_icon::pixel_size(metrics::APP_ICON, self.scale);
+            let mut icons = IconLoader::new(Arc::new(std::sync::Mutex::new(None)));
+            let sessions = state
+                .snapshot
+                .as_ref()
+                .map(|snap| snap.live_sessions.iter());
+            for session in sessions.into_iter().flatten() {
+                let path = readme_executable(&session.process);
+                let pixels = path
+                    .as_deref()
+                    .and_then(|path| crate::app_icon::executable_icon(path, size));
+                if pixels.is_none() {
+                    println!(
+                        "note: no icon for {} on this machine; its row shows the initial tile",
+                        session.process
+                    );
+                }
+                icons.hold(
+                    &self.ctx,
+                    (session.pid, session.instance.clone()),
+                    path.as_deref().unwrap_or(&session.process),
+                    size,
+                    pixels,
+                );
+            }
+            self.icons = Some(icons);
+            self
         }
 
         fn frame(
@@ -7929,8 +7967,15 @@ mod tests {
                 .entry(egui::ViewportId::ROOT)
                 .or_default()
                 .native_pixels_per_point = Some(self.scale);
-            let mut icons = IconLoader::new(Arc::new(std::sync::Mutex::new(None)));
-            let mut output = self.ctx.run_ui(raw, |ui| draw(ui, state, &mut icons));
+            let mut fresh;
+            let icons = match &mut self.icons {
+                Some(icons) => icons,
+                None => {
+                    fresh = IconLoader::new(Arc::new(std::sync::Mutex::new(None)));
+                    &mut fresh
+                }
+            };
+            let mut output = self.ctx.run_ui(raw, |ui| draw(ui, state, icons));
             for (id, deltas) in &output.textures_delta.set {
                 for delta in deltas {
                     let egui::ImageData::Color(image) = &delta.image;
@@ -10932,6 +10977,41 @@ mod tests {
         }
     }
 
+    /// Where the README machine's app `process` is installed on this
+    /// machine, if it is: the path its icon is extracted from.
+    fn readme_executable(process: &str) -> Option<String> {
+        let env = |name: &str| std::env::var_os(name).map(std::path::PathBuf::from);
+        let path = match process {
+            "spotify.exe" => env("APPDATA")?.join(r"Spotify\Spotify.exe"),
+            "chrome.exe" => env("ProgramFiles")?.join(r"Google\Chrome\Application\chrome.exe"),
+            "msedge.exe" => {
+                env("ProgramFiles(x86)")?.join(r"Microsoft\Edge\Application\msedge.exe")
+            }
+            // Discord keeps each version in its own `app-<version>` folder.
+            "discord.exe" => {
+                let root = env("LOCALAPPDATA")?.join("Discord");
+                let version = |name: &str| -> Option<Vec<u32>> {
+                    name.strip_prefix("app-")?
+                        .split('.')
+                        .map(|part| part.parse().ok())
+                        .collect()
+                };
+                std::fs::read_dir(&root)
+                    .ok()?
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| {
+                        let name = entry.file_name().into_string().ok()?;
+                        Some((version(&name)?, entry.path()))
+                    })
+                    .max_by(|a, b| a.0.cmp(&b.0))?
+                    .1
+                    .join("Discord.exe")
+            }
+            _ => return None,
+        };
+        path.is_file().then(|| path.to_string_lossy().into_owned())
+    }
+
     /// The machine the README's screenshots show: three outputs and two
     /// microphones with plausible names, a few common apps, and nobody's
     /// real device or file.
@@ -11091,7 +11171,7 @@ mod tests {
             };
             for (variant, mode) in [("light", ThemeMode::Light), ("dark", ThemeMode::Dark)] {
                 let mut s = readme_state(lang, mode, ThemeId::Violet);
-                let mut preview = Preview::scaled(&s, SCALE);
+                let mut preview = Preview::scaled(&s, SCALE).with_sample_icons(&s);
                 let mut shot = |s: &mut OverlayState, name: &str| {
                     let file = format!("{name}{suffix}-{variant}.png");
                     preview.write_png(s, &dir.join(file));
@@ -11156,7 +11236,9 @@ mod tests {
                 .iter()
                 .map(|&theme| {
                     let mut s = readme_state(Lang::En, mode, theme);
-                    Preview::new(&s).rasterise(&mut s, None)
+                    Preview::new(&s)
+                        .with_sample_icons(&s)
+                        .rasterise(&mut s, None)
                 })
                 .collect();
             let (w, h, gap) = (rasters[0].width, rasters[0].height, 16);
@@ -11179,11 +11261,15 @@ mod tests {
         const HERO_SCALE: f32 = 1.25;
         for (lang, suffix) in [(Lang::En, ""), (Lang::Tr, "-tr")] {
             let mut dark = readme_state(lang, ThemeMode::Dark, ThemeId::Violet);
-            let left = Preview::scaled(&dark, HERO_SCALE).rasterise(&mut dark, None);
+            let left = Preview::scaled(&dark, HERO_SCALE)
+                .with_sample_icons(&dark)
+                .rasterise(&mut dark, None);
             let mut light = readme_state(lang, ThemeMode::Light, ThemeId::Violet);
             light.toggle_rules(RulesRow::Session(Arc::from("s1")));
             light.output_list_open = true;
-            let right = Preview::scaled(&light, HERO_SCALE).rasterise(&mut light, None);
+            let right = Preview::scaled(&light, HERO_SCALE)
+                .with_sample_icons(&light)
+                .rasterise(&mut light, None);
             let gap = 24;
             write_rasters_png(
                 &dir.join(format!("hero-panel{suffix}.png")),
