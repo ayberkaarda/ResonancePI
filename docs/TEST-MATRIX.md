@@ -325,20 +325,22 @@ the real request, a real network or a real browser is *pending*.
 | Test | Method | Result |
 |---|---|---|
 | Tags compare as semver with or without a `v`; pre-releases sort below their release; build metadata is ignored; garbage tags (`latest`, `1.2`, `01.2.3`, `1.2.3-rc..1`, overflow) are not versions | `update::tests` | Passing |
-| A release answer is read; drafts and pre-releases are ignored; malformed JSON, a non-object, a missing or unreadable `tag_name` and non-boolean flags are "unexpected"; a link that is not one of this project's release pages is never opened | `update::tests` | Passing |
-| 404 is up to date; 429 and 403 with no requests left are rate limited; 403 with requests left, 3xx and 5xx are unexpected; no answer is offline | `update::tests` | Passing |
-| Due when never checked, a day or more ago, or at a time ahead of the clock; not due a second short of a day; off never checks; an offline attempt is not recorded, a rate-limited answer is | `update::tests` | Passing |
+| A release answer is read; drafts and pre-releases are ignored; malformed JSON, a non-object, a missing or unreadable `tag_name` and non-boolean flags are "unexpected"; a link that is not a clean path under this project's releases (`..`, `.`, empty segments, percent escapes, backslashes, queries) is never opened | `update::tests` | Passing |
+| 404 is up to date; 429 and 403 with no requests left are rate limited; 403 with requests left, 3xx and 5xx are unexpected; no answer is offline; redirects, cookies and authentication are turned off on the request | `update::tests` | Passing |
+| A check that fails (offline, rate limited, unexpected) keeps a release already found on show, link and gear dot included | `update::tests` | Passing |
+| Due when never checked, 20 hours or more ago (so a start a minute earlier the next day is due), or at a time ahead of the clock; not due a second short of 20 hours; the automatic look runs only when on and due, then not again until due; an offline attempt is not recorded, a rate-limited answer is | `update::tests` | Passing |
 | A found release is recorded once (`UpdateFound`), and one found on an earlier run shows as available until this build reaches it | `update::tests` | Passing |
 | A document without the update keys (or with unreadable ones) loads as off, never checked, nothing found, and keeps the other settings; the keys round-trip; the commands are stored | `store::tests`, `manager::tests` | Passing |
 | The switch travels in an export and an import; when the check last ran and what it found stay out of an export and are kept from this machine on an import; settings exported before the switch import it as off | `store::tests`, `profile_transfer::tests` | Passing |
-| The switch is off until turned on, is stored, and turning it on sends no request; "Check now" asks once and shows the answer; a newer release is named, hinted at on the gear, and "Open release page" opens its page and closes the panel; each failure names itself | `overlay::tests` (headless, stand-in fetcher and browser) | Passing |
+| The switch is off until turned on, is stored, and turning it on sends nothing at once; "Check now" asks once and shows the answer; a newer release is named, hinted at on the gear, and "Open release page" opens its page and closes the panel; each failure names itself | `overlay::tests` (headless, stand-in fetcher and browser) | Passing |
 | Every state of the Updates card fits in every language | `overlay::tests::every_view_fits_in_every_language` | Passing |
 | The Updates card in every state and the gear's hint, English, Turkish and German, dark and light | Offscreen renders (`update_previews`, run by hand) | Matches the design |
 | Online check: with the switch on, a start a day after the last check asks GitHub once (and only once in that day), the log says what it found, and Settings shows "Up to date" or the newer version | Manual, release build, `RUST_LOG=info` | *pending* |
+| A session kept running (or put to sleep and woken) for more than a day checks again within an hour of the check falling due | Manual, release build, `RUST_LOG=info` | *pending* |
 | Offline: with the network off, "Check now" shows "Could not reach GitHub" within the timeouts and the panel stays responsive; the next start checks again | Manual, release build, network adapter off | *pending* |
 | Rate limit: after GitHub's unauthenticated limit is used up from the same address, "Check now" shows the rate-limit message and nothing else changes | Manual, release build, limit exhausted with repeated requests | *pending* |
 | Link opening: "Open release page" opens the release on github.com in the default browser, closes the panel, and steals no focus beyond the browser's own | Manual, release build | *pending* |
-| The request carries only the documented headers (`User-Agent: Resonance/<version>`, `Accept`, `X-GitHub-Api-Version`), no cookies and no credentials, also behind a system proxy | Manual, an intercepting proxy (e.g. Fiddler) | *pending* |
+| The request carries only the documented headers (`User-Agent: Resonance/<version>`, `Accept`, `X-GitHub-Api-Version`), no cookies and no credentials, and follows no redirect, also behind a system proxy | Manual, an intercepting proxy (e.g. Fiddler) | *pending* |
 | A newer release found by the automatic check is announced with a toast once; the next start does not announce it again | Manual, release build with a lowered version | *pending* |
 
 ## Known limitations carried into the release

@@ -24,34 +24,53 @@ send and when.
   holding anything but a boolean, reads as off. Nothing is ever sent while
   it is off, except when the user presses "Check now" in Settings, which
   is the user asking for that one request.
-- **When.** At most once a day, 20 s after startup (so a start at sign-in
-  does not race the network coming up), and only when the last answer is
-  a day old or more (`update::is_due`). A last-check time ahead of the
-  clock, which only a clock set back can leave, counts as due rather than
-  holding the check back for as long. Only an answer counts as a check: a
-  request that never reached GitHub (offline) is tried again at the next
-  start. When the last answer came and the newest release a check found
+- **When.** About once a day: a check is due when the last answer is
+  20 hours old or more (`update::is_due`), so a machine started a little
+  earlier each morning still checks daily, and never twice in a working
+  day. The automatic check first looks 20 s after startup (so a start at
+  sign-in does not race the network coming up), then again every hour
+  while Resonance keeps running, sleeping in between; a look that is not
+  due sends nothing. A last-check time ahead of the clock, which only a
+  clock set back can leave, counts as due rather than holding the check
+  back for as long. Only an answer counts as a check: a request that never
+  reached GitHub (offline) is tried again at the next look. When the last answer came and the newest release a check found
   are stored (`last_update_check`, `known_update`) and belong to the
   machine: an export leaves them out and an import keeps this machine's.
   The switch itself travels with the settings in an export.
-- **What is sent.** One `GET https://api.github.com/repos/ayberkaarda/ResonancePI/releases/latest`
+- **What is sent.** To GitHub, one
+  `GET https://api.github.com/repos/ayberkaarda/ResonancePI/releases/latest`
   with three headers: `User-Agent: Resonance/<version>` (the same for
   every installation of a release), `Accept: application/vnd.github+json`
   and `X-GitHub-Api-Version: 2022-11-28`. No cookies (disabled on the
   request), no credentials of any kind (authentication disabled, automatic
   logon set to never), no identifier, no settings, no device or
-  application names. GitHub sees what any HTTPS request shows it: the
-  address it comes from and the time.
+  application names. Redirects are not followed
+  (`WINHTTP_DISABLE_REDIRECTS`): a 3xx answer is reported as unexpected
+  rather than repeated elsewhere, so that GET is the only request GitHub
+  gets. GitHub sees what any HTTPS request shows it: the address it comes
+  from and the time.
+- **Proxies.** The system's proxy settings apply
+  (`WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`). With Windows' default
+  "Automatically detect settings", WinHTTP may first look for a proxy
+  (WPAD, by DHCP and DNS on the local network) and fetch its PAC file;
+  when a proxy is used, the request goes through it (a `CONNECT` to
+  `api.github.com:443` carrying the same `User-Agent`), and the proxy sees
+  the host name but not the encrypted request. This is Windows' own
+  discovery, the same any WinHTTP application triggers, and it sends
+  nothing of Resonance's beyond that.
 - **What is read.** `tag_name`, `draft`, `prerelease` and `html_url`. A
   draft or a pre-release (by its flag or by a `-` in its tag) is ignored;
   `tag_name` is compared as semver, with or without a `v`, against
   `CARGO_PKG_VERSION`. 404 (nothing published yet) is "up to date"; 429,
   or 403 with `X-RateLimit-Remaining: 0`, is "rate limited"; anything
   else that is not 200, a body that is not a release, or one over 1 MiB is
-  "unexpected"; no answer at all is "offline". The link opened is
-  `html_url` only when it is one of this project's release pages on
-  `github.com`, otherwise the newest release's page; it is opened with
-  `ShellExecuteW` on a thread of its own, and only when the user clicks.
+  "unexpected"; no answer at all is "offline". A check that fails does
+  not hide a release a check already found: it stays shown. The link
+  opened is `html_url` only when it is a clean path under this project's
+  releases on `github.com` (every segment non-empty, not `.` or `..`, no
+  percent escape, backslash, query or fragment), otherwise the newest
+  release's page; it is opened with `ShellExecuteW` on a thread of its
+  own, and only when the user clicks.
 - **Nothing is downloaded or installed.** A newer release is named in
   Settings with an "Open release page" link, hinted at with a dot on the
   settings gear, and announced once per release with a toast when the
@@ -90,7 +109,8 @@ send and when.
   the measured delta), with no new crate and no new license.
 - GitHub's unauthenticated rate limit (60 requests an hour per address) is
   far above one request a day; behind a shared address it can still be
-  reached, which the settings say, and the next start tries again.
+  reached, which the settings say, and the check is due again the next
+  day.
 - A network that only allows a proxy needing credentials cannot be used:
   credentials are never sent. The check then reports "offline" or
   "unexpected", and nothing else changes.
