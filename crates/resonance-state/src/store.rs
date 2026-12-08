@@ -64,7 +64,8 @@ use std::time::SystemTime;
 /// The device priority lists (`Settings::device_priority`) did not need a new
 /// version: they are one more settings key, read leniently, which a document
 /// without it reads as both lists off and empty, and which an older release
-/// simply does not read.
+/// simply does not read. The same holds for the update check
+/// (`Settings::check_for_updates` and the two keys that record what it did).
 pub const SCHEMA_VERSION: u32 = 3;
 
 /// The first schema version whose entry times mean "last seen".
@@ -349,6 +350,30 @@ pub struct Settings {
     /// empty). Read one device at a time, like the device shortcuts.
     #[serde(default, deserialize_with = "lenient::device_priority")]
     pub device_priority: DevicePriority,
+    /// Whether Resonance asks GitHub, at most once a day at startup, whether
+    /// a newer release exists (default off). Opt-in: a document written
+    /// before this key existed, or one holding anything but a boolean,
+    /// reads as off.
+    #[serde(default, deserialize_with = "lenient::flag")]
+    pub check_for_updates: bool,
+    /// When an update check last got an answer from GitHub, in whole seconds
+    /// since the Unix epoch, or `None` (default) if none has. Belongs to this
+    /// machine: an export leaves it out and an import never brings it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient::unix_seconds"
+    )]
+    pub last_update_check: Option<u64>,
+    /// The newest release an update check has found, or `None` (default):
+    /// a release is announced once, and still shown as available after a
+    /// restart. Belongs to this machine, like `last_update_check`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient::version_text"
+    )]
+    pub known_update: Option<String>,
 }
 
 /// Something noted about how a value was read, not part of the value: it
@@ -468,6 +493,9 @@ impl Default for Settings {
             language: Language::System,
             language_missing: ReadingNote(false),
             device_priority: DevicePriority::default(),
+            check_for_updates: false,
+            last_update_check: None,
+            known_update: None,
         }
     }
 }
@@ -488,7 +516,32 @@ impl Settings {
         self.cycle_hotkey = shortcuts.cycle;
         self.device_hotkeys = shortcuts.devices;
     }
+
+    /// The settings as an export carries them: without what belongs to
+    /// this machine alone (when the update check last ran, and the release
+    /// it last found).
+    pub fn portable(&self) -> Settings {
+        Settings {
+            last_update_check: None,
+            known_update: None,
+            ..self.clone()
+        }
+    }
+
+    /// `self`, with what belongs to this machine alone taken from `local`
+    /// instead: what an import puts into effect.
+    pub fn keeping_local(self, local: &Settings) -> Settings {
+        Settings {
+            last_update_check: local.last_update_check,
+            known_update: local.known_update.clone(),
+            ..self
+        }
+    }
 }
+
+/// The longest version text kept for `Settings::known_update`; a
+/// release's version is far shorter.
+pub const MAX_VERSION_TEXT: usize = 64;
 
 /// `SystemTime` <-> Unix epoch (seconds + nanoseconds) for serde.
 ///
@@ -1074,6 +1127,24 @@ mod lenient {
         read(d, bool::deserialize, || false)
     }
 
+    /// Whole seconds since the Unix epoch; anything else, a negative or
+    /// fractional number included, reads as `None`.
+    pub fn unix_seconds<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+        read(d, Option::<u64>::deserialize, || None)
+    }
+
+    /// A short, non-empty version text; anything else reads as `None`.
+    pub fn version_text<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        let read_text =
+            |value: Value| -> Result<Option<String>, serde_json::Error> {
+                let text = Option::<String>::deserialize(value)?;
+                Ok(text.filter(|text| {
+                    !text.trim().is_empty() && text.len() <= super::MAX_VERSION_TEXT
+                }))
+            };
+        read(d, read_text, || None)
+    }
+
     /// A device id, or `None` for anything else, an empty string included.
     pub fn preferred_endpoint<'de, D: Deserializer<'de>>(
         d: D,
@@ -1560,6 +1631,9 @@ mod tests {
         assert_eq!(settings.theme_id, ThemeId::Violet);
         assert_eq!(settings.accent_override, None);
         assert_eq!(settings.language, Language::System);
+        assert!(!settings.check_for_updates);
+        assert_eq!(settings.last_update_check, None);
+        assert_eq!(settings.known_update, None);
         assert_eq!(settings, Settings::default());
     }
 
@@ -1781,6 +1855,100 @@ mod tests {
         assert_eq!(settings.theme_mode, ThemeMode::Dark);
         assert_eq!(settings.accent_override, Some(AccentId::Gold));
         assert!(settings.autostart);
+    }
+
+    /// The update check is opt-in: a document written before it existed —
+    /// every other key of the previous release present — reads it as off,
+    /// never checked and nothing found, and keeps everything else.
+    #[test]
+    fn settings_without_the_update_check_read_it_as_off() {
+        let settings: Settings = serde_json::from_str(
+            r#"{ "language": "tr", "autostart": true, "theme_mode": "dark",
+                 "device_priority": { "outputs": { "enabled": true, "devices": ["a"] } } }"#,
+        )
+        .expect("deserialize");
+        assert!(!settings.check_for_updates);
+        assert_eq!(settings.last_update_check, None);
+        assert_eq!(settings.known_update, None);
+        assert_eq!(settings.language, Language::Turkish);
+        assert!(settings.autostart);
+        assert!(settings.device_priority.outputs.enabled);
+    }
+
+    /// Each update key that cannot be read falls back on its own, and never
+    /// costs the rest of the settings.
+    #[test]
+    fn unreadable_update_keys_fall_back_on_their_own() {
+        for (key, value) in [
+            ("check_for_updates", r#""yes""#),
+            ("check_for_updates", "1"),
+            ("check_for_updates", "null"),
+            ("last_update_check", "-5"),
+            ("last_update_check", "1.5"),
+            ("last_update_check", r#""yesterday""#),
+            ("known_update", r#""""#),
+            ("known_update", "7"),
+            ("known_update", r#"["0.2.0"]"#),
+        ] {
+            let json = format!(r#"{{ "{key}": {value}, "autostart": true }}"#);
+            let settings: Settings = serde_json::from_str(&json).expect(&json);
+            assert!(!settings.check_for_updates, "{json}");
+            assert_eq!(settings.last_update_check, None, "{json}");
+            assert_eq!(settings.known_update, None, "{json}");
+            assert!(settings.autostart, "{json}");
+        }
+        let long = format!(r#"{{ "known_update": "{}" }}"#, "9".repeat(65));
+        let settings: Settings = serde_json::from_str(&long).expect("deserialize");
+        assert_eq!(settings.known_update, None);
+    }
+
+    /// The update keys round-trip, and the two that are never set yet are
+    /// left out of the document rather than written as `null`.
+    #[test]
+    fn update_keys_round_trip() {
+        let settings = Settings {
+            check_for_updates: true,
+            last_update_check: Some(1_765_000_000),
+            known_update: Some("0.2.0".to_owned()),
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&settings).expect("serialize");
+        let decoded: Settings = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, settings);
+
+        let fresh = serde_json::to_value(Settings::default()).expect("serialize");
+        assert_eq!(fresh["check_for_updates"], false);
+        assert!(fresh.get("last_update_check").is_none());
+        assert!(fresh.get("known_update").is_none());
+    }
+
+    /// What belongs to this machine alone stays out of an export and is
+    /// kept from this machine on an import; the switch itself travels.
+    #[test]
+    fn the_update_switch_travels_and_its_record_stays() {
+        let here = Settings {
+            check_for_updates: false,
+            last_update_check: Some(10),
+            known_update: Some("0.2.0".to_owned()),
+            ..Settings::default()
+        };
+        let there = Settings {
+            check_for_updates: true,
+            last_update_check: Some(99),
+            known_update: Some("0.9.0".to_owned()),
+            autostart: true,
+            ..Settings::default()
+        };
+        let portable = there.portable();
+        assert!(portable.check_for_updates);
+        assert_eq!(portable.last_update_check, None);
+        assert_eq!(portable.known_update, None);
+
+        let applied = there.clone().keeping_local(&here);
+        assert!(applied.check_for_updates);
+        assert!(applied.autostart);
+        assert_eq!(applied.last_update_check, Some(10));
+        assert_eq!(applied.known_update.as_deref(), Some("0.2.0"));
     }
 
     /// Every language round-trips by its code; a code a later build added,
