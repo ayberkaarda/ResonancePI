@@ -26,7 +26,8 @@ are set from the overlay's settings panel, under Shortcuts.
 ## Usage
 
 Run `resonance-app.exe --overlay`. By default a small icon docks in the
-bottom-right corner of the screen:
+bottom-right corner of the screen (if Resonance cannot start, a message box
+says why):
 
 <img src="docs/screenshots/widget-rest.png" alt="The corner widget at rest, a small circular icon" width="72">
 

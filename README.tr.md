@@ -28,7 +28,8 @@ ayarlanır.
 ## Kullanım
 
 `resonance-app.exe --overlay` komutunu çalıştırın. Varsayılan olarak
-ekranın sağ-alt köşesinde küçük bir ikon durur:
+ekranın sağ-alt köşesinde küçük bir ikon durur (Resonance başlatılamazsa
+nedenini bir ileti kutusu söyler):
 
 <img src="docs/screenshots/widget-rest.png" alt="Dinlenme halindeki köşe widget’ı, küçük bir daire ikon" width="72">
 

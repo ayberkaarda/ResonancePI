@@ -915,7 +915,19 @@ an older document reads as off). See ADR-0009 for the reasoning.
   the terminal end it. With neither a parent console nor redirected output
   (a double-click without arguments) the process exits quietly with a
   failure code rather than showing a message box; see
-  `crates/resonance-app/src/console.rs`.
+  `crates/resonance-app/src/console.rs`. `--run`, which reads its commands
+  from standard input, exits with an error when it has output but no input
+  (a console-less parent that redirected only the output) instead of
+  stopping right after it starts; it does not allocate a console window of
+  its own. The `tracing` log is written to stderr, so stdout carries only
+  what the developer modes print and `--overlay 2> log.txt` captures the
+  log.
+- **Fatal errors in the overlay:** with no console, a backend that fails to
+  start, a UI that fails, or a panic (through the panic hook, after the
+  emergency flush) is shown in one plain English message box, "Resonance
+  could not start: <error>", with an error icon, shown from a thread of its
+  own so the failing UI thread is not re-entered. Nothing is written to
+  disk for it (`crates/resonance-app/src/fatal.rs`).
 - **Autostart:** a single `REG_SZ` value (`Resonance`) under the per-user
   `HKCU\...\Run` key, pointing at the current executable quoted plus
   `--overlay`. The setting itself (`Settings.autostart`) is reduced and
