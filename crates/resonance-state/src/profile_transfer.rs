@@ -257,15 +257,25 @@ pub fn fits_import_limits(store: &ProfileStore, with_settings: bool) -> bool {
         && (!with_settings || store.settings.device_hotkeys.len() <= MAX_IMPORT_ENDPOINTS)
 }
 
-/// Reads `text` once without keeping any of it, counting the devices,
-/// entries, application rules, device shortcuts and values it holds, and
-/// stops at the first one past its limit. Only a document that passes is
-/// built into a tree. Keys are matched where they are read and never
-/// stored; strings are bounded by the byte cap and nesting by the JSON
+/// Reads `text` once without building it, counting the devices, entries,
+/// application rules, device shortcuts and values it holds, and stops at
+/// the first one past its limit. Only a document that passes is built into
+/// a tree. Strings are bounded by the byte cap and nesting by the JSON
 /// reader's own depth limit.
 ///
-/// Counted wherever a document could keep them: `endpoints`, `settings` and
-/// `apps` both at the top (a bare backup) and under `store` (an export).
+/// It counts the way the parser reads: the top level (a bare backup) and
+/// `store` (an export) are counted apart, since only one of them is read,
+/// and a key repeated in a counted object counts once, since only its last
+/// copy is kept. It is stricter in two ways, both out of reach of any file
+/// Resonance writes: the section the parser will ignore must also be within
+/// the limits (which one is read is only known once the whole top level
+/// is), and a repeated device or `sessions` object counts every copy's
+/// entries. The value limit counts everything, ignored parts included,
+/// since the tree holds them all.
+///
+/// A file past a limit is too large, unless the reading has already seen
+/// that it is no profile document at all: a top level that is not an
+/// object, or a `format` that is not ours.
 fn scan(text: &str) -> Result<(), ImportError> {
     use serde::de::DeserializeSeed;
     let mut counts = Counts::default();
@@ -278,29 +288,53 @@ fn scan(text: &str) -> Result<(), ImportError> {
     .and_then(|()| reader.end());
     match read {
         Ok(()) => Ok(()),
+        Err(_) if counts.over && counts.foreign => Err(ImportError::WrongFormat),
         Err(_) if counts.over => Err(ImportError::TooLarge),
         Err(_) => Err(ImportError::NotJson),
     }
 }
 
-/// What has been read so far; `over` once a limit was crossed.
+/// The top level of a bare backup, or `store` of an export.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Top = 0,
+    Store = 1,
+}
+
+/// What one section holds so far.
 #[derive(Default)]
-struct Counts {
-    values: usize,
+struct Tally {
     endpoints: usize,
     entries: usize,
     apps: usize,
     device_hotkeys: usize,
+}
+
+/// What has been read so far; `over` once a limit was crossed, `foreign`
+/// once the document showed it is not a profile document.
+#[derive(Default)]
+struct Counts {
+    values: usize,
+    sections: [Tally; 2],
     over: bool,
+    foreign: bool,
 }
 
 impl Counts {
-    fn bump(&mut self, count: fn(&mut Self) -> &mut usize, limit: usize) -> bool {
-        let counter = count(self);
+    /// Counts one more in `section` and says whether it is within `limit`.
+    fn add(&mut self, section: Section, count: fn(&mut Tally) -> &mut usize, limit: usize) -> bool {
+        let counter = count(&mut self.sections[section as usize]);
         *counter += 1;
-        let over = *counter > limit;
-        self.over |= over;
-        !over
+        let within = *counter <= limit;
+        self.over |= !within;
+        within
+    }
+
+    fn add_value(&mut self) -> bool {
+        self.values += 1;
+        let within = self.values <= MAX_IMPORT_VALUES;
+        self.over |= !within;
+        within
     }
 }
 
@@ -308,27 +342,34 @@ impl Counts {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Place {
     Root,
+    Format,
     Store,
-    Endpoints,
-    Endpoint,
-    Sessions,
-    Settings,
-    DeviceHotkeys,
-    Apps,
+    Endpoints(Section),
+    Endpoint(Section),
+    Sessions(Section),
+    Settings(Section),
+    DeviceHotkeys(Section),
+    Apps(Section),
     Other,
 }
 
 impl Place {
     /// The place of the value under `key` in an object at `self`.
     fn child(self, key: &str) -> Place {
-        match (self, key) {
-            (Place::Root, "store") => Place::Store,
-            (Place::Root | Place::Store, "endpoints") => Place::Endpoints,
-            (Place::Root | Place::Store, "settings") => Place::Settings,
-            (Place::Root | Place::Store, "apps") => Place::Apps,
-            (Place::Endpoints, _) => Place::Endpoint,
-            (Place::Endpoint, "sessions") => Place::Sessions,
-            (Place::Settings, "device_hotkeys") => Place::DeviceHotkeys,
+        let section = match self {
+            Place::Root => Some(Section::Top),
+            Place::Store => Some(Section::Store),
+            _ => None,
+        };
+        match (self, section, key) {
+            (Place::Root, _, "format") => Place::Format,
+            (Place::Root, _, "store") => Place::Store,
+            (_, Some(section), "endpoints") => Place::Endpoints(section),
+            (_, Some(section), "settings") => Place::Settings(section),
+            (_, Some(section), "apps") => Place::Apps(section),
+            (Place::Endpoints(section), _, _) => Place::Endpoint(section),
+            (Place::Endpoint(section), _, "sessions") => Place::Sessions(section),
+            (Place::Settings(section), _, "device_hotkeys") => Place::DeviceHotkeys(section),
             _ => Place::Other,
         }
     }
@@ -343,13 +384,29 @@ struct Scan<'c> {
 }
 
 impl Scan<'_> {
-    fn value<E: serde::de::Error>(self) -> Result<(), E> {
-        if self.counts.bump(|c| &mut c.values, MAX_IMPORT_VALUES) {
+    /// Counts this value; at the top level or as the format, also notes
+    /// whether it shows a foreign document.
+    fn value<E: serde::de::Error>(self, kind: Kind<'_>) -> Result<(), E> {
+        match (self.place, kind) {
+            (Place::Root, Kind::Map) => {}
+            (Place::Root, _) => self.counts.foreign = true,
+            (Place::Format, Kind::Str(format)) if format == EXPORT_FORMAT => {}
+            (Place::Format, _) => self.counts.foreign = true,
+            _ => {}
+        }
+        if self.counts.add_value() {
             Ok(())
         } else {
             Err(E::custom(OVER_LIMIT))
         }
     }
+}
+
+/// What kind of value was read, as far as [`Scan::value`] cares.
+enum Kind<'a> {
+    Map,
+    Str(&'a str),
+    Other,
 }
 
 impl<'de> serde::de::DeserializeSeed<'de> for Scan<'_> {
@@ -368,31 +425,31 @@ impl<'de> serde::de::Visitor<'de> for Scan<'_> {
     }
 
     fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
-        self.value()
+        self.value(Kind::Other)
     }
 
     fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
-        self.value()
+        self.value(Kind::Other)
     }
 
     fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
-        self.value()
+        self.value(Kind::Other)
     }
 
     fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
-        self.value()
+        self.value(Kind::Other)
     }
 
-    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
-        self.value()
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<(), E> {
+        self.value(Kind::Str(text))
     }
 
     fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
-        self.value()
+        self.value(Kind::Other)
     }
 
     fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
-        self.value()
+        self.value(Kind::Other)
     }
 
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
@@ -401,7 +458,7 @@ impl<'de> serde::de::Visitor<'de> for Scan<'_> {
             place,
             counts: &mut *counts,
         }
-        .value()?;
+        .value(Kind::Other)?;
         while seq
             .next_element_seed(Scan {
                 place: Place::Other,
@@ -409,10 +466,10 @@ impl<'de> serde::de::Visitor<'de> for Scan<'_> {
             })?
             .is_some()
         {
-            if place == Place::DeviceHotkeys
-                && !counts.bump(|c| &mut c.device_hotkeys, MAX_IMPORT_ENDPOINTS)
-            {
-                return Err(serde::de::Error::custom(OVER_LIMIT));
+            if let Place::DeviceHotkeys(section) = place {
+                if !counts.add(section, |t| &mut t.device_hotkeys, MAX_IMPORT_ENDPOINTS) {
+                    return Err(serde::de::Error::custom(OVER_LIMIT));
+                }
             }
         }
         Ok(())
@@ -424,19 +481,29 @@ impl<'de> serde::de::Visitor<'de> for Scan<'_> {
             place,
             counts: &mut *counts,
         }
-        .value()?;
-        while let Some(child) = map.next_key_seed(Key(place))? {
-            let within = match place {
-                Place::Endpoints => counts.bump(|c| &mut c.endpoints, MAX_IMPORT_ENDPOINTS),
-                Place::Sessions => counts.bump(|c| &mut c.entries, MAX_IMPORT_ENTRIES),
-                Place::Apps => counts.bump(|c| &mut c.apps, MAX_IMPORT_APPS),
-                _ => true,
-            };
-            if !within {
-                return Err(serde::de::Error::custom(OVER_LIMIT));
+        .value(Kind::Map)?;
+        let counted: Option<(Section, fn(&mut Tally) -> &mut usize, usize)> = match place {
+            Place::Endpoints(section) => {
+                Some((section, |t| &mut t.endpoints, MAX_IMPORT_ENDPOINTS))
+            }
+            Place::Sessions(section) => Some((section, |t| &mut t.entries, MAX_IMPORT_ENTRIES)),
+            Place::Apps(section) => Some((section, |t| &mut t.apps, MAX_IMPORT_APPS)),
+            _ => None,
+        };
+        // The keys of a counted object, so a repeated one counts once; never
+        // more of them than its limit allows.
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(key) = map.next_key_seed(Key {
+            place,
+            keep: counted.is_some(),
+        })? {
+            if let (Some((section, count, limit)), Some(name)) = (counted, key.name) {
+                if seen.insert(name) && !counts.add(section, count, limit) {
+                    return Err(serde::de::Error::custom(OVER_LIMIT));
+                }
             }
             map.next_value_seed(Scan {
-                place: child,
+                place: key.place,
                 counts: &mut *counts,
             })?;
         }
@@ -444,26 +511,38 @@ impl<'de> serde::de::Visitor<'de> for Scan<'_> {
     }
 }
 
-/// Reads a key and answers the place of its value, keeping nothing.
-struct Key(Place);
+/// Reads a key: the place of its value, and the key itself when `keep`.
+struct Key {
+    place: Place,
+    keep: bool,
+}
+
+/// A key as [`Key`] read it.
+struct ReadKey {
+    place: Place,
+    name: Option<String>,
+}
 
 impl<'de> serde::de::DeserializeSeed<'de> for Key {
-    type Value = Place;
+    type Value = ReadKey;
 
-    fn deserialize<D: serde::Deserializer<'de>>(self, reader: D) -> Result<Place, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(self, reader: D) -> Result<ReadKey, D::Error> {
         reader.deserialize_str(self)
     }
 }
 
 impl<'de> serde::de::Visitor<'de> for Key {
-    type Value = Place;
+    type Value = ReadKey;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("an object key")
     }
 
-    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Place, E> {
-        Ok(self.0.child(key))
+    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<ReadKey, E> {
+        Ok(ReadKey {
+            place: self.place.child(key),
+            name: self.keep.then(|| key.to_owned()),
+        })
     }
 }
 
@@ -1090,6 +1169,39 @@ mod tests {
         let padded = format!("{{\"apps\":{{\"music.exe\":{{}}}},\"pad\":[{zeros}]}}");
         assert!(padded.len() < MAX_DOCUMENT_BYTES);
         assert_eq!(parse_import(&padded), Err(ImportError::TooLarge));
+    }
+
+    /// A file that is plainly not a profile document is reported as such,
+    /// not as too large, when the reading can tell before the limit: a root
+    /// that is not an object, or a `format` that is not ours read first.
+    #[test]
+    fn a_foreign_file_past_the_limits_is_not_a_profile_file() {
+        let zeros = vec!["0"; 300_000].join(",");
+        assert_eq!(
+            parse_import(&format!("[{zeros}]")),
+            Err(ImportError::WrongFormat)
+        );
+        assert_eq!(
+            parse_import(&format!("{{\"format\":\"other\",\"pad\":[{zeros}]}}")),
+            Err(ImportError::WrongFormat)
+        );
+        assert_eq!(
+            parse_import(&format!(
+                "{{\"format\":\"{EXPORT_FORMAT}\",\"version\":1,\"pad\":[{zeros}]}}"
+            )),
+            Err(ImportError::TooLarge)
+        );
+    }
+
+    /// A key given twice is counted once, as the reader keeps only the last.
+    #[test]
+    fn a_repeated_key_counts_once() {
+        let rules: Vec<String> = (0..MAX_IMPORT_APPS)
+            .map(|i| format!("\"a{i}.exe\":{{\"clear_pending\":true}}"))
+            .collect();
+        let rules = rules.join(",");
+        let twice = format!("{{\"apps\":{{{rules},{rules}}}}}");
+        assert!(parse_import(&twice).is_ok());
     }
 
     /// A store at every limit at once, with every field filled in, still
