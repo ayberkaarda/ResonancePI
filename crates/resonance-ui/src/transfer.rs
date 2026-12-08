@@ -432,10 +432,47 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// Whether `target` is one of `protected`.
+///
+/// Compared by what the file is, not by how it is named: a share that
+/// exposes the store's folder (`\\host\share\...`) gives the same file a
+/// canonical path of its own. A target that exists is compared by its
+/// identity (volume serial number and file index) with every protected file
+/// that exists; a target is also the protected file whose folder has the
+/// same identity and whose name is the same, which covers one that does not
+/// exist yet. Canonical paths, without regard to case, remain the fallback
+/// where an identity cannot be read.
+fn is_protected(target: &Path, protected: &[PathBuf]) -> bool {
+    let same_name = |a: &Path, b: &Path| match (a.file_name(), b.file_name()) {
+        (Some(a), Some(b)) => {
+            a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        }
+        _ => false,
+    };
+    let target_id = identity::of(target);
+    let target_folder = folder(target).and_then(identity::of);
+    let by_identity = protected.iter().any(|path| {
+        let same_file = target_id.is_some() && identity::of(path) == target_id;
+        let same_place = target_folder.is_some()
+            && same_name(target, path)
+            && folder(path).and_then(identity::of) == target_folder;
+        same_file || same_place
+    });
+    by_identity || same_canonical_path(target, protected)
+}
+
+/// The folder `path` names a file in; `.` for a bare file name.
+fn folder(path: &Path) -> Option<&Path> {
+    match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Some(Path::new(".")),
+        parent => parent,
+    }
+}
+
 /// Whether `target` is one of `protected`, compared as canonical paths. A
 /// file that does not exist yet is compared by its canonical folder and its
 /// name; Windows paths compare without regard to case.
-fn is_protected(target: &Path, protected: &[PathBuf]) -> bool {
+fn same_canonical_path(target: &Path, protected: &[PathBuf]) -> bool {
     let canonical = |path: &Path| -> Option<String> {
         let resolved = std::fs::canonicalize(path).ok().or_else(|| {
             let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
@@ -450,6 +487,39 @@ fn is_protected(target: &Path, protected: &[PathBuf]) -> bool {
         .iter()
         .filter_map(|path| canonical(path))
         .any(|path| path == target)
+}
+
+/// What a file or folder is, whatever it is called.
+mod identity {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    /// The volume serial number and file index of what `path` names, read
+    /// through a handle that asks for no access and shares everything, so
+    /// it never stands in the way of a writer. `None` when there is nothing
+    /// there or it cannot be opened.
+    pub(super) fn of(path: &Path) -> Option<(u32, u64)> {
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+            // Needed to open a folder at all.
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(path)
+            .ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: The handle is open for the whole call and `info` is a
+        // valid place for the answer.
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Some((info.dwVolumeSerialNumber, index))
+    }
 }
 
 /// Gives every staging file of this process its own name.
@@ -671,6 +741,48 @@ mod tests {
             "not there yet"
         );
         assert!(!is_protected(&dir.join("other.json"), &protected));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A second name for the store's own file (a hard link elsewhere) has
+    /// another canonical path but is the same file, and is refused.
+    #[test]
+    fn the_store_file_is_recognised_by_its_identity() {
+        let dir = scratch("identity");
+        let store = dir.join("profiles.json");
+        std::fs::write(&store, "{}").unwrap();
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let alias = elsewhere.join("backup.json");
+        std::fs::hard_link(&store, &alias).unwrap();
+        let protected = vec![store.clone(), dir.join("profiles.json.bak")];
+
+        assert!(is_protected(&alias, &protected));
+        assert!(!is_protected(&elsewhere.join("profiles.json"), &protected));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The same folder seen through the administrative share of its drive
+    /// (`\\localhost\C$\...`): the store file and the backup it does not
+    /// have yet are both refused. Skipped where the share is not reachable.
+    #[test]
+    fn the_store_files_are_recognised_through_a_share() {
+        let dir = scratch("share");
+        let store = dir.join("profiles.json");
+        std::fs::write(&store, "{}").unwrap();
+        let protected = vec![store.clone(), dir.join("profiles.json.bak")];
+
+        let local = dir.to_string_lossy().into_owned();
+        let (drive, rest) = local.split_once(":\\").expect("a drive path");
+        let share = PathBuf::from(format!(r"\\localhost\{drive}$\{rest}"));
+        if std::fs::metadata(share.join("profiles.json")).is_err() {
+            eprintln!("skipped: the administrative share is not reachable here");
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+        assert!(is_protected(&share.join("profiles.json"), &protected));
+        assert!(is_protected(&share.join("PROFILES.JSON.BAK"), &protected));
+        assert!(!is_protected(&share.join("other.json"), &protected));
         let _ = std::fs::remove_dir_all(dir);
     }
 
