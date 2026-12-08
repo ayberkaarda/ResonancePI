@@ -4,9 +4,10 @@ Kept current as the implementation progresses. See ADR-0001 (language),
 ADR-0002 (the undocumented `IPolicyConfig` API), ADR-0003 (UI framework),
 ADR-0004 (the overlay memory budget), ADR-0005 (the corner widget),
 ADR-0006 (per-app routing through the undocumented `AudioPolicyConfig`),
-ADR-0007 (recording devices, and why their levels are never saved) and
+ADR-0007 (recording devices, and why their levels are never saved),
 ADR-0008 (device priority: when a choice made by hand wins, and why the
-rules apply at startup) for the reasoning behind the choices below.
+rules apply at startup) and ADR-0009 (the opt-in update check: what it
+sends, and why WinHTTP) for the reasoning behind the choices below.
 
 ## Problem
 
@@ -118,6 +119,8 @@ flowchart LR
 | **Toast** | STA (its own Win32 message loop, started the first time a toast is shown) | one hidden layered window, `WS_EX_LAYERED \| WS_EX_NOACTIVATE \| WS_EX_TRANSPARENT \| WS_EX_TOOLWINDOW \| WS_EX_TOPMOST` | the toast to show (a thread message), its hold and fade timers | nothing |
 | **Corner widget** | STA (its own Win32 message loop) | one layered window, `WS_EX_LAYERED \| WS_EX_TOPMOST \| WS_EX_TOOLWINDOW`: a badge at rest, a device list on hover | clicks, `WM_SETTINGCHANGE` | `ToggleOverlay` on a click on the badge or "Open panel"; `UiCommand::SwitchEndpoint` / `SetWidgetPosition` directly; `HideWidget` from its right-click "Hide icon" |
 | **Icon worker** | STA (started the first time the overlay asks for an icon, then idle in its queue) | nothing but the shell objects of the extraction in progress | process ids | RGBA pixels of application icons, back to the overlay |
+| **Update check** | none (one short-lived thread per check, only while it runs; the automatic one first waits 20 s) | the WinHTTP session, connection and request of the check in progress | — | `UiCommand::UpdateChecked` / `UpdateFound`; what it found, back to the overlay through `SharedSettings`; a toast, once per release |
+| **Release page opener** | STA (one short-lived thread per click on "Open release page") | nothing but the `ShellExecuteW` call | the page's URL | nothing |
 | **Profile file worker** | STA (one short-lived thread per export or import, only while it runs) | the Save or Open dialog, owned by the overlay's window; the file being written or read | the backend's reply (`ExportProfiles`, `PreviewImport`) | `UiCommand::ExportProfiles` / `PreviewImport`; the outcome, back to the overlay |
 
 The audio core is its own dedicated thread, explicitly initialized as MTA,
@@ -699,7 +702,8 @@ resonance/
     ├── ADR-0005-corner-widget.md
     ├── ADR-0006-per-app-routing.md
     ├── ADR-0007-recording-devices.md
-    └── ADR-0008-device-priority.md
+    ├── ADR-0008-device-priority.md
+    └── ADR-0009-update-check.md
 ```
 
 `resonance-state` must compile and test on any OS, with no dependency on
@@ -740,8 +744,10 @@ Single source of truth: `crates/resonance-core/src/messages.rs`.
   entry, lock a saved level, choose an application's output, set the panel's, the cycle's or a device's shortcut, set
   autostart, set the theme mode, preset or accent, set the corner
   widget's visibility or position, set the cleanup age, set a flow's device
-  priority list, export, preview or import the profiles — those three
-  answered on a reply channel — toggle the overlay, quit).
+  priority list, turn the update check on or off and record when it got an
+  answer and the release it found, export, preview or import the
+  profiles — those three answered on a reply channel — toggle the overlay,
+  quit).
 - `Snapshot` — an owned, cheaply-cloneable read model published by the
   reducer after each step; the only thing the UI thread ever sees of the
   rest of the system. Besides the playback endpoints, the recording ones
@@ -837,6 +843,45 @@ request it was given, in order, even once the reducer has stopped listening;
 on shutdown the reducer hands over every pending write and waits (at most
 five seconds) for the answers to all writes in flight, including ones sent
 before shutdown, so an import queued behind an earlier save is never lost.
+
+## Update check
+
+Opt-in and off by default (`Settings.check_for_updates`, read leniently:
+an older document reads as off). See ADR-0009 for the reasoning.
+
+- **What is sent, exactly.** One HTTPS request,
+  `GET https://api.github.com/repos/ayberkaarda/ResonancePI/releases/latest`,
+  with `User-Agent: Resonance/<version>`, `Accept: application/vnd.github+json`
+  and `X-GitHub-Api-Version: 2022-11-28`. Cookies and every kind of
+  authentication are turned off on the request, so no cookie, credential
+  or identifier is sent; no setting, device or application name is either.
+  GitHub sees the address the request comes from, as with any connection.
+- **When.** 20 s after startup, when the switch is on and the last answer
+  is a day old or more (`update::is_due`, a pure function); and whenever
+  the user presses "Check now" in Settings, switch on or off. A request
+  that never reached GitHub does not count, so the next start tries again.
+  One check runs at a time.
+- **Where.** `resonance-ui/src/update.rs`: WinHTTP through the `windows`
+  crate (TLS, certificates and proxy settings from Windows; 5 s to resolve,
+  connect and send, 10 s to receive; at most 1 MiB read), on a thread of
+  its own. The answer is judged by pure functions: `tag_name` compared as
+  semver with or without a `v` against `CARGO_PKG_VERSION`, drafts and
+  pre-releases ignored, 404 read as "nothing published yet", 429 or 403
+  with no requests left as rate limited.
+- **What the user sees.** The settings view's Updates card: the switch,
+  a status line (the installed version; checking; up to date; a newer
+  version; could not reach GitHub, rate limited, or an unexpected answer)
+  beside "Check now", and, when a newer release exists, "Open release
+  page", which opens its page on github.com with `ShellExecuteW` (only a
+  page of this project's releases) and closes the panel. A dot on the
+  settings gear hints at it from the apps view, and the automatic check
+  announces each newer release once with a toast. Nothing is ever
+  downloaded or installed.
+- **What is stored.** The switch travels with the settings in an export.
+  When the last answer came (`last_update_check`) and the newest release
+  found (`known_update`, which keeps "available" showing after a restart
+  until this build reaches it) belong to the machine: an export leaves
+  them out, an import keeps this machine's.
 
 ## Hardening
 
