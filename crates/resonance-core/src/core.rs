@@ -570,15 +570,9 @@ impl AudioCore {
                     return;
                 }
                 debug!(%endpoint, process = %info.process, instance = %info.instance, volume = info.volume, muted = info.muted, "session hooked");
-                let events = Arc::clone(&handle.events);
-                hook.sessions.insert(info.instance.clone(), handle);
-                self.emit(AudioEvent::SessionCreated {
-                    endpoint: endpoint.clone(),
-                    session: info,
-                });
-                // Only now may the session's own news follow, in the order
-                // it came, so the reducer's last word on it is the latest.
-                events.open();
+                let instance = info.instance.clone();
+                announce_session(&self.ev_tx, info, &handle);
+                hook.sessions.insert(instance, handle);
             }
             Ok(None) => {}
             Err(err) => {
@@ -1215,11 +1209,13 @@ impl Drop for SessionHandle {
 /// that started playing in that instant would stay listed as idle, and its
 /// application's preferred output would wait for its next change. So the
 /// gate queues every event until [`Self::open`], which the core thread calls
-/// right after `SessionCreated`, and then sends them in the order they came.
-/// A change already in the reading is sent again, which only repeats the
-/// state the reducer has; a later one brings it up to date. A gate that is
-/// never opened (the session expired while it was hooked, or was hooked
-/// twice) drops what it holds, as the reducer never heard of the session.
+/// right after `SessionCreated`, and is then settled against a fresh reading
+/// (see [`settle_held_events`]) rather than replayed: a held level change
+/// sent as a change someone just made would be recorded over the saved level
+/// the announcement restores, and a held Active the reading already holds
+/// would route the session a second time. A gate that is never opened (the
+/// session expired while it was hooked, or was hooked twice) drops what it
+/// holds, as the reducer never heard of the session.
 struct SessionEventGate {
     tx: Sender<AudioEvent>,
     /// `Some` while closed, holding the events in arrival order.
@@ -1252,12 +1248,70 @@ impl SessionEventGate {
     }
 
     /// Sends what was held, in order, and lets every later event through.
+    #[cfg(test)]
     fn open(&self) {
+        self.open_with(|held| held);
+    }
+
+    /// Hands what was held to `settle`, sends what it returns, and lets every
+    /// later event through. `settle` runs under the lock, so a callback that
+    /// fires meanwhile waits and is sent after it: whatever `settle` reads
+    /// is never sent after a later change. The lock is only ever waited on by
+    /// a callback, never by the core thread, so it cannot deadlock.
+    fn open_with(&self, settle: impl FnOnce(Vec<AudioEvent>) -> Vec<AudioEvent>) {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        for event in held.take().into_iter().flatten() {
-            let _ = self.tx.send(event);
+        if let Some(queue) = held.take() {
+            for event in settle(queue) {
+                let _ = self.tx.send(event);
+            }
         }
     }
+}
+
+/// What the reducer is told after a session's announcement, from what its
+/// callbacks said while it was hooked (`held`) and a reading taken after
+/// them (`state`, `level`), against what the announcement carried
+/// (`reported`).
+///
+/// A held level or state change is already in the fresh reading, so it is
+/// not sent as such. Where the reading differs from the announcement, the
+/// state goes as a state change and the level as a reading
+/// (`SessionVolumeRead`), which a restore in flight does not record. An
+/// expiry or a disconnect is sent as it came: the session is over, and an
+/// expiry read without its callback is left to the callback still to come.
+fn settle_held_events(
+    reported: &SessionInfo,
+    state: SessionState,
+    level: Option<(f32, bool)>,
+    held: Vec<AudioEvent>,
+) -> Vec<AudioEvent> {
+    let mut events = Vec::new();
+    if state != reported.state && state != SessionState::Expired {
+        events.push(AudioEvent::SessionStateChanged {
+            instance: reported.instance.clone(),
+            state,
+        });
+    }
+    if let Some((volume, muted)) = level {
+        if (volume, muted) != (reported.volume, reported.muted) {
+            events.push(AudioEvent::SessionVolumeRead {
+                instance: reported.instance.clone(),
+                volume,
+                muted,
+            });
+        }
+    }
+    events.extend(held.into_iter().filter(|event| {
+        matches!(
+            event,
+            AudioEvent::SessionDisconnected { .. }
+                | AudioEvent::SessionStateChanged {
+                    state: SessionState::Expired,
+                    ..
+                }
+        )
+    }));
+    events
 }
 
 /// Per-session event sink.
@@ -1538,6 +1592,22 @@ fn hook_session(
         state,
     };
     Ok(Some((info, handle)))
+}
+
+/// Announces a hooked session to the reducer, then lets the session's own
+/// events follow, settled against a fresh reading so the reducer's last word
+/// on it is the latest (see [`SessionEventGate`]).
+fn announce_session(tx: &Sender<AudioEvent>, info: SessionInfo, handle: &SessionHandle) {
+    let reported = info.clone();
+    let _ = tx.send(AudioEvent::SessionCreated {
+        endpoint: info.endpoint.clone(),
+        session: info,
+    });
+    handle.events.open_with(|held| {
+        let state = session_state(&handle.control);
+        let level = handle.read_volume().ok();
+        settle_held_events(&reported, state, level, held)
+    });
 }
 
 /// A session's state. One that cannot be read is taken as inactive, the
@@ -2038,7 +2108,7 @@ mod tests {
     use crossbeam_channel::unbounded;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Mutex;
-    use windows::Win32::Foundation::{E_NOTIMPL, S_FALSE};
+    use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL, S_FALSE};
     use windows::Win32::Media::Audio::{
         AudioSessionStateInactive, IAudioSessionControl2_Impl, IAudioSessionControl_Impl,
         ISimpleAudioVolume_Impl,
@@ -2414,27 +2484,76 @@ mod tests {
         assert_eq!(file_name_lowercase(""), None);
     }
 
+    /// What a scripted session does the moment its callbacks are registered.
+    #[derive(Clone, Copy)]
+    enum OnRegister {
+        Nothing,
+        /// Moves to this state, and says so through the callbacks.
+        State(AudioSessionState),
+        /// Its application sets this level, and the callbacks say so.
+        Volume(f32),
+    }
+
     /// A session control as the audio service hands one out, scripted: it
-    /// answers `GetState` from `state`, and the moment callbacks are
-    /// registered it moves to `on_register`, if set, and says so through
-    /// them, which is what a session does when it changes in the instant
-    /// between being hooked and being read.
+    /// answers `GetState` and `GetMasterVolume` from its fields, and changes
+    /// as `on_register` says the moment callbacks are registered, which is
+    /// what a session does when it changes in the instant between being
+    /// hooked and being read. [`Self::change_state`] and
+    /// [`Self::change_volume`] change it later, through the same callbacks.
     #[implement(IAudioSessionControl2, ISimpleAudioVolume)]
     struct ScriptedSession {
         state: Mutex<AudioSessionState>,
-        on_register: Option<AudioSessionState>,
+        volume: Mutex<f32>,
+        on_register: OnRegister,
+        /// The registered callbacks, until they are unregistered.
+        sink: Mutex<Option<IAudioSessionEvents>>,
         registered: AtomicUsize,
         unregistered: AtomicUsize,
     }
 
     impl ScriptedSession {
-        fn new(state: AudioSessionState, on_register: Option<AudioSessionState>) -> Self {
+        fn new(state: AudioSessionState, on_register: OnRegister) -> Self {
             Self {
                 state: Mutex::new(state),
+                volume: Mutex::new(0.5),
                 on_register,
+                sink: Mutex::new(None),
                 registered: AtomicUsize::new(0),
                 unregistered: AtomicUsize::new(0),
             }
+        }
+
+        fn registered_sink(&self) -> IAudioSessionEvents {
+            self.sink
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("callbacks registered")
+        }
+
+        fn change_state(&self, state: AudioSessionState) {
+            *self.state.lock().unwrap() = state;
+            // SAFETY: our own sink, called the way the audio service calls it.
+            unsafe { self.registered_sink().OnStateChanged(state) }.unwrap();
+        }
+
+        fn change_volume(&self, volume: f32) {
+            *self.volume.lock().unwrap() = volume;
+            // SAFETY: as above; a null context is another application's write.
+            unsafe {
+                self.registered_sink()
+                    .OnSimpleVolumeChanged(volume, false.into(), std::ptr::null())
+            }
+            .unwrap();
+        }
+
+        fn disconnect(&self) {
+            // SAFETY: as above.
+            unsafe {
+                self.registered_sink()
+                    .OnSessionDisconnected(DisconnectReasonDeviceRemoval)
+            }
+            .unwrap();
         }
     }
 
@@ -2484,19 +2603,25 @@ mod tests {
             sink: Ref<'_, IAudioSessionEvents>,
         ) -> ComResult<()> {
             let sink = sink.ok()?;
+            *self.sink.lock().unwrap() = Some(sink.clone());
             self.registered.fetch_add(1, AtomicOrdering::SeqCst);
-            if let Some(next) = self.on_register {
-                *self.state.lock().unwrap() = next;
-                // SAFETY: the sink is live for the call, as the audio
-                // service's own calls to it are.
-                unsafe { sink.OnStateChanged(next) }?;
+            match self.on_register {
+                OnRegister::Nothing => {}
+                OnRegister::State(state) => self.change_state(state),
+                OnRegister::Volume(volume) => self.change_volume(volume),
             }
             Ok(())
         }
         fn UnregisterAudioSessionNotification(
             &self,
-            _sink: Ref<'_, IAudioSessionEvents>,
+            sink: Ref<'_, IAudioSessionEvents>,
         ) -> ComResult<()> {
+            let sink = sink.ok()?;
+            let mut registered = self.sink.lock().unwrap();
+            if registered.as_ref() != Some(sink) {
+                return Err(ComError::from_hresult(E_INVALIDARG));
+            }
+            *registered = None;
             self.unregistered.fetch_add(1, AtomicOrdering::SeqCst);
             Ok(())
         }
@@ -2527,7 +2652,7 @@ mod tests {
             not_implemented()
         }
         fn GetMasterVolume(&self) -> ComResult<f32> {
-            Ok(0.5)
+            Ok(*self.volume.lock().unwrap())
         }
         fn SetMute(&self, _mute: BOOL, _context: *const GUID) -> ComResult<()> {
             not_implemented()
@@ -2563,7 +2688,7 @@ mod tests {
     fn a_session_that_expires_while_it_is_hooked_is_released() {
         let session = ComObject::new(ScriptedSession::new(
             AudioSessionStateInactive,
-            Some(AudioSessionStateExpired),
+            OnRegister::State(AudioSessionStateExpired),
         ));
         let (hooked, rx, _raw) = hook_scripted(&session);
 
@@ -2580,17 +2705,27 @@ mod tests {
         );
     }
 
+    /// Announces a hooked session as `on_session_created` does and returns
+    /// what reaches the reducer, in order.
+    fn announce(
+        info: SessionInfo,
+        handle: &SessionHandle,
+        rx: &Receiver<AudioEvent>,
+    ) -> Vec<AudioEvent> {
+        announce_session(&handle.events.tx, info, handle);
+        rx.try_iter().collect()
+    }
+
     /// A session that starts playing between its first reading and the
     /// registration of its callbacks is announced as playing, so its
-    /// application's preferred output is applied at once. Its own callback
-    /// about it waits until the session is announced, so the reducer never
-    /// gets news of a session it does not know yet, and its last word on
-    /// the session is the latest state.
+    /// application's preferred output is applied at once. Its callback about
+    /// it is not sent after the announcement: the reading already says so,
+    /// and a second Active would only route the session again.
     #[test]
     fn a_session_that_starts_playing_while_it_is_hooked_is_announced_playing() {
         let session = ComObject::new(ScriptedSession::new(
             AudioSessionStateInactive,
-            Some(AudioSessionStateActive),
+            OnRegister::State(AudioSessionStateActive),
         ));
         let (hooked, rx, _raw) = hook_scripted(&session);
 
@@ -2602,30 +2737,110 @@ mod tests {
             "the callback is held until the session is announced"
         );
 
-        // What `on_session_created` does: announce, then open the gate.
-        handle
-            .events
-            .tx
-            .send(AudioEvent::SessionCreated {
-                endpoint: info.endpoint.clone(),
-                session: info,
-            })
-            .unwrap();
-        handle.events.open();
-        let events: Vec<AudioEvent> = rx.try_iter().collect();
-        assert!(matches!(
-            events.as_slice(),
-            [
-                AudioEvent::SessionCreated { session, .. },
-                AudioEvent::SessionStateChanged {
-                    state: SessionState::Active,
-                    ..
-                },
-            ] if session.state == SessionState::Active
-        ));
+        let events = announce(info, &handle, &rx);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [AudioEvent::SessionCreated { session, .. }]
+                    if session.state == SessionState::Active
+            ),
+            "the reading already covers the held Active"
+        );
 
         drop(handle);
         assert_eq!(session.unregistered.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    /// An application that sets its own level while its session is hooked
+    /// is announced at that level, and the callback about it is not sent
+    /// after the announcement as a change someone just made: the reducer
+    /// would record it over the saved level the announcement restores.
+    #[test]
+    fn a_volume_change_held_while_hooking_is_not_replayed() {
+        let session = ComObject::new(ScriptedSession::new(
+            AudioSessionStateActive,
+            OnRegister::Volume(0.3),
+        ));
+        let (hooked, rx, _raw) = hook_scripted(&session);
+        let (info, handle) = hooked.expect("kept");
+        assert_eq!(info.volume, 0.3);
+
+        let events = announce(info, &handle, &rx);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [AudioEvent::SessionCreated { session, .. }] if session.volume == 0.3
+            ),
+            "only the announcement reaches the reducer"
+        );
+    }
+
+    /// A change after the reading but before the announcement reaches the
+    /// reducer after it: the state as a state change, the level as a
+    /// reading, which a restore in flight does not record. Later changes go
+    /// straight through, as changes.
+    #[test]
+    fn a_change_after_the_reading_follows_the_announcement_as_a_reading() {
+        let session = ComObject::new(ScriptedSession::new(
+            AudioSessionStateInactive,
+            OnRegister::Nothing,
+        ));
+        let (hooked, rx, _raw) = hook_scripted(&session);
+        let (info, handle) = hooked.expect("kept");
+        session.change_state(AudioSessionStateActive);
+        session.change_volume(0.2);
+        assert!(rx.try_recv().is_err(), "held until the announcement");
+
+        let events = announce(info, &handle, &rx);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    AudioEvent::SessionCreated { session, .. },
+                    AudioEvent::SessionStateChanged {
+                        state: SessionState::Active,
+                        ..
+                    },
+                    AudioEvent::SessionVolumeRead { volume, muted: false, .. },
+                ] if session.state == SessionState::Inactive
+                    && session.volume == 0.5
+                    && *volume == 0.2
+            ),
+            "the reducer's last word is the latest state and level"
+        );
+
+        session.change_volume(0.7);
+        let later: Vec<AudioEvent> = rx.try_iter().collect();
+        assert!(matches!(
+            later.as_slice(),
+            [AudioEvent::SessionVolumeChanged {
+                volume,
+                own_change: false,
+                ..
+            }] if *volume == 0.7
+        ));
+    }
+
+    /// A disconnect held while the session is hooked is still sent after
+    /// the announcement, so the reducer drops the row it just added.
+    #[test]
+    fn a_disconnect_held_while_hooking_is_still_sent() {
+        let session = ComObject::new(ScriptedSession::new(
+            AudioSessionStateActive,
+            OnRegister::Nothing,
+        ));
+        let (hooked, rx, _raw) = hook_scripted(&session);
+        let (info, handle) = hooked.expect("kept");
+        session.disconnect();
+
+        let events = announce(info, &handle, &rx);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                AudioEvent::SessionCreated { .. },
+                AudioEvent::SessionDisconnected { .. },
+            ]
+        ));
     }
 
     /// The gate holds events in order while closed, sends them in that order
@@ -2669,7 +2884,10 @@ mod tests {
     /// until its handle goes.
     #[test]
     fn an_idle_session_is_hooked_idle() {
-        let session = ComObject::new(ScriptedSession::new(AudioSessionStateInactive, None));
+        let session = ComObject::new(ScriptedSession::new(
+            AudioSessionStateInactive,
+            OnRegister::Nothing,
+        ));
         let (hooked, rx, _raw) = hook_scripted(&session);
 
         let (info, handle) = hooked.expect("kept");
