@@ -355,16 +355,7 @@ impl Updates {
     /// one found, as stored. A release found on an earlier run that is still
     /// newer than this build is shown as available from the start.
     pub(crate) fn new(enabled: bool, last_checked: Option<u64>, known: Option<String>) -> Self {
-        let status = known
-            .as_deref()
-            .and_then(Version::parse)
-            .filter(|version| *version > Version::current())
-            .map_or(Status::Idle, |version| {
-                Status::Available(Release {
-                    version,
-                    page: LATEST_RELEASE_PAGE.to_owned(),
-                })
-            });
+        let status = known_release(known.as_deref()).map_or(Status::Idle, Status::Available);
         Self {
             enabled: AtomicBool::new(enabled),
             last_checked: Mutex::new(last_checked),
@@ -391,6 +382,12 @@ impl Updates {
         *lock(&self.status) = status;
     }
 
+    /// The release a check found earlier, if it is still newer than this
+    /// build.
+    fn known_release(&self) -> Option<Release> {
+        known_release(lock(&self.known).as_deref())
+    }
+
     /// Whether the automatic check should run at `now`.
     fn due(&self, now: u64) -> bool {
         self.enabled() && is_due(*lock(&self.last_checked), now)
@@ -406,6 +403,18 @@ impl Updates {
         *status = Status::Checking;
         true
     }
+}
+
+/// `known`, a release a check found, if it is newer than this build; its
+/// page is the newest release's.
+fn known_release(known: Option<&str>) -> Option<Release> {
+    known
+        .and_then(Version::parse)
+        .filter(|version| *version > Version::current())
+        .map(|version| Release {
+            version,
+            page: LATEST_RELEASE_PAGE.to_owned(),
+        })
 }
 
 // ------------------------------------------------------------ the check
@@ -530,11 +539,16 @@ impl Checker {
                 }
             }
         }
-        *lock(&updates.status) = match outcome {
+        let status = match outcome {
             Outcome::UpToDate => Status::UpToDate,
             Outcome::Available(release) => Status::Available(release),
-            Outcome::Failed(failure) => Status::Failed(failure),
+            // A check that failed says nothing new about a release already
+            // known to be newer: it stays shown, link and all.
+            Outcome::Failed(failure) => updates
+                .known_release()
+                .map_or(Status::Failed(failure), Status::Available),
         };
+        *lock(&updates.status) = status;
         wake(&self.waker);
     }
 
@@ -1193,6 +1207,39 @@ mod tests {
         assert!(
             checker.shared.updates.due(unix_now()),
             "tried again next time"
+        );
+    }
+
+    /// A check that fails does not hide a release already known to be
+    /// newer: it stays available, with its link and the gear's dot.
+    #[test]
+    fn a_failed_check_keeps_a_known_release() {
+        let next = format!("{}.0.0", Version::current().major + 1);
+        for failure in [
+            Err(Failure::Offline),
+            reply(403, Some(0), "{}"),
+            reply(500, None, ""),
+        ] {
+            let known = Updates::new(true, None, Some(next.clone()));
+            let (checker, _, _rx) = checker(failure.clone(), known);
+            assert!(checker.shared.updates.begin());
+            checker.run(Trigger::Manual);
+            assert!(
+                matches!(
+                    checker.shared.updates.status(),
+                    Status::Available(release) if release.version.to_string() == next
+                ),
+                "{failure:?}: {:?}",
+                checker.shared.updates.status()
+            );
+        }
+        // With nothing known, a failure is shown as such.
+        let (checker, _, _rx) = checker(Err(Failure::Offline), Updates::default());
+        assert!(checker.shared.updates.begin());
+        checker.run(Trigger::Manual);
+        assert_eq!(
+            checker.shared.updates.status(),
+            Status::Failed(Failure::Offline)
         );
     }
 
