@@ -573,16 +573,31 @@ impl IconLoader {
     }
 }
 
-/// The icon of the executable at `path`, at `size` pixels, extracted on the
-/// calling thread the way the worker extracts a running program's.
+/// Where a program's icon is read from: an executable, or a packaged
+/// application's identity.
 #[cfg(test)]
-pub(crate) fn executable_icon(path: &str, size: u32) -> Option<IconPixels> {
+pub(crate) enum Install {
+    Executable(String),
+    Packaged(&'static str),
+}
+
+/// The icon of an installed program at `size` pixels, extracted on the
+/// calling thread the way the worker extracts a running program's. A
+/// packaged application is only looked for by its identity, so one that is
+/// not installed yields nothing rather than some other item's picture.
+#[cfg(test)]
+pub(crate) fn installed_icon(install: &Install, size: u32) -> Option<IconPixels> {
     let _com = platform::ComApartment::enter();
-    let identity = platform::Identity {
-        path: path.to_owned(),
-        app_user_model_id: None,
-    };
-    platform::extract(&identity, size)
+    match install {
+        Install::Executable(path) => platform::extract(
+            &platform::Identity {
+                path: path.clone(),
+                app_user_model_id: None,
+            },
+            size,
+        ),
+        Install::Packaged(id) => platform::shell_image(&format!("shell:AppsFolder\\{id}"), size),
+    }
 }
 
 impl Drop for IconLoader {
@@ -866,7 +881,7 @@ mod platform {
     /// The shell is allowed to return a larger image than asked for, which
     /// it does rather than stretch one with GDI, and [`scale_down`] shrinks
     /// it the way an executable's icon is shrunk.
-    fn shell_image(parsing_name: &str, size: u32) -> Option<IconPixels> {
+    pub(super) fn shell_image(parsing_name: &str, size: u32) -> Option<IconPixels> {
         let name = HSTRING::from(parsing_name);
         // SAFETY: `name` outlives the call; no bind context is passed.
         let factory: IShellItemImageFactory =
