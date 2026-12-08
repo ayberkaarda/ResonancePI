@@ -8,10 +8,12 @@
 //! the settings view, with a link that opens its page in the browser, and
 //! announced once with a toast.
 //!
-//! What is sent is exactly one `GET` of [`API_PATH`] on [`API_HOST`] over
+//! What GitHub is sent is one `GET` of [`API_PATH`] on [`API_HOST`] over
 //! HTTPS, with the `User-Agent` [`USER_AGENT`] (the product's name and
 //! version, and nothing that tells one installation from another), the two
-//! headers GitHub's API documents, no cookies and no credentials. See
+//! headers GitHub's API documents, no cookies and no credentials. Redirects
+//! are not followed. The system's proxy settings apply, so Windows may first
+//! look for a proxy (WPAD, a PAC file) and send the request through one. See
 //! ADR-0009.
 //!
 //! The pure parts — reading a version, judging GitHub's answer, deciding
@@ -617,9 +619,9 @@ mod winhttp {
         WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
         WinHttpSetTimeouts, INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH, WINHTTP_DISABLE_AUTHENTICATION,
-        WINHTTP_DISABLE_COOKIES, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_AUTOLOGON_POLICY,
-        WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_CUSTOM, WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
+        WINHTTP_OPTION_AUTOLOGON_POLICY, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_CUSTOM,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     };
 
     use super::{Failure, Fetch, Reply, API_HOST, API_PATH, MAX_ANSWER_BYTES, USER_AGENT};
@@ -634,6 +636,13 @@ mod winhttp {
     /// The request's two headers besides the `User-Agent`, as GitHub's API
     /// documents them.
     const HEADERS: &str = "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28";
+
+    /// What the request turns off: no cookies and no credentials of any
+    /// kind, whatever a server or a proxy asks for, and no redirect, so the
+    /// one GET is the only request sent to GitHub (a redirect is answered
+    /// as unexpected instead).
+    pub(super) const DISABLED_FEATURES: u32 =
+        WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_REDIRECTS;
 
     /// WinHTTP, the HTTP stack Windows ships: TLS, the system's proxy
     /// settings and certificate checks come with it.
@@ -696,13 +705,10 @@ mod winhttp {
                     std::ptr::null(),
                     WINHTTP_FLAG_SECURE,
                 ))?;
-                // No cookies and no credentials of any kind, whatever a
-                // server or a proxy asks for.
-                let features = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
                 WinHttpSetOption(
                     Some(request.0),
                     WINHTTP_OPTION_DISABLE_FEATURE,
-                    Some(&features.to_ne_bytes()),
+                    Some(&DISABLED_FEATURES.to_ne_bytes()),
                 )
                 .map_err(|_| Failure::Offline)?;
                 WinHttpSetOption(
@@ -1064,6 +1070,30 @@ mod tests {
             "/tag/v1#x",
         ] {
             assert!(!is_release_page(&format!("{BASE}{bad}")), "{bad:?}");
+        }
+    }
+
+    /// The request never follows a redirect, so the one GET it sends is the
+    /// only one, and a redirect it receives is an unexpected answer; it
+    /// sends no cookie and no credential either.
+    #[test]
+    fn the_request_follows_no_redirect_and_sends_no_cookie_or_credential() {
+        use windows::Win32::Networking::WinHttp::{
+            WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS,
+        };
+        for feature in [
+            WINHTTP_DISABLE_REDIRECTS,
+            WINHTTP_DISABLE_COOKIES,
+            WINHTTP_DISABLE_AUTHENTICATION,
+        ] {
+            assert_eq!(winhttp::DISABLED_FEATURES & feature, feature, "{feature}");
+        }
+        for status in [301, 302, 307, 308] {
+            assert_eq!(
+                judge(reply(status, None, ""), &v("0.1.0")),
+                Outcome::Failed(Failure::Unexpected),
+                "{status}"
+            );
         }
     }
 
