@@ -6651,6 +6651,7 @@ fn surrender_keyboard_focus(ui: &Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_icon::Install;
     use crate::hotkey::FakeRegistrar;
 
     /// `key` in English, the language every test state is drawn in.
@@ -7931,20 +7932,27 @@ mod tests {
                 .as_ref()
                 .map(|snap| snap.live_sessions.iter());
             for session in sessions.into_iter().flatten() {
-                let path = readme_executable(&session.process);
-                let pixels = path
-                    .as_deref()
-                    .and_then(|path| crate::app_icon::executable_icon(path, size));
-                if pixels.is_none() {
+                let found = readme_installs(&session.process)
+                    .into_iter()
+                    .find_map(|install| {
+                        let pixels = crate::app_icon::installed_icon(&install, size)?;
+                        let key = match install {
+                            Install::Executable(path) => path,
+                            Install::Packaged(id) => id.to_owned(),
+                        };
+                        Some((key, pixels))
+                    });
+                if found.is_none() {
                     println!(
                         "note: no icon for {} on this machine; its row shows the initial tile",
                         session.process
                     );
                 }
+                let (key, pixels) = found.unzip();
                 icons.hold(
                     &self.ctx,
                     (session.pid, session.instance.clone()),
-                    path.as_deref().unwrap_or(&session.process),
+                    key.as_deref().unwrap_or(&session.process),
                     size,
                     pixels,
                 );
@@ -10977,36 +10985,58 @@ mod tests {
         }
     }
 
-    /// Where the README machine's app `process` is installed on this
-    /// machine, if it is: the path its icon is extracted from.
-    fn readme_executable(process: &str) -> Option<String> {
+    /// Where the README machine's app `process` may be installed on this
+    /// machine, most common first: the places its icon is read from. The
+    /// screenshots therefore depend on what the rendering machine has
+    /// installed; an app found nowhere keeps its initial tile.
+    fn readme_installs(process: &str) -> Vec<Install> {
         let env = |name: &str| std::env::var_os(name).map(std::path::PathBuf::from);
-        let path = match process {
-            "spotify.exe" => env("APPDATA")?.join(r"Spotify\Spotify.exe"),
-            "chrome.exe" => env("ProgramFiles")?.join(r"Google\Chrome\Application\chrome.exe"),
+        let under = |root: &str, rest: &str| env(root).map(|root| root.join(rest));
+        let mut paths = Vec::new();
+        let mut packaged = Vec::new();
+        match process {
+            "spotify.exe" => {
+                paths.push(under("APPDATA", r"Spotify\Spotify.exe"));
+                // The Microsoft Store build.
+                packaged.push("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify");
+            }
+            "chrome.exe" => {
+                let chrome = r"Google\Chrome\Application\chrome.exe";
+                paths.push(under("ProgramFiles", chrome));
+                paths.push(under("ProgramFiles(x86)", chrome));
+                // Installed for one user only.
+                paths.push(under("LOCALAPPDATA", chrome));
+            }
             // Discord keeps each version in its own `app-<version>` folder.
             "discord.exe" => {
-                let root = env("LOCALAPPDATA")?.join("Discord");
                 let version = |name: &str| -> Option<Vec<u32>> {
                     name.strip_prefix("app-")?
                         .split('.')
                         .map(|part| part.parse().ok())
                         .collect()
                 };
-                std::fs::read_dir(&root)
-                    .ok()?
+                let newest = under("LOCALAPPDATA", "Discord")
+                    .and_then(|root| std::fs::read_dir(root).ok())
+                    .into_iter()
+                    .flatten()
                     .filter_map(Result::ok)
                     .filter_map(|entry| {
                         let name = entry.file_name().into_string().ok()?;
                         Some((version(&name)?, entry.path()))
                     })
-                    .max_by(|a, b| a.0.cmp(&b.0))?
-                    .1
-                    .join("Discord.exe")
+                    .max_by(|a, b| a.0.cmp(&b.0))
+                    .map(|(_, folder)| folder.join("Discord.exe"));
+                paths.push(newest);
             }
-            _ => return None,
-        };
-        path.is_file().then(|| path.to_string_lossy().into_owned())
+            _ => {}
+        }
+        paths
+            .into_iter()
+            .flatten()
+            .filter(|path| path.is_file())
+            .map(|path| Install::Executable(path.to_string_lossy().into_owned()))
+            .chain(packaged.into_iter().map(Install::Packaged))
+            .collect()
     }
 
     /// The machine the README's screenshots show: three outputs and two
