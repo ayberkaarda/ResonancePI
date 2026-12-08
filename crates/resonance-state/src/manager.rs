@@ -2605,7 +2605,7 @@ impl StateManager {
             summary: summary(preview, routes, routes),
             settings,
         };
-        let mut dispatches = self.apply_imported(&before);
+        let mut dispatches = self.apply_imported(&before, &imported);
         // A priority list the import changed starts its rule afresh, as a
         // change made in the settings would.
         let started = Instant::now();
@@ -2620,7 +2620,15 @@ impl StateManager {
     }
 
     /// Puts what an import changed into effect for the live sessions.
-    fn apply_imported(&mut self, before: &ProfileStore) -> Vec<Dispatch> {
+    ///
+    /// Every live session whose level the file carries is sent it, even when
+    /// the saved level was already the same: the saved level says nothing
+    /// about each session. A resync may have saved that level while an older
+    /// restore is still queued in the core, and an outside change may have
+    /// moved only one of an application's sessions. The core runs commands
+    /// in order, so the import's write lands after anything queued before
+    /// it.
+    fn apply_imported(&mut self, before: &ProfileStore, imported: &ProfileStore) -> Vec<Dispatch> {
         let generation = self.switch_generation;
         let mut sessions: Vec<SessionView> = self.live_sessions.values().cloned().collect();
         sessions.sort_by(|a, b| a.instance.cmp(&b.instance));
@@ -2650,7 +2658,7 @@ impl StateManager {
             let unchanged = entry_in(before).is_some_and(|old| {
                 old.volume == entry.volume && old.muted == entry.muted && old.locked == entry.locked
             });
-            if unchanged {
+            if unchanged && entry_in(imported).is_none() {
                 continue;
             }
             // Sent whatever the live view says: a restore still in flight
@@ -2665,7 +2673,9 @@ impl StateManager {
             ));
             // A level or lock that changed starts the session's loop limit
             // afresh; every other session keeps its own.
-            self.lock_guards.remove(&session.instance);
+            if !unchanged {
+                self.lock_guards.remove(&session.instance);
+            }
             self.restoring
                 .insert(session.instance.clone(), Instant::now());
         }
@@ -6002,9 +6012,60 @@ mod tests {
         let (_, out) = import(&mut m, &transfer_document(false), ImportMode::Merge, false);
         assert_eq!(applies(&out), vec![("s1".to_owned(), 0.9, false)]);
 
-        // An entry the import left as it was is not sent again.
+        // Sent again when the saved level already matches: nothing says what
+        // the session is at by the time the command lands.
         let (_, out) = import(&mut m, &transfer_document(false), ImportMode::Merge, false);
-        assert!(applies(&out).is_empty());
+        assert_eq!(applies(&out), vec![("s1".to_owned(), 0.9, false)]);
+    }
+
+    /// The case from the issue: a restore is queued, a resync read taken
+    /// after the restore window saves the imported level already, and the
+    /// import must still send its own write, which lands after the restore.
+    #[test]
+    fn an_import_is_sent_even_when_a_resync_saved_its_level_first() {
+        let mut m = transfer_manager();
+        m.handle_audio_event(default_changed(Some(HEADPHONES)));
+        let out = m.handle_audio_event(default_changed(Some(SPEAKERS)));
+        assert_eq!(applies(&out), vec![("s1".to_owned(), 0.4, false)]);
+        let later = Instant::now() + RESTORE_WINDOW + Duration::from_secs(1);
+        m.handle_audio_event_at(
+            AudioEvent::SessionVolumeRead {
+                instance: SessionInstanceId::from("s1"),
+                volume: 0.9,
+                muted: false,
+            },
+            later,
+        );
+        assert_eq!(stored(&m, SPEAKERS, "spotify.exe").unwrap().volume, 0.9);
+
+        let (outcome, out) = import(&mut m, &transfer_document(false), ImportMode::Merge, false);
+        assert!(outcome.is_ok());
+        assert_eq!(applies(&out), vec![("s1".to_owned(), 0.9, false)]);
+    }
+
+    /// Two sessions of one application: an outside change moved one of them
+    /// and the saved level, the other kept its old level. Importing that
+    /// same level brings every session of the application to it.
+    #[test]
+    fn an_import_reaches_every_session_of_the_application() {
+        let mut m = transfer_manager();
+        m.handle_audio_event(session_created(SPEAKERS, "spotify.exe", "s2", 0.4));
+        m.handle_audio_event(external("s2", 0.9, false));
+        assert_eq!(stored(&m, SPEAKERS, "spotify.exe").unwrap().volume, 0.9);
+        assert_eq!(
+            m.live_session(&SessionInstanceId::from("s1"))
+                .unwrap()
+                .volume,
+            0.4
+        );
+
+        let (outcome, out) = import(&mut m, &transfer_document(false), ImportMode::Merge, false);
+        assert!(outcome.is_ok());
+        let sent = applies(&out);
+        assert!(
+            sent.contains(&("s1".to_owned(), 0.9, false)),
+            "the session left behind takes the imported level: {sent:?}"
+        );
     }
 
     #[test]
