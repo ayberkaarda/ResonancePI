@@ -259,13 +259,22 @@ pub(crate) fn parse_release(body: &[u8]) -> Result<Option<Release>, Failure> {
 }
 
 /// Whether `url` is one of this project's release pages, and nothing a
-/// browser could read otherwise.
+/// browser could read otherwise: under [`RELEASE_PAGES`], one or more
+/// segments of letters, digits, `-`, `.`, `_` and `~`, none of them empty
+/// or made of dots only (`.`, `..`), which a browser would resolve to
+/// another path. No percent escape, backslash, query or fragment.
 pub(crate) fn is_release_page(url: &str) -> bool {
-    url.len() <= 300
-        && url.starts_with(RELEASE_PAGES)
-        && url[RELEASE_PAGES.len()..]
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte))
+    let Some(path) = url.strip_prefix(RELEASE_PAGES) else {
+        return false;
+    };
+    let clean = |segment: &str| {
+        !segment.is_empty()
+            && !segment.bytes().all(|byte| byte == b'.')
+            && segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte))
+    };
+    url.len() <= 300 && path.split('/').all(clean)
 }
 
 /// What a check's answer means for a build of version `current`.
@@ -984,6 +993,45 @@ mod tests {
             assert!(!is_release_page(url), "{url}");
         }
         assert!(is_release_page(LATEST_RELEASE_PAGE));
+    }
+
+    /// Only a clean path under this project's releases is a release page: a
+    /// segment that is empty, `.` or `..`, a percent escape (which could
+    /// spell either) or a backslash could lead a browser somewhere else on
+    /// github.com.
+    #[test]
+    fn release_pages_have_clean_segments_only() {
+        const BASE: &str = "https://github.com/ayberkaarda/ResonancePI/releases";
+        for good in [
+            "/latest",
+            "/tag/v1.2.3",
+            "/tag/v1.2.3-rc.1",
+            "/tag/v1.0.0_x~y",
+        ] {
+            assert!(is_release_page(&format!("{BASE}{good}")), "{good}");
+        }
+        for bad in [
+            "",
+            "/",
+            "/tag/",
+            "//tag/v1",
+            "/tag//v1",
+            "/.",
+            "/./latest",
+            "/..",
+            "/../../../other/repo/releases/download/v1/x.exe",
+            "/tag/v1/..",
+            "/tag/...",
+            "/%2e%2e/x",
+            "/%2E%2E/x",
+            "/tag/v1%2F..",
+            "/tag\\..\\..\\x",
+            "\\latest",
+            "/tag/v1?x=1",
+            "/tag/v1#x",
+        ] {
+            assert!(!is_release_page(&format!("{BASE}{bad}")), "{bad:?}");
+        }
     }
 
     fn reply(status: u16, remaining: Option<u64>, json: &str) -> Result<Reply, Failure> {
