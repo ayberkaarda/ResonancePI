@@ -344,6 +344,11 @@ pub(crate) struct IconLoader {
     /// Snapshot revision the cache was last trimmed against; the set of live
     /// sessions only changes with a new snapshot.
     trimmed_revision: Option<u64>,
+    /// Set once a preview holds icons of its own: the loader then never asks
+    /// the worker, which would look up whatever real process has a sample's
+    /// pid, and a panel asking for another size is an error in the preview.
+    #[cfg(test)]
+    held_only: bool,
 }
 
 impl IconLoader {
@@ -361,6 +366,8 @@ impl IconLoader {
             textures: HashMap::new(),
             size: 0,
             trimmed_revision: None,
+            #[cfg(test)]
+            held_only: false,
         }
     }
 
@@ -487,6 +494,14 @@ impl IconLoader {
         }
 
         let size = pixel_size(points, pixels_per_point);
+        #[cfg(test)]
+        if self.held_only {
+            assert_eq!(
+                size, self.size,
+                "icons are held at {} pixels, but the panel asks for {size}",
+                self.size
+            );
+        }
         self.resize(size);
 
         let session = (pid, instance.clone());
@@ -494,6 +509,10 @@ impl IconLoader {
             Some(Slot::Key(key)) => self.textures.get(key).map(egui::TextureHandle::id),
             Some(Slot::Pending | Slot::Missing) => None,
             None => {
+                #[cfg(test)]
+                if self.held_only {
+                    return None;
+                }
                 let Some(worker) = worker() else {
                     self.sessions.insert(session, Slot::Missing);
                     return None;
@@ -525,8 +544,8 @@ impl IconLoader {
 impl IconLoader {
     /// Holds `pixels` as the icon of a session, extracted for `path` at `size`
     /// pixels, as if the worker had brought it; without pixels the session is
-    /// recorded as having none and keeps its initial tile. Either way nothing
-    /// is asked of the worker for it.
+    /// recorded as having none and keeps its initial tile. From then on the
+    /// loader never asks the worker for anything.
     pub(crate) fn hold(
         &mut self,
         ctx: &egui::Context,
@@ -535,6 +554,7 @@ impl IconLoader {
         size: u32,
         pixels: Option<IconPixels>,
     ) {
+        self.held_only = true;
         self.resize(size);
         let Some(pixels) = pixels else {
             self.sessions.insert(session, Slot::Missing);
@@ -1252,6 +1272,31 @@ mod tests {
 
         loader.accept(&ctx, loaded(&session, 30, "exe:player", true));
         assert_eq!(loader.textures.len(), 1);
+    }
+
+    #[test]
+    fn a_loader_holding_icons_never_asks_the_worker() {
+        let ctx = egui::Context::default();
+        let mut loader = IconLoader::new(Arc::new(Mutex::new(None)));
+        let held = SessionInstanceId::from("s-held");
+        loader.hold(&ctx, (10, held.clone()), "player.exe", 40, Some(pixels()));
+        assert!(loader.icon(10, &held, 2.0, 20.0).is_some());
+
+        // A session it holds nothing for keeps its tile, and nothing is
+        // queued for a real process that may own that pid.
+        let other = SessionInstanceId::from("s-other");
+        assert!(loader.icon(11, &other, 2.0, 20.0).is_none());
+        assert!(!loader.sessions.contains_key(&(11, other)));
+    }
+
+    #[test]
+    #[should_panic(expected = "icons are held at 40 pixels, but the panel asks for 20")]
+    fn a_loader_holding_icons_refuses_another_size() {
+        let ctx = egui::Context::default();
+        let mut loader = IconLoader::new(Arc::new(Mutex::new(None)));
+        let held = SessionInstanceId::from("s-held");
+        loader.hold(&ctx, (10, held.clone()), "player.exe", 40, Some(pixels()));
+        loader.icon(10, &held, 1.0, 20.0);
     }
 
     #[test]
