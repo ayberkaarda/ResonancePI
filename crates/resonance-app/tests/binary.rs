@@ -6,9 +6,75 @@
 //! and exit before any window, audio or backend work could begin. The call
 //! with no arguments is never made, because it starts the overlay.
 
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const EXE: &str = env!("CARGO_BIN_EXE_resonance-app");
+
+/// How long a help or error call may take. They print and exit at once; a
+/// call still running after this has started something it should not have
+/// (the overlay, say), and is killed rather than left to hang the run.
+const DEADLINE: Duration = Duration::from_secs(5);
+
+/// Runs the executable with `args`, standard output and error captured,
+/// and fails the test (after killing the child) if it has not exited within
+/// [`DEADLINE`].
+fn run(args: &[&str]) -> Output {
+    let mut child = Command::new(EXE)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|err| panic!("start resonance-app {args:?}: {err}"));
+
+    // Read both pipes on their own threads, so a full pipe never stalls the
+    // child while it is being waited for.
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for resonance-app") {
+            break status;
+        }
+        if started.elapsed() > DEADLINE {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "resonance-app {args:?} was still running after {DEADLINE:?} and was killed; a help or error call must print and exit, never start the app"
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    Output {
+        status,
+        stdout: stdout.join().expect("read stdout"),
+        stderr: stderr.join().expect("read stderr"),
+    }
+}
 
 /// `IMAGE_SUBSYSTEM_WINDOWS_GUI`.
 const SUBSYSTEM_WINDOWS_GUI: u16 = 2;
@@ -38,10 +104,7 @@ fn the_executable_is_a_gui_subsystem_program() {
 
 #[test]
 fn help_reaches_a_redirected_stdout() {
-    let output = Command::new(EXE)
-        .arg("--help")
-        .output()
-        .expect("run --help");
+    let output = run(&["--help"]);
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("USAGE:"), "{stdout}");
@@ -50,10 +113,7 @@ fn help_reaches_a_redirected_stdout() {
 
 #[test]
 fn an_unknown_argument_reaches_a_redirected_stderr() {
-    let output = Command::new(EXE)
-        .arg("--bogus")
-        .output()
-        .expect("run --bogus");
+    let output = run(&["--bogus"]);
     assert!(!output.status.success(), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("unknown argument `--bogus`"), "{stderr}");
@@ -64,10 +124,7 @@ fn an_unknown_argument_reaches_a_redirected_stderr() {
 fn help_after_a_mode_prints_the_usage_and_starts_nothing() {
     // No arguments now start the overlay, so that call is never made here:
     // tests start no UI. `--help` after a mode wins over it instead.
-    let output = Command::new(EXE)
-        .args(["--overlay", "--help"])
-        .output()
-        .expect("run --overlay --help");
+    let output = run(&["--overlay", "--help"]);
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
