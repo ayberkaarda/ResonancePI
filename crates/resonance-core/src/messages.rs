@@ -325,6 +325,34 @@ impl AccentId {
     }
 }
 
+/// The language the interface is shown in.
+///
+/// `System` follows the Windows display language, falling back to English
+/// when that is not one the interface is translated into. The others pin
+/// one language regardless of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Language {
+    #[default]
+    System,
+    English,
+    Turkish,
+    German,
+    French,
+    Spanish,
+}
+
+impl Language {
+    /// Every choice, in the order a picker lists them.
+    pub const ALL: [Language; 6] = [
+        Language::System,
+        Language::English,
+        Language::Turkish,
+        Language::German,
+        Language::French,
+        Language::Spanish,
+    ];
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RoleSet {
     pub console: bool,
@@ -607,6 +635,7 @@ pub enum UiCommand {
     SetTheme(ThemeId),
     /// `None` returns to the theme's own accent.
     SetAccent(Option<AccentId>),
+    SetLanguage(Language),
     SetWidgetVisible(bool),
     SetWidgetPosition(f32, f32),
     /// One flow's device priority rule: whether it is on, and the devices
@@ -725,6 +754,7 @@ pub struct ImportedSettings {
     pub theme_mode: ThemeMode,
     pub theme_id: ThemeId,
     pub accent_override: Option<AccentId>,
+    pub language: Language,
 }
 
 /// What an import did.
