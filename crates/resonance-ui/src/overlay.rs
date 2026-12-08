@@ -11040,7 +11040,7 @@ mod tests {
                 SessionView {
                     volume: 0.65,
                     pid: 3388,
-                    ..session("s3", "firefox.exe", "hp")
+                    ..session("s3", "chrome.exe", "hp")
                 },
             ],
         );
@@ -11052,11 +11052,11 @@ mod tests {
             locked,
             seen_at: seen,
         };
-        // Spotify's level is locked; Zoom is saved and not playing.
+        // Spotify's level is locked; Edge is saved and not playing.
         snap.saved = Arc::from(vec![
             saved("spotify.exe", 0.42, true, Some(now)),
             saved("discord.exe", 0.8, false, Some(now)),
-            saved("zoom.exe", 0.55, false, Some(now - 2 * DAY)),
+            saved("msedge.exe", 0.55, false, Some(now - 2 * DAY)),
         ]);
         snap.routing_available = true;
 
@@ -11082,7 +11082,7 @@ mod tests {
             SessionView {
                 volume: 0.72,
                 pid: 3388,
-                ..session("i2", "firefox.exe", "mic")
+                ..session("i2", "chrome.exe", "mic")
             },
         ]);
         snap.live_sessions = sessions.into();
