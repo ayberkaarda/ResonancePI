@@ -41,6 +41,14 @@ impl std::error::Error for RepoError {}
 pub trait ProfileRepository: Send {
     fn load(&self) -> Result<ProfileStore, RepoError>;
     fn save(&self, store: &ProfileStore) -> Result<(), RepoError>;
+
+    /// Whether the document the last `load` read is laid out differently
+    /// from what `save` would write for the same store, so it should be
+    /// written again at once rather than on the next change. A repository
+    /// without a layout of its own never needs that.
+    fn needs_rewrite(&self) -> bool {
+        false
+    }
 }
 
 /// In-memory [`ProfileRepository`] for tests — no file I/O.

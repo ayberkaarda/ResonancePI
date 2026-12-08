@@ -257,12 +257,19 @@ impl StateManager {
     /// `ProfileStore::default()` and the error is retained (see
     /// [`StateManager::load_error`]). Falling back to `.bak` is the
     /// repository's responsibility, not this type's.
+    ///
+    /// A document laid out differently from what this build writes is
+    /// written back at once, as a migration is (see
+    /// [`ProfileRepository::needs_rewrite`]).
     pub fn new(repository: &dyn ProfileRepository) -> Self {
         let (store, load_error) = match repository.load() {
             Ok(store) => (store, None),
             Err(err) => (ProfileStore::default(), Some(err)),
         };
         let mut manager = Self::from_store(store);
+        if load_error.is_none() && repository.needs_rewrite() {
+            manager.mark_dirty();
+        }
         manager.load_error = load_error;
         manager
     }
