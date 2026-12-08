@@ -128,21 +128,26 @@ aktarılan ayarlarla birlikte taşınır.
 
 Resonance, yeni bir sürüm çıktığında size haber verebilir. Ayarlar ›
 Güncellemeler › **Güncellemeleri denetle** açılana kadar kapalıdır; açıkken
-GitHub’a en fazla günde bir kez, açıldıktan kısa süre sonra sorar. **Şimdi
+GitHub’a yaklaşık günde bir kez sorar: açıldıktan kısa süre sonra ve açık
+kaldığı sürece her gün yeniden. **Şimdi
 denetle**, anahtar açık olsun ya da olmasın hemen sorar. Daha yeni bir sürüm
 varsa Ayarlar onu **Sürüm sayfasını aç** bağlantısıyla gösterir, ayarlar
 dişlisinde küçük bir nokta belirir ve bir bildirim bunu bir kez duyurur.
 Hiçbir şey kendiliğinden indirilmez veya kurulmaz: güncellemeyi sürüm
 sayfasından ya da winget ile kendiniz yaparsınız.
 
-Tam olarak gönderilen: tek bir HTTPS isteği,
+GitHub’a tam olarak gönderilen: tek bir HTTPS isteği,
 `GET https://api.github.com/repos/ayberkaarda/ResonancePI/releases/latest`;
 başlıkları `User-Agent: Resonance/<sürüm>`,
 `Accept: application/vnd.github+json` ve `X-GitHub-Api-Version: 2022-11-28`.
 Çerez, kimlik bilgisi, tanımlayıcı, ayar, cihaz adı ya da uygulama adı
-gönderilmez. GitHub, her bağlantıda olduğu gibi isteğin geldiği adresi
-görür. İstek Windows’un kendi HTTP altyapısını (WinHTTP) ve sistemin proxy
-ayarlarını kullanır, birkaç saniye içinde yanıt gelmezse vazgeçer.
+gönderilmez; yönlendirmeler izlenmez. GitHub, her bağlantıda olduğu gibi
+isteğin geldiği adresi görür. İstek Windows’un kendi HTTP altyapısını
+(WinHTTP) ve sistemin proxy ayarlarını kullanır, birkaç saniye içinde yanıt
+gelmezse vazgeçer. “Ayarları otomatik olarak algıla” açıksa (Windows’un
+varsayılanı), Windows önce ağınızda bir proxy arayabilir (WPAD) ve onun
+yapılandırma dosyasını yükleyebilir; proxy kullanılıyorsa istek onun
+üzerinden geçer ve proxy, isteğin `api.github.com` için olduğunu görür.
 
 Arayüz olmadan arka ucu incelemek için iki ek komut satırı modu daha
 vardır — `resonance-app --run` ve `resonance-app --dump-events` — ayrıntılar

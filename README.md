@@ -119,21 +119,26 @@ travels with the settings in an export.
 ## Updates
 
 Resonance can tell you when a newer release is out. It is off until you
-turn on Settings › Updates › **Check for updates**; then it asks GitHub at
-most once a day, a little after it starts. **Check now** asks right away,
+turn on Settings › Updates › **Check for updates**; then it asks GitHub
+about once a day: a little after it starts, and again each day while it
+keeps running. **Check now** asks right away,
 whether the switch is on or not. When a newer release exists, Settings
 names it with an **Open release page** link, the settings gear gets a small
 dot, and a toast announces it once. Nothing is ever downloaded or
 installed: you update by hand, from the release page or with winget.
 
-What is sent, exactly: one HTTPS request,
+What GitHub is sent, exactly: one HTTPS request,
 `GET https://api.github.com/repos/ayberkaarda/ResonancePI/releases/latest`,
 with the headers `User-Agent: Resonance/<version>`,
 `Accept: application/vnd.github+json` and `X-GitHub-Api-Version: 2022-11-28`.
 No cookies, credentials, identifiers, settings, device names or
-application names. GitHub sees the address the request comes from, as with
-any connection to it. The request uses Windows' own HTTP stack (WinHTTP)
-and your system proxy settings, and gives up after a few seconds.
+application names, and redirects are not followed. GitHub sees the address
+the request comes from, as with any connection to it. The request uses
+Windows' own HTTP stack (WinHTTP) and your system proxy settings, and gives
+up after a few seconds. With "Automatically detect settings" on (the Windows
+default), Windows may first look for a proxy on your network (WPAD) and
+load its configuration file; if a proxy is used, the request goes through
+it, and the proxy sees that it is for `api.github.com`.
 
 Two additional command-line modes exist for diagnosing the backend without
 any UI — `resonance-app --run` and `resonance-app --dump-events` — see
