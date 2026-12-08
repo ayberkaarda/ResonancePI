@@ -338,10 +338,28 @@ pub struct Settings {
         deserialize_with = "lenient::language"
     )]
     pub language: Language,
+    /// Set on settings read from an import whose settings name no language
+    /// it can read, as every export from before the setting: importing them
+    /// keeps the language in use rather than falling back to the system's.
+    /// Never stored, and no part of what the settings are: two settings
+    /// that differ only here are equal.
+    #[serde(skip)]
+    pub language_missing: ReadingNote,
     /// The device priority rules, one per flow (default: both off and
     /// empty). Read one device at a time, like the device shortcuts.
     #[serde(default, deserialize_with = "lenient::device_priority")]
     pub device_priority: DevicePriority,
+}
+
+/// Something noted about how a value was read, not part of the value: it
+/// compares equal to every other note.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadingNote(pub bool);
+
+impl PartialEq for ReadingNote {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// A device in a priority list: its id, and the name it last had, so a
@@ -448,6 +466,7 @@ impl Default for Settings {
             theme_id: ThemeId::Violet,
             accent_override: None,
             language: Language::System,
+            language_missing: ReadingNote(false),
             device_priority: DevicePriority::default(),
         }
     }
@@ -804,7 +823,7 @@ mod accent_override {
 /// A code this build does not recognise — a language added by a later build —
 /// falls back to following the system; a value of the wrong type is caught by
 /// [`lenient`].
-mod language {
+pub(crate) mod language {
     use resonance_core::messages::Language;
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -824,6 +843,13 @@ mod language {
         S: Serializer,
     {
         serializer.serialize_str(code(*language))
+    }
+
+    /// The language a stored code names, if this build knows it.
+    pub(crate) fn from_code(value: &str) -> Option<Language> {
+        Language::ALL
+            .into_iter()
+            .find(|language| code(*language) == value)
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Language, D::Error>
