@@ -2277,6 +2277,7 @@ dependencies = [
  "egui",
  "raw-window-handle",
  "resonance-core",
+ "serde_json",
  "tracing",
  "tray-icon",
  "windows",

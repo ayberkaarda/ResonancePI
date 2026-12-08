@@ -300,6 +300,9 @@ fn overlay_mode() -> ExitCode {
             theme_id: handles.initial_theme_id,
             accent_override: handles.initial_accent_override,
             language: handles.initial_language,
+            check_for_updates: handles.initial_check_for_updates,
+            last_update_check: handles.initial_last_update_check,
+            known_update: handles.initial_known_update.clone(),
             protected_files: handles.store_files.clone(),
         },
     );
