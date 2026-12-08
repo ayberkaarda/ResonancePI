@@ -34,7 +34,7 @@ use crate::repository::{ProfileRepository, RepoError};
 use crate::rules::{LoopGuard, Reapply, RuleNotice, LOCK_COOLDOWN, LOCK_TOLERANCE};
 use crate::store::{
     EndpointProfile, PriorityEntry, PriorityList, ProfileStore, SessionEntry, Settings,
-    SCHEMA_VERSION, SEEN_SCHEMA_VERSION,
+    MAX_VERSION_TEXT, SCHEMA_VERSION, SEEN_SCHEMA_VERSION,
 };
 use crossbeam_channel::Sender;
 use resonance_core::messages::{
@@ -1248,6 +1248,26 @@ impl StateManager {
             UiCommand::SetLanguage(language) => {
                 self.store.settings.language = language;
                 self.mark_dirty();
+                Vec::new()
+            }
+            // The update check is a persisted preference too, and so is what
+            // it last did; the request itself is made by the UI, on a thread
+            // of its own.
+            UiCommand::SetCheckForUpdates(enabled) => {
+                self.store.settings.check_for_updates = enabled;
+                self.mark_dirty();
+                Vec::new()
+            }
+            UiCommand::UpdateChecked(at) => {
+                self.store.settings.last_update_check = Some(at);
+                self.mark_dirty();
+                Vec::new()
+            }
+            UiCommand::UpdateFound(version) => {
+                if !version.trim().is_empty() && version.len() <= MAX_VERSION_TEXT {
+                    self.store.settings.known_update = Some(version);
+                    self.mark_dirty();
+                }
                 Vec::new()
             }
             // Whether the corner widget is on screen is likewise a persisted
@@ -2872,6 +2892,7 @@ fn imported_settings(settings: &Settings) -> ImportedSettings {
         theme_id: settings.theme_id,
         accent_override: settings.accent_override,
         language: settings.language,
+        check_for_updates: settings.check_for_updates,
     }
 }
 
@@ -3784,6 +3805,34 @@ mod tests {
         assert!(out.is_empty());
         assert_eq!(m.settings().language, Language::Turkish);
         assert!(m.is_dirty());
+    }
+
+    #[test]
+    fn ui_update_check_commands_update_settings_and_dirty_the_store() {
+        let mut m = manager();
+        assert!(!m.settings().check_for_updates);
+
+        assert!(m
+            .handle_ui_command(UiCommand::SetCheckForUpdates(true))
+            .is_empty());
+        assert!(m.settings().check_for_updates);
+        assert!(m.is_dirty());
+
+        assert!(m
+            .handle_ui_command(UiCommand::UpdateChecked(1_765_000_000))
+            .is_empty());
+        assert_eq!(m.settings().last_update_check, Some(1_765_000_000));
+
+        assert!(m
+            .handle_ui_command(UiCommand::UpdateFound("0.2.0".to_owned()))
+            .is_empty());
+        assert_eq!(m.settings().known_update.as_deref(), Some("0.2.0"));
+
+        // Text no tag could be is not kept.
+        for text in [String::new(), " ".to_owned(), "9".repeat(65)] {
+            m.handle_ui_command(UiCommand::UpdateFound(text));
+            assert_eq!(m.settings().known_update.as_deref(), Some("0.2.0"));
+        }
     }
 
     #[test]

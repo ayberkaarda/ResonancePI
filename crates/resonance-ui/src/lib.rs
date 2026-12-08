@@ -766,6 +766,7 @@ mod tests {
             theme_id: ThemeId::Forest,
             accent_override: Some(AccentId::Gold),
             language: Language::Turkish,
+            check_for_updates: true,
         };
         let mut snapshot = test_support::empty_snapshot();
         let mut tracker = ImportedTracker { seen: 0 };
