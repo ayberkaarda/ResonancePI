@@ -58,9 +58,8 @@ ENVIRONMENT:
     RESONANCE_LOG    Log filter (default: info). Example: RESONANCE_LOG=trace
 ";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    None,
     DumpEvents,
     Run,
     Overlay,
@@ -81,30 +80,66 @@ impl Mode {
     fn starts_backend(self) -> bool {
         match self {
             Mode::Run | Mode::Overlay => true,
-            Mode::DumpEvents | Mode::None => false,
+            Mode::DumpEvents => false,
         }
     }
 }
 
-fn main() -> ExitCode {
-    let mut mode = Mode::None;
+/// What the command line asks for, decided before anything is started.
+#[derive(Debug, PartialEq, Eq)]
+enum Invocation {
+    /// `-h` or `--help`: print the usage text and exit successfully.
+    Help,
+    /// An argument that is not recognised: report it with the usage text and
+    /// fail.
+    UnknownArgument(String),
+    /// No mode was given: report it with the usage text and fail.
+    NoMode,
+    /// Start the given mode.
+    Start(Mode),
+}
 
-    for arg in std::env::args().skip(1) {
+/// Reads the arguments (without the program name). `--help` wins as soon as
+/// it is seen and an unknown argument fails as soon as it is seen, whichever
+/// comes first; of several modes the last one given is started.
+fn parse_args(args: impl IntoIterator<Item = String>) -> Invocation {
+    let mut mode = None;
+    for arg in args {
         match arg.as_str() {
-            "--dump-events" => mode = Mode::DumpEvents,
-            "--run" => mode = Mode::Run,
-            "--overlay" => mode = Mode::Overlay,
-            "-h" | "--help" => {
-                print!("{USAGE}");
-                return ExitCode::SUCCESS;
-            }
-            other => {
-                eprintln!("error: unknown argument `{other}`\n");
-                eprint!("{USAGE}");
-                return ExitCode::FAILURE;
-            }
+            "--dump-events" => mode = Some(Mode::DumpEvents),
+            "--run" => mode = Some(Mode::Run),
+            "--overlay" => mode = Some(Mode::Overlay),
+            "-h" | "--help" => return Invocation::Help,
+            _ => return Invocation::UnknownArgument(arg),
         }
     }
+    mode.map_or(Invocation::NoMode, Invocation::Start)
+}
+
+fn main() -> ExitCode {
+    let mode = match parse_args(std::env::args().skip(1)) {
+        Invocation::Start(mode) => mode,
+        Invocation::Help => {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Invocation::UnknownArgument(arg) => {
+            eprintln!(
+                "error: unknown argument `{arg}`
+"
+            );
+            eprint!("{USAGE}");
+            return ExitCode::FAILURE;
+        }
+        Invocation::NoMode => {
+            eprintln!(
+                "error: no mode selected
+"
+            );
+            eprint!("{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     init_logging();
 
@@ -135,11 +170,6 @@ fn main() -> ExitCode {
         Mode::DumpEvents => dump_events_mode(),
         Mode::Run => run_mode(),
         Mode::Overlay => overlay_mode(),
-        Mode::None => {
-            eprintln!("error: no mode selected\n");
-            eprint!("{USAGE}");
-            ExitCode::FAILURE
-        }
     }
 }
 
@@ -731,6 +761,68 @@ mod tests {
             state: EndpointState::Active,
             flow: Some(flow),
         }
+    }
+
+    fn parse(args: &[&str]) -> Invocation {
+        parse_args(args.iter().map(|arg| arg.to_string()))
+    }
+
+    #[test]
+    fn each_mode_flag_starts_its_mode() {
+        assert_eq!(parse(&["--overlay"]), Invocation::Start(Mode::Overlay));
+        assert_eq!(parse(&["--run"]), Invocation::Start(Mode::Run));
+        assert_eq!(
+            parse(&["--dump-events"]),
+            Invocation::Start(Mode::DumpEvents)
+        );
+    }
+
+    #[test]
+    fn no_arguments_selects_no_mode() {
+        assert_eq!(parse(&[]), Invocation::NoMode);
+    }
+
+    #[test]
+    fn help_is_recognised_in_both_spellings_and_wins_over_a_mode() {
+        assert_eq!(parse(&["-h"]), Invocation::Help);
+        assert_eq!(parse(&["--help"]), Invocation::Help);
+        assert_eq!(parse(&["--overlay", "--help"]), Invocation::Help);
+        assert_eq!(parse(&["--help", "--bogus"]), Invocation::Help);
+    }
+
+    #[test]
+    fn an_unknown_argument_is_reported_by_name() {
+        assert_eq!(
+            parse(&["--bogus"]),
+            Invocation::UnknownArgument("--bogus".to_string())
+        );
+        assert_eq!(
+            parse(&["--overlay", "overlay"]),
+            Invocation::UnknownArgument("overlay".to_string())
+        );
+        assert_eq!(
+            parse(&["--bogus", "--help"]),
+            Invocation::UnknownArgument("--bogus".to_string())
+        );
+    }
+
+    #[test]
+    fn the_last_mode_given_is_started() {
+        assert_eq!(
+            parse(&["--run", "--overlay"]),
+            Invocation::Start(Mode::Overlay)
+        );
+        assert_eq!(
+            parse(&["--overlay", "--dump-events"]),
+            Invocation::Start(Mode::DumpEvents)
+        );
+    }
+
+    #[test]
+    fn only_the_backend_modes_are_single_instance() {
+        assert!(Mode::Run.starts_backend());
+        assert!(Mode::Overlay.starts_backend());
+        assert!(!Mode::DumpEvents.starts_backend());
     }
 
     /// The indices printed are the ones `switch` takes, which are the
