@@ -343,7 +343,13 @@ microphone level is the microphone's level.
   core thread), for playback and recording alike, so a recorder started and
   closed over and over leaves nothing behind. The reducer drops an expired
   session from the live view at once, as it does a disconnected one. `SessionInfo.state` carries
-  whether a session was playing when it was hooked.
+  whether a session was playing when it was hooked. A session's callbacks
+  are registered before its state and level are read, so a session that
+  expires in that instant is released at once and never announced, and one
+  that starts playing is announced playing. Its callbacks' events wait in
+  the session's `SessionEventGate` until the core thread has sent
+  `SessionCreated`, then follow in order, so the reducer never drops news
+  of a session it does not know yet.
 - **Reducer.** Recording devices are kept in the live view with their flow
   and published apart (`capture_endpoints`, `capture_default` for the
   multimedia role, `capture_role_defaults` for all three). Their sessions
