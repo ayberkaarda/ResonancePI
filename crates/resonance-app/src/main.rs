@@ -14,13 +14,21 @@
 //!   snapshot receiver to `resonance_ui::run`, which owns the tray icon,
 //!   the global keyboard shortcut, and the overlay window itself. This is
 //!   the real application; the other two modes exist for debugging.
+//!
+//! The binary is a GUI-subsystem program, so starting it from Explorer or
+//! the autostart entry opens no console window. Every invocation except
+//! `--overlay` attaches to the console of the terminal that started it
+//! before printing anything; see [`console`].
+
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod autostart;
 mod backend;
+mod console;
 mod panic_hook;
 mod single_instance;
 
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -99,6 +107,26 @@ enum Invocation {
     Start(Mode),
 }
 
+impl Invocation {
+    /// Whether this invocation attaches to the console of the process that
+    /// started it, so that what it prints is seen there.
+    ///
+    /// Everything but the overlay does: the help and error text, and the two
+    /// developer modes, exist to be read in a terminal. The overlay never
+    /// does. Attached, it would share the terminal's console, and closing
+    /// that terminal window would end the application with it; its log
+    /// output still reaches a redirect it is started with (`2> log.txt`).
+    fn attaches_console(&self) -> bool {
+        match self {
+            Invocation::Start(Mode::Overlay) => false,
+            Invocation::Start(Mode::DumpEvents | Mode::Run)
+            | Invocation::Help
+            | Invocation::UnknownArgument(_)
+            | Invocation::NoMode => true,
+        }
+    }
+}
+
 /// Reads the arguments (without the program name). `--help` wins as soon as
 /// it is seen and an unknown argument fails as soon as it is seen, whichever
 /// comes first; of several modes the last one given is started.
@@ -117,26 +145,32 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Invocation {
 }
 
 fn main() -> ExitCode {
-    let mode = match parse_args(std::env::args().skip(1)) {
+    let invocation = parse_args(std::env::args().skip(1));
+
+    // Without a console to attach to and without redirected output (a
+    // double-click, which passes no arguments), there is nobody to print the
+    // usage text or the developer modes' output to: exit quietly rather than
+    // run a console mode invisibly. See the `console` module for why this is
+    // not a message box.
+    if invocation.attaches_console() && !console::attach_to_parent() {
+        return ExitCode::FAILURE;
+    }
+
+    let mode = match invocation {
         Invocation::Start(mode) => mode,
         Invocation::Help => {
-            print!("{USAGE}");
+            write_ignoring_errors(io::stdout(), USAGE);
             return ExitCode::SUCCESS;
         }
         Invocation::UnknownArgument(arg) => {
-            eprintln!(
-                "error: unknown argument `{arg}`
-"
+            write_ignoring_errors(
+                io::stderr(),
+                &format!("error: unknown argument `{arg}`\n\n{USAGE}"),
             );
-            eprint!("{USAGE}");
             return ExitCode::FAILURE;
         }
         Invocation::NoMode => {
-            eprintln!(
-                "error: no mode selected
-"
-            );
-            eprint!("{USAGE}");
+            write_ignoring_errors(io::stderr(), &format!("error: no mode selected\n\n{USAGE}"));
             return ExitCode::FAILURE;
         }
     };
@@ -171,6 +205,16 @@ fn main() -> ExitCode {
         Mode::Run => run_mode(),
         Mode::Overlay => overlay_mode(),
     }
+}
+
+/// Writes `text` and ignores a failure, where `print!` would panic.
+///
+/// A GUI-subsystem program is not waited for by every shell: PowerShell 5.1
+/// can close the pipe of `> file` before the program has written to it.
+/// The usage text is not worth a panic over that.
+fn write_ignoring_errors(mut out: impl Write, text: &str) {
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
 }
 
 fn init_logging() {
@@ -816,6 +860,50 @@ mod tests {
             parse(&["--overlay", "--dump-events"]),
             Invocation::Start(Mode::DumpEvents)
         );
+    }
+
+    #[test]
+    fn every_invocation_but_the_overlay_attaches_to_the_parent_console() {
+        assert!(!Invocation::Start(Mode::Overlay).attaches_console());
+        assert!(Invocation::Start(Mode::Run).attaches_console());
+        assert!(Invocation::Start(Mode::DumpEvents).attaches_console());
+        assert!(Invocation::Help.attaches_console());
+        assert!(Invocation::NoMode.attaches_console());
+        assert!(Invocation::UnknownArgument("--bogus".to_string()).attaches_console());
+    }
+
+    /// The attribute that makes the binary a GUI-subsystem program, so that
+    /// starting it from Explorer or the autostart entry opens no console.
+    const SUBSYSTEM_ATTRIBUTE: &str = r#"#![cfg_attr(not(test), windows_subsystem = "windows")]"#;
+
+    /// Whether `source` declares the subsystem among its leading inner
+    /// attributes, read the same whether its lines end in LF or CRLF (a
+    /// checkout with `core.autocrlf` gives the latter).
+    fn declares_windows_subsystem(source: &str) -> bool {
+        source
+            .split('\n')
+            .map(|line| line.trim_end_matches('\r'))
+            .take_while(|line| !line.starts_with("mod ") && !line.starts_with("use "))
+            .any(|line| line == SUBSYSTEM_ATTRIBUTE)
+    }
+
+    #[test]
+    fn the_binary_declares_the_windows_subsystem() {
+        assert!(declares_windows_subsystem(include_str!("main.rs")));
+    }
+
+    #[test]
+    fn the_subsystem_check_reads_lf_and_crlf_sources_alike() {
+        let lf = format!("//! Docs.\n\n{SUBSYSTEM_ATTRIBUTE}\n\nmod backend;\n");
+        let crlf = lf.replace('\n', "\r\n");
+        assert!(declares_windows_subsystem(&lf));
+        assert!(declares_windows_subsystem(&crlf));
+
+        let commented = lf.replace(SUBSYSTEM_ATTRIBUTE, &format!("// {SUBSYSTEM_ATTRIBUTE}"));
+        assert!(!declares_windows_subsystem(&commented));
+        let after_items = format!("mod backend;\n{SUBSYSTEM_ATTRIBUTE}\n");
+        assert!(!declares_windows_subsystem(&after_items));
+        assert!(!declares_windows_subsystem("mod backend;\r\n"));
     }
 
     #[test]

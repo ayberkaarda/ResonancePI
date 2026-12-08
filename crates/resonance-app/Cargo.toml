@@ -17,7 +17,9 @@ crossbeam-channel = "0.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# Used for the single-instance mutex and the autostart registry entry. No
+# Used for the single-instance mutex, the autostart registry entry, and
+# attaching the developer modes to the parent console (`Win32_System_Console`,
+# with `Win32_Storage_FileSystem` for opening `CONOUT$`/`CONIN$`). No
 # audio or COM interface is touched here; those live entirely in the audio
 # core crate.
 windows = { version = "=0.62.2", features = [
@@ -26,6 +28,8 @@ windows = { version = "=0.62.2", features = [
     # entirely without this feature, even though a null attribute pointer is
     # passed: the declaration itself is gated on it.
     "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_Threading",
     "Win32_System_Registry",
 ] }
