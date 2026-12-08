@@ -180,19 +180,19 @@ The tray menu is a native Windows menu and is not part of this offscreen renderi
 
 ## Install
 
-**From a release.** Each tagged release on the [Releases](https://github.com/ayberkaarda/ResonancePI/releases) page carries `resonance-<version>-x86_64-windows.zip` and its `.sha256` file. The ZIP holds `resonance-app.exe`, `LICENSE-MIT`, `LICENSE-APACHE` and `README.md`. There is no installer: unzip it anywhere and start the executable with `--overlay` as shown under [Usage](#usage); a double-click alone gives it no mode, and it exits without showing anything. To check the download in PowerShell, compare `(Get-FileHash resonance-<version>-x86_64-windows.zip).Hash` with the first word of the `.sha256` file.
+**From a release.** Each tagged release on the [Releases](https://github.com/ayberkaarda/ResonancePI/releases) page carries `resonance-<version>-x86_64-windows.zip` and its `.sha256` file. The ZIP holds `resonance-app.exe`, `LICENSE-MIT`, `LICENSE-APACHE` and `README.md`. There is no installer: unzip it anywhere and double-click `resonance-app.exe` to start Resonance (see [Usage](#usage)). To check the download in PowerShell, compare `(Get-FileHash resonance-<version>-x86_64-windows.zip).Hash` with the first word of the `.sha256` file.
 
 Release builds include default-device switching and per-app output (the `switching` and `app-routing` features), as described in [docs/RELEASING.md](docs/RELEASING.md).
 
-**WinGet.** Manifest templates for the package `AyberkArda.Resonance` are in [packaging/winget](packaging/winget). Once a release has been submitted to and accepted by the WinGet community repository, `winget install AyberkArda.Resonance` installs it and adds the command alias `resonance`, which starts the application as `resonance --overlay`.
+**WinGet.** Manifest templates for the package `AyberkArda.Resonance` are in [packaging/winget](packaging/winget). Once a release has been submitted to and accepted by the WinGet community repository, `winget install AyberkArda.Resonance` installs it and adds the command alias `resonance`, which starts the application.
 
 ## Usage
 
 ```powershell
-resonance-app.exe --overlay
+resonance-app.exe
 ```
 
-`--overlay` starts the application: the audio backend, the tray icon, the shortcuts and the corner widget. The panel opens with `Ctrl+Alt+V`, a click on the corner widget, or "Open Resonance" in the tray menu, and closes again with Escape or its close button.
+Double-click `resonance-app.exe`, or run it with no arguments, to start the application: the audio backend, the tray icon, the shortcuts and the corner widget. `resonance-app.exe --overlay` does the same, and is what "Start with Windows" runs. Starting it again while it runs does nothing: the second copy exits quietly. The panel opens with `Ctrl+Alt+V`, a click on the corner widget, or "Open Resonance" in the tray menu, and closes again with Escape or its close button.
 
 - Pick a device tab, then move an app's slider or mute it; that level is now saved for that device. The dot after an app's name marks a saved level, the padlock a locked one, and the line at the bottom counts what is saved on the device.
 - The rules button beside mute opens the app's card: "Lock volume" and "Play on".
@@ -202,7 +202,7 @@ resonance-app.exe --overlay
 
 Saved levels and settings are kept in `%APPDATA%\Resonance\profiles.json`. Two more modes exist for checking the backend without any interface: `--dump-events` starts the audio core alone and prints device and session events, and `--run` runs the full backend without the interface. `resonance-app --help` describes them, and `RESONANCE_LOG` sets the log filter (default `info`).
 
-`resonance-app.exe` is a Windows GUI program and always needs a mode on its command line. With `--overlay` (as "Start with Windows" runs it) it opens no console window, and if it cannot start, a message box says why. Without a mode, for example after a double-click in Explorer, it shows nothing and exits at once with a failure code; to start it from Explorer, use a shortcut whose target ends in `--overlay`. `--help`, `--run` and `--dump-events` print to the terminal that starts them. cmd and PowerShell do not wait for a GUI program, so start the interactive mode with `start /wait resonance-app --run` (cmd) or `Start-Process -NoNewWindow -Wait resonance-app -ArgumentList --run` (PowerShell). The log goes to standard error, so `resonance-app --overlay 2> resonance.log` keeps it in a file. Windows PowerShell 5.1's `>` does not wait for a GUI program, so there pipe standard error along with the output: `resonance-app --overlay 2>&1 | ForEach-Object { "$_" } | Out-File resonance.log` (the `ForEach-Object` keeps each log line as plain text).
+`resonance-app.exe` is a Windows GUI program. Started with no arguments or with `--overlay` it opens no console window, and if it cannot start, a message box says why. `--help`, `--run` and `--dump-events` print to the terminal that starts them. cmd and PowerShell do not wait for a GUI program, so start the interactive mode with `start /wait resonance-app --run` (cmd) or `Start-Process -NoNewWindow -Wait resonance-app -ArgumentList --run` (PowerShell). The log goes to standard error, so `resonance-app --overlay 2> resonance.log` keeps it in a file. Windows PowerShell 5.1's `>` does not wait for a GUI program, so there pipe standard error along with the output: `resonance-app --overlay 2>&1 | ForEach-Object { "$_" } | Out-File resonance.log` (the `ForEach-Object` keeps each log line as plain text).
 
 ## Tech stack
 

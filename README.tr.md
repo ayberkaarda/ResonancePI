@@ -180,19 +180,19 @@ Tepsi menüsü Windows’un kendi menüsüdür ve bu ekran dışı çizimin par�
 
 ## Kurulum
 
-**Bir sürümden.** [Releases](https://github.com/ayberkaarda/ResonancePI/releases) sayfasındaki her etiketli sürüm `resonance-<sürüm>-x86_64-windows.zip` dosyasını ve onun `.sha256` dosyasını taşır. ZIP’in içinde `resonance-app.exe`, `LICENSE-MIT`, `LICENSE-APACHE` ve `README.md` vardır. Kurulum programı yok: ZIP’i istediğiniz yere açın ve programı [Kullanım](#kullanım) bölümündeki gibi `--overlay` ile başlatın; yalnızca çift tıklamak ona bir mod vermez ve program hiçbir şey göstermeden kapanır. İndirdiğiniz dosyayı PowerShell’de denetlemek için `(Get-FileHash resonance-<sürüm>-x86_64-windows.zip).Hash` çıktısını `.sha256` dosyasının ilk sözcüğüyle karşılaştırın.
+**Bir sürümden.** [Releases](https://github.com/ayberkaarda/ResonancePI/releases) sayfasındaki her etiketli sürüm `resonance-<sürüm>-x86_64-windows.zip` dosyasını ve onun `.sha256` dosyasını taşır. ZIP’in içinde `resonance-app.exe`, `LICENSE-MIT`, `LICENSE-APACHE` ve `README.md` vardır. Kurulum programı yok: ZIP’i istediğiniz yere açın ve Resonance’ı başlatmak için `resonance-app.exe` dosyasına çift tıklayın (bkz. [Kullanım](#kullanım)). İndirdiğiniz dosyayı PowerShell’de denetlemek için `(Get-FileHash resonance-<sürüm>-x86_64-windows.zip).Hash` çıktısını `.sha256` dosyasının ilk sözcüğüyle karşılaştırın.
 
 Sürüm derlemeleri varsayılan cihazı değiştirmeyi ve uygulama başına çıkışı (`switching` ve `app-routing` özellikleri) içerir; ayrıntılar [docs/RELEASING.md](docs/RELEASING.md) dosyasında.
 
-**WinGet.** `AyberkArda.Resonance` paketi için manifest şablonları [packaging/winget](packaging/winget) klasöründedir. Bir sürüm WinGet topluluk deposuna gönderilip kabul edildiğinde `winget install AyberkArda.Resonance` onu kurar ve `resonance` komut kısaltmasını ekler; uygulama bu kısaltmayla `resonance --overlay` olarak başlatılır.
+**WinGet.** `AyberkArda.Resonance` paketi için manifest şablonları [packaging/winget](packaging/winget) klasöründedir. Bir sürüm WinGet topluluk deposuna gönderilip kabul edildiğinde `winget install AyberkArda.Resonance` onu kurar ve `resonance` komut kısaltmasını ekler; bu kısaltma uygulamayı başlatır.
 
 ## Kullanım
 
 ```powershell
-resonance-app.exe --overlay
+resonance-app.exe
 ```
 
-`--overlay` uygulamayı başlatır: ses arka ucu, tepsi simgesi, kısayollar ve köşe simgesi. Panel `Ctrl+Alt+V` ile, köşe simgesine tıklayarak ya da tepsi menüsündeki “Resonance’ı aç” ile açılır; Escape ya da kapatma düğmesiyle kapanır.
+Uygulamayı başlatmak için `resonance-app.exe` dosyasına çift tıklayın ya da onu argümansız çalıştırın: ses arka ucu, tepsi simgesi, kısayollar ve köşe simgesi açılır. `resonance-app.exe --overlay` de aynı işi yapar; “Windows ile başlat” onu böyle çalıştırır. Resonance çalışırken onu yeniden başlatmak bir şey değiştirmez: ikinci kopya sessizce kapanır. Panel `Ctrl+Alt+V` ile, köşe simgesine tıklayarak ya da tepsi menüsündeki “Resonance’ı aç” ile açılır; Escape ya da kapatma düğmesiyle kapanır.
 
 - Bir cihaz sekmesi seçin, sonra bir uygulamanın kaydırıcısını oynatın ya da sesini kapatın; o ses düzeyi artık o cihaz için kayıtlıdır. Uygulama adının ardındaki nokta kayıtlı bir ses düzeyini, asma kilit kilitli olanı gösterir; alttaki satır cihazda kaç ses düzeyinin kayıtlı olduğunu sayar.
 - Sesi kapat düğmesinin yanındaki kurallar düğmesi uygulamanın kartını açar: “Ses düzeyini kilitle” ve “Çıkış”.
@@ -202,7 +202,7 @@ resonance-app.exe --overlay
 
 Kayıtlı ses düzeyleri ve ayarlar `%APPDATA%\Resonance\profiles.json` dosyasında tutulur. Arka ucu arayüz olmadan denetlemek için iki mod daha vardır: `--dump-events` yalnızca ses çekirdeğini başlatıp cihaz ve oturum olaylarını yazdırır, `--run` ise tüm arka ucu arayüz olmadan çalıştırır. `resonance-app --help` bunları açıklar; `RESONANCE_LOG` günlük süzgecini ayarlar (varsayılan `info`).
 
-`resonance-app.exe` bir Windows GUI programıdır ve komut satırında her zaman bir mod ister. `--overlay` ile (“Windows ile başlat” onu böyle çalıştırır) konsol penceresi açmaz; başlatılamazsa nedenini bir ileti kutusu söyler. Mod verilmezse, örneğin Gezgin’de çift tıklandığında, hiçbir şey göstermeden bir hata koduyla hemen kapanır; Gezgin’den başlatmak için hedefi `--overlay` ile biten bir kısayol kullanın. `--help`, `--run` ve `--dump-events` çıktılarını kendilerini başlatan terminale yazar. cmd ve PowerShell bir GUI programını beklemez; bu yüzden etkileşimli modu `start /wait resonance-app --run` (cmd) ya da `Start-Process -NoNewWindow -Wait resonance-app -ArgumentList --run` (PowerShell) ile başlatın. Günlük standart hataya yazılır; `resonance-app --overlay 2> resonance.log` onu bir dosyada tutar. Windows PowerShell 5.1’in `>` yönlendirmesi GUI programını beklemez; orada standart hatayı çıktıyla birlikte yönlendirin: `resonance-app --overlay 2>&1 | ForEach-Object { "$_" } | Out-File resonance.log` (`ForEach-Object` her günlük satırını düz metin olarak tutar).
+`resonance-app.exe` bir Windows GUI programıdır. Argümansız ya da `--overlay` ile başlatıldığında konsol penceresi açmaz; başlatılamazsa nedenini bir ileti kutusu söyler. `--help`, `--run` ve `--dump-events` çıktılarını kendilerini başlatan terminale yazar. cmd ve PowerShell bir GUI programını beklemez; bu yüzden etkileşimli modu `start /wait resonance-app --run` (cmd) ya da `Start-Process -NoNewWindow -Wait resonance-app -ArgumentList --run` (PowerShell) ile başlatın. Günlük standart hataya yazılır; `resonance-app --overlay 2> resonance.log` onu bir dosyada tutar. Windows PowerShell 5.1’in `>` yönlendirmesi GUI programını beklemez; orada standart hatayı çıktıyla birlikte yönlendirin: `resonance-app --overlay 2>&1 | ForEach-Object { "$_" } | Out-File resonance.log` (`ForEach-Object` her günlük satırını düz metin olarak tutar).
 
 ## Teknoloji
 
