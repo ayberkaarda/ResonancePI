@@ -348,8 +348,12 @@ microphone level is the microphone's level.
   expires in that instant is released at once and never announced, and one
   that starts playing is announced playing. Its callbacks' events wait in
   the session's `SessionEventGate` until the core thread has sent
-  `SessionCreated`, then follow in order, so the reducer never drops news
-  of a session it does not know yet.
+  `SessionCreated`, so the reducer never drops news of a session it does
+  not know yet. They are then settled against a fresh reading rather than
+  replayed: a state that differs from the announcement follows as a state
+  change, a level as a reading (`SessionVolumeRead`, which a restore in
+  flight does not record), and only an expiry or a disconnect is passed on
+  as it came.
 - **Reducer.** Recording devices are kept in the live view with their flow
   and published apart (`capture_endpoints`, `capture_default` for the
   multimedia role, `capture_role_defaults` for all three). Their sessions
@@ -544,7 +548,9 @@ only thing that applies it, so the store keeps one owner.
   build writes (`ProfileRepository::needs_rewrite`): a schema 3 file from
   before recording devices had a key of their own keeps a microphone under
   `endpoints`, and a downgrade before the next change would read it as an
-  output. Keys only a later release writes do not count.
+  output. Keys only a later release writes do not count, inside list
+  entries either, and a document of a newer schema is never rewritten on
+  load, so a downgrade keeps the newer values until something changes.
 - **Resync and restore.** A switch queues a resync and then each restore.
   The resync's reading of a session describes it before the restore lands,
   so it is not recorded while that restore is in flight (`restoring`, set
