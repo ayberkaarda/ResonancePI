@@ -353,7 +353,10 @@ microphone level is the microphone's level.
   replayed: a state that differs from the announcement follows as a state
   change, a level as a reading (`SessionVolumeRead`, which a restore in
   flight does not record), and only an expiry or a disconnect is passed on
-  as it came.
+  as it came. The fresh reading is taken outside the gate's lock, which a
+  callback waits on, so no COM call ever runs while a callback is blocked;
+  a callback held after the reading started is sent only where it differs
+  from what the reducer has, a level again as a reading.
 - **Reducer.** Recording devices are kept in the live view with their flow
   and published apart (`capture_endpoints`, `capture_default` for the
   multimedia role, `capture_role_defaults` for all three). Their sessions
