@@ -19,7 +19,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Used for the single-instance mutex, the autostart registry entry, and
 # attaching the developer modes to the parent console (`Win32_System_Console`,
-# with `Win32_Storage_FileSystem` for opening `CONOUT$`/`CONIN$`). No
+# with `Win32_Storage_FileSystem` for opening `CONOUT$`/`CONIN$`), and the
+# overlay's fatal-error message box (`Win32_UI_WindowsAndMessaging`). No
 # audio or COM interface is touched here; those live entirely in the audio
 # core crate.
 windows = { version = "=0.62.2", features = [
@@ -32,4 +33,5 @@ windows = { version = "=0.62.2", features = [
     "Win32_System_Console",
     "Win32_System_Threading",
     "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
 ] }

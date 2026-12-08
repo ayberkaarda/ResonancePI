@@ -25,6 +25,7 @@
 mod autostart;
 mod backend;
 mod console;
+mod fatal;
 mod panic_hook;
 mod single_instance;
 
@@ -91,6 +92,16 @@ impl Mode {
             Mode::DumpEvents => false,
         }
     }
+
+    /// Whether a fatal error (a backend or UI failure, or a panic) is shown
+    /// in a message box. Only the overlay runs with no console, where an
+    /// error printed to stderr would be seen by nobody; see `fatal`.
+    fn reports_fatal_errors_in_a_message_box(self) -> bool {
+        match self {
+            Mode::Overlay => true,
+            Mode::DumpEvents | Mode::Run => false,
+        }
+    }
 }
 
 /// What the command line asks for, decided before anything is started.
@@ -114,8 +125,9 @@ impl Invocation {
     /// Everything but the overlay does: the help and error text, and the two
     /// developer modes, exist to be read in a terminal. The overlay never
     /// does. Attached, it would share the terminal's console, and closing
-    /// that terminal window would end the application with it; its log
-    /// output still reaches a redirect it is started with (`2> log.txt`).
+    /// that terminal window would end the application with it. Its log
+    /// output (written to stderr) still reaches a redirect it is started
+    /// with (`2> log.txt`), and a fatal error is shown in a message box.
     fn attaches_console(&self) -> bool {
         match self {
             Invocation::Start(Mode::Overlay) => false,
@@ -124,6 +136,44 @@ impl Invocation {
             | Invocation::UnknownArgument(_)
             | Invocation::NoMode => true,
         }
+    }
+
+    /// Whether this invocation reads commands from standard input and stops
+    /// when it ends. `--run` does: with no input it would shut the backend
+    /// down right after starting it. `--dump-events` keeps streaming events
+    /// when its input ends, so it does not need one.
+    fn needs_input(&self) -> bool {
+        matches!(self, Invocation::Start(Mode::Run))
+    }
+}
+
+/// What to do once the console has been looked for.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// Carry on.
+    Proceed,
+    /// Nothing printed could be seen: exit without a word.
+    ExitQuietly,
+    /// There is output but no input to read `--run`'s commands from.
+    NoInput,
+}
+
+/// Decides whether an invocation that attaches to the console can go ahead
+/// with the streams it ended up with.
+///
+/// Without output (no parent console and no redirect, as with a
+/// double-click) there is nobody to tell anything, so it exits quietly; see
+/// the `console` module for why this is not a message box. With output but
+/// no input — a parent without a console that redirected only the output,
+/// such as a scheduler or a script host — `--run` reports that it needs a
+/// console and exits, rather than allocating a console window of its own.
+fn console_verdict(invocation: &Invocation, streams: console::Streams) -> Verdict {
+    if !streams.output {
+        Verdict::ExitQuietly
+    } else if invocation.needs_input() && !streams.input {
+        Verdict::NoInput
+    } else {
+        Verdict::Proceed
     }
 }
 
@@ -147,13 +197,19 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Invocation {
 fn main() -> ExitCode {
     let invocation = parse_args(std::env::args().skip(1));
 
-    // Without a console to attach to and without redirected output (a
-    // double-click, which passes no arguments), there is nobody to print the
-    // usage text or the developer modes' output to: exit quietly rather than
-    // run a console mode invisibly. See the `console` module for why this is
-    // not a message box.
-    if invocation.attaches_console() && !console::attach_to_parent() {
-        return ExitCode::FAILURE;
+    if invocation.attaches_console() {
+        match console_verdict(&invocation, console::attach_to_parent()) {
+            Verdict::Proceed => {}
+            Verdict::ExitQuietly => return ExitCode::FAILURE,
+            Verdict::NoInput => {
+                write_ignoring_errors(
+                    io::stderr(),
+                    "error: --run reads its commands from a console; start it from a \
+                     terminal, or give it input (for example `echo quit | resonance-app --run`)\n",
+                );
+                return ExitCode::FAILURE;
+            }
+        }
     }
 
     let mode = match invocation {
@@ -180,7 +236,7 @@ fn main() -> ExitCode {
     // Installed before anything that can panic is started, so a panic during
     // backend startup is still logged. It can only flush once the backend
     // exists to be flushed; see the module docs.
-    panic_hook::install();
+    panic_hook::install(mode.reports_fatal_errors_in_a_message_box());
 
     // Held for the rest of `main` so the mutex name stays claimed for as long
     // as this process runs. `--help` and the argument-error paths have already
@@ -220,9 +276,12 @@ fn write_ignoring_errors(mut out: impl Write, text: &str) {
 fn init_logging() {
     let filter =
         EnvFilter::try_from_env("RESONANCE_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
+    // Logs go to stderr: stdout carries what the developer modes print for
+    // the reader, and `--overlay 2> log.txt` captures the log on its own.
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        .with_writer(io::stderr)
         .init();
 }
 
@@ -339,6 +398,7 @@ fn overlay_mode() -> ExitCode {
         Ok(handles) => handles,
         Err(err) => {
             eprintln!("error: backend failed to start: {err}");
+            fatal::report(format_args!("backend failed to start: {err}"));
             return ExitCode::FAILURE;
         }
     };
@@ -386,6 +446,7 @@ fn overlay_mode() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: overlay UI failed: {err}");
+            fatal::report(format_args!("overlay UI failed: {err}"));
             ExitCode::FAILURE
         }
     }
@@ -859,6 +920,63 @@ mod tests {
         assert_eq!(
             parse(&["--overlay", "--dump-events"]),
             Invocation::Start(Mode::DumpEvents)
+        );
+    }
+
+    #[test]
+    fn only_the_overlay_reports_fatal_errors_in_a_message_box() {
+        assert!(Mode::Overlay.reports_fatal_errors_in_a_message_box());
+        assert!(!Mode::Run.reports_fatal_errors_in_a_message_box());
+        assert!(!Mode::DumpEvents.reports_fatal_errors_in_a_message_box());
+    }
+
+    #[test]
+    fn only_run_reads_its_commands_from_standard_input() {
+        assert!(Invocation::Start(Mode::Run).needs_input());
+        assert!(!Invocation::Start(Mode::DumpEvents).needs_input());
+        assert!(!Invocation::Start(Mode::Overlay).needs_input());
+        assert!(!Invocation::Help.needs_input());
+        assert!(!Invocation::NoMode.needs_input());
+    }
+
+    #[test]
+    fn the_console_verdict_follows_the_streams_available() {
+        let streams = |output, input| console::Streams { output, input };
+        let run = Invocation::Start(Mode::Run);
+        let dump = Invocation::Start(Mode::DumpEvents);
+
+        assert_eq!(console_verdict(&run, streams(true, true)), Verdict::Proceed);
+        assert_eq!(
+            console_verdict(&run, streams(true, false)),
+            Verdict::NoInput
+        );
+        assert_eq!(
+            console_verdict(&run, streams(false, true)),
+            Verdict::ExitQuietly
+        );
+        assert_eq!(
+            console_verdict(&run, streams(false, false)),
+            Verdict::ExitQuietly
+        );
+
+        // `--dump-events` runs without commands: a missing input only ends
+        // its command reader.
+        assert_eq!(
+            console_verdict(&dump, streams(true, false)),
+            Verdict::Proceed
+        );
+        assert_eq!(
+            console_verdict(&dump, streams(false, false)),
+            Verdict::ExitQuietly
+        );
+
+        assert_eq!(
+            console_verdict(&Invocation::Help, streams(true, false)),
+            Verdict::Proceed
+        );
+        assert_eq!(
+            console_verdict(&Invocation::Help, streams(false, false)),
+            Verdict::ExitQuietly
         );
     }
 
