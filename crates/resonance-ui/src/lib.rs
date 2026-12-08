@@ -822,16 +822,28 @@ mod tests {
         }
     }
 
-    /// The interface's code, without its tests.
+    /// The interface's code, without its tests. A checkout may use either
+    /// line ending, so the markers are matched with LF and with CRLF.
     fn production_code(source: &str) -> &str {
-        [
-            "\n#[cfg(test)]\nmod tests {",
-            "\n#[cfg(test)]\npub(crate) mod ",
-        ]
-        .iter()
-        .filter_map(|marker| source.find(marker))
-        .min()
-        .map_or(source, |end| &source[..end])
+        ["mod tests {", "pub(crate) mod "]
+            .iter()
+            .flat_map(|module| {
+                [
+                    format!("\n#[cfg(test)]\n{module}"),
+                    format!("\r\n#[cfg(test)]\r\n{module}"),
+                ]
+            })
+            .filter_map(|marker| source.find(&marker))
+            .min()
+            .map_or(source, |end| &source[..end])
+    }
+
+    #[test]
+    fn production_code_ends_before_tests_with_either_line_ending() {
+        let lf = "fn real() {}\n#[cfg(test)]\nmod tests {\n    \"Test\"\n}\n";
+        let crlf = lf.replace('\n', "\r\n");
+        assert_eq!(production_code(lf), "fn real() {}");
+        assert_eq!(production_code(&crlf), "fn real() {}");
     }
 
     /// The string literals in `code`, outside comments.
