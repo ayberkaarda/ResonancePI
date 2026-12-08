@@ -43,10 +43,15 @@ const BAK_SUFFIX: &str = ".bak";
 /// redundant writes. `None` always forces the next write, so every path that
 /// leaves the main file untrustworthy (never written, or repaired from the
 /// backup) leaves the field unset on purpose.
+///
+/// `stale_layout` is set by a load that read a document this build would lay
+/// out differently (see [`layout_is_current`]), and reported through
+/// [`ProfileRepository::needs_rewrite`].
 #[derive(Debug)]
 pub struct JsonFileRepository {
     path: PathBuf,
     last_hash: Cell<Option<u64>>,
+    stale_layout: Cell<bool>,
 }
 
 impl JsonFileRepository {
@@ -56,6 +61,7 @@ impl JsonFileRepository {
         Self {
             path,
             last_hash: Cell::new(None),
+            stale_layout: Cell::new(false),
         }
     }
 
@@ -149,6 +155,7 @@ impl JsonFileRepository {
 
 impl ProfileRepository for JsonFileRepository {
     fn load(&self) -> Result<ProfileStore, RepoError> {
+        self.stale_layout.set(false);
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
             // No document yet (first run): a missing store is not an error.
@@ -161,11 +168,21 @@ impl ProfileRepository for JsonFileRepository {
 
         match serde_json::from_str::<ProfileStore>(&text) {
             Ok(store) => {
-                self.remember(&store);
+                if layout_is_current(&text, &store) {
+                    self.remember(&store);
+                } else {
+                    // The next save must write even an unchanged store.
+                    self.last_hash.set(None);
+                    self.stale_layout.set(true);
+                }
                 Ok(store)
             }
             Err(main_error) => self.load_from_backup(&main_error),
         }
+    }
+
+    fn needs_rewrite(&self) -> bool {
+        self.stale_layout.get()
     }
 
     fn save(&self, store: &ProfileStore) -> Result<(), RepoError> {
@@ -209,6 +226,40 @@ impl ProfileRepository for JsonFileRepository {
 
         self.last_hash.set(Some(hash));
         Ok(())
+    }
+}
+
+/// Whether the document `text`, which parsed as `store`, already holds
+/// everything a save of `store` would write, laid out the same way.
+///
+/// The comparison is of parsed JSON, so whitespace and key order never count.
+/// Keys the document has and this build does not write (a later release's)
+/// are left out of it as well: they are dropped on the next real change, as
+/// before. What does count is a key this build writes that the document
+/// lacks or holds differently: a schema 3 document from before recording
+/// devices had a key of their own keeps a microphone under `endpoints`, where
+/// the release before them would read it as an output.
+fn layout_is_current(text: &str, store: &ProfileStore) -> bool {
+    let written = serde_json::to_string(store)
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json));
+    match (serde_json::from_str::<serde_json::Value>(text), written) {
+        (Ok(stored), Ok(written)) => covers(&stored, &written),
+        _ => false,
+    }
+}
+
+/// Whether `stored` holds every key of `written`, recursively, with the same
+/// value. Anything but an object must be equal.
+fn covers(stored: &serde_json::Value, written: &serde_json::Value) -> bool {
+    match (stored, written) {
+        (serde_json::Value::Object(stored), serde_json::Value::Object(written)) => {
+            written.iter().all(|(key, value)| {
+                stored
+                    .get(key)
+                    .is_some_and(|existing| covers(existing, value))
+            })
+        }
+        _ => stored == written,
     }
 }
 
@@ -424,6 +475,77 @@ mod tests {
         let again = crate::manager::StateManager::new(&repo);
         assert!(!again.is_dirty());
         assert_eq!(again.store(), manager.store());
+    }
+
+    /// A schema 3 file written before recording devices got a key of their
+    /// own: a microphone sits under `endpoints`, tagged as one. The release
+    /// before recording devices would read it as an output, so the file is
+    /// written again in the current layout as soon as it is loaded, not on
+    /// the next change.
+    #[test]
+    fn a_microphone_under_the_playback_key_is_moved_at_once() {
+        let dir = TempDir::new("early-schema-3");
+        let early = r#"{
+            "schema_version": 3,
+            "endpoints": {
+                "speakers": {
+                    "friendly_name": "Speakers",
+                    "flow": "render",
+                    "last_seen": { "secs": 1726000000, "nanos": 0 },
+                    "sessions": {}
+                },
+                "mic": {
+                    "friendly_name": "Microphone",
+                    "flow": "capture",
+                    "last_seen": { "secs": 1726000000, "nanos": 0 },
+                    "sessions": {}
+                }
+            }
+        }"#;
+        fs::write(dir.store_path(), early).expect("write the early file");
+        let repo = JsonFileRepository::new(dir.store_path());
+
+        let mut manager = crate::manager::StateManager::new(&repo);
+        assert!(manager.load_error().is_none());
+        assert!(manager.is_dirty(), "the layout is brought forward at once");
+        let request = manager
+            .flush_persist_request()
+            .expect("the new layout is saved");
+        repo.save(&request.0).expect("save");
+
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.store_path()).unwrap()).unwrap();
+        let outputs = written["endpoints"].as_object().unwrap();
+        assert_eq!(outputs.keys().collect::<Vec<_>>(), ["speakers"]);
+        assert_eq!(written["capture_endpoints"]["mic"]["flow"], "capture");
+
+        // Read again, it is current.
+        let again = crate::manager::StateManager::new(&repo);
+        assert!(!again.is_dirty());
+        assert_eq!(again.store(), manager.store());
+    }
+
+    /// A file in the current layout is not written again just because it was
+    /// read, and neither is one that only adds keys this build does not know
+    /// (a later release's): those are left alone until something changes.
+    #[test]
+    fn a_current_file_is_not_rewritten_on_load() {
+        let dir = TempDir::new("current-layout");
+        let repo = JsonFileRepository::new(dir.store_path());
+        let mut store = sample_store(0.25);
+        store.schema_version = crate::store::SCHEMA_VERSION;
+        repo.save(&store).expect("save");
+
+        let fresh = JsonFileRepository::new(dir.store_path());
+        assert!(!crate::manager::StateManager::new(&fresh).is_dirty());
+
+        let mut later: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.store_path()).unwrap()).unwrap();
+        later["from_a_later_release"] = serde_json::json!({ "x": 1 });
+        later["settings"]["also_later"] = serde_json::json!(true);
+        fs::write(dir.store_path(), later.to_string()).expect("write");
+        let fresh = JsonFileRepository::new(dir.store_path());
+        assert!(!crate::manager::StateManager::new(&fresh).is_dirty());
     }
 
     /// The oldest files (schema 1) go through both steps at once: their

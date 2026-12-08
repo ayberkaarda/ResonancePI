@@ -533,7 +533,12 @@ only thing that applies it, so the store keeps one owner.
   each device's flow and the `capture_endpoints` key; a store of version 2
   or older only held playback devices, so each of its devices is marked as
   one. Either upgrade is written back at once at the current version, and
-  the repository's usual rotation leaves the old document in `.bak`.
+  the repository's usual rotation leaves the old document in `.bak`. So is
+  a document of the current version laid out differently from what this
+  build writes (`ProfileRepository::needs_rewrite`): a schema 3 file from
+  before recording devices had a key of their own keeps a microphone under
+  `endpoints`, and a downgrade before the next change would read it as an
+  output. Keys only a later release writes do not count.
 - **Resync and restore.** A switch queues a resync and then each restore.
   The resync's reading of a session describes it before the restore lands,
   so it is not recorded while that restore is in flight (`restoring`, set

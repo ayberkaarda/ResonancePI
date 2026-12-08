@@ -238,6 +238,7 @@ restored or locked (ADR-0007).
 | The default input is kept by a cleanup like the default output | `manager::tests` | Passing |
 | Recording devices are written under `capture_endpoints`, so the release before reads only playback devices under `endpoints`; a damaged capture map reads as none | `store::tests` | Passing |
 | A schema 2 `profiles.json` on disk loads as playback devices with its entries, locks, rules and settings intact, is written back as schema 3, and `.bak` holds the old file; a schema 1 file goes through both steps in one load | `json_repository::tests`, `manager::tests` | Passing |
+| A schema 3 `profiles.json` that keeps a microphone under `endpoints` is written again at once with it under `capture_endpoints`; a current file, or one that only adds a later release's keys, is not rewritten on load | `json_repository::tests` | Passing |
 | Exports stay version 1 with playback devices only; every imported device is a playback device; a backup of a newer schema is refused | `profile_transfer::tests` | Passing |
 | The Output/Input switch is reached by Tab, moves tabs, device line and rows to the inputs, keeps a selection per side; the Input view says its levels are shared and not saved, offers no rules or forget, and a level set there is sent for the microphone; Make default is offered while a role is missing; no microphone says so | `overlay::tests` (headless) | Passing |
 | `--dump-events` prints switch indices for playback devices only | `main.rs` tests | Passing |
