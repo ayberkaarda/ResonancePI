@@ -16,18 +16,26 @@
 use std::path::PathBuf;
 use std::sync::atomic::AtomicIsize;
 
+use crate::i18n::Lang;
+
 /// The overlay's window while it exists, zero otherwise; shared with the
 /// worker so it reads the owner as it is when the dialog is shown.
 pub(crate) type OwnerWindow = std::sync::Arc<AtomicIsize>;
 
 /// Shows the Save and Open dialogs.
 pub(crate) trait FileDialogs: Send + Sync {
-    /// Asks where to save, suggesting `file_name`. `Ok(None)` when the user
-    /// cancelled.
-    fn save_path(&self, owner: &AtomicIsize, file_name: &str) -> Result<Option<PathBuf>, String>;
+    /// Asks where to save, suggesting `file_name`, with the dialog's title
+    /// and file types in `lang`. `Ok(None)` when the user cancelled.
+    fn save_path(
+        &self,
+        owner: &AtomicIsize,
+        file_name: &str,
+        lang: Lang,
+    ) -> Result<Option<PathBuf>, String>;
 
-    /// Asks which file to open. `Ok(None)` when the user cancelled.
-    fn open_path(&self, owner: &AtomicIsize) -> Result<Option<PathBuf>, String>;
+    /// Asks which file to open, likewise in `lang`. `Ok(None)` when the user
+    /// cancelled.
+    fn open_path(&self, owner: &AtomicIsize, lang: Lang) -> Result<Option<PathBuf>, String>;
 }
 
 /// The common item dialogs (`IFileSaveDialog`, `IFileOpenDialog`), each
@@ -35,12 +43,17 @@ pub(crate) trait FileDialogs: Send + Sync {
 pub(crate) struct NativeDialogs;
 
 impl FileDialogs for NativeDialogs {
-    fn save_path(&self, owner: &AtomicIsize, file_name: &str) -> Result<Option<PathBuf>, String> {
-        native::show(owner, native::Kind::Save { file_name })
+    fn save_path(
+        &self,
+        owner: &AtomicIsize,
+        file_name: &str,
+        lang: Lang,
+    ) -> Result<Option<PathBuf>, String> {
+        native::show(owner, native::Kind::Save { file_name }, lang)
     }
 
-    fn open_path(&self, owner: &AtomicIsize) -> Result<Option<PathBuf>, String> {
-        native::show(owner, native::Kind::Open)
+    fn open_path(&self, owner: &AtomicIsize, lang: Lang) -> Result<Option<PathBuf>, String> {
+        native::show(owner, native::Kind::Open, lang)
     }
 }
 
@@ -48,7 +61,7 @@ mod native {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicIsize, Ordering};
 
-    use windows::core::{w, HSTRING};
+    use windows::core::{w, HSTRING, PCWSTR};
     use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -62,6 +75,8 @@ mod native {
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
 
+    use crate::i18n::{self, Key, Lang};
+
     pub(super) enum Kind<'a> {
         Save { file_name: &'a str },
         Open,
@@ -69,7 +84,11 @@ mod native {
 
     /// Enters a single-threaded apartment for the dialog and leaves it
     /// again; a thread that cannot enter one shows nothing and says so.
-    pub(super) fn show(owner: &AtomicIsize, kind: Kind<'_>) -> Result<Option<PathBuf>, String> {
+    pub(super) fn show(
+        owner: &AtomicIsize,
+        kind: Kind<'_>,
+        lang: Lang,
+    ) -> Result<Option<PathBuf>, String> {
         // SAFETY: Called on a thread that is about to show a dialog and has
         // no other COM state; balanced below when it succeeded.
         let entered =
@@ -77,7 +96,7 @@ mod native {
         if let Err(err) = entered.ok() {
             return Err(format!("COM could not be initialised: {}", err.message()));
         }
-        let result = run(owner, &kind);
+        let result = run(owner, &kind, lang);
         // SAFETY: Balances the successful CoInitializeEx above, on the same
         // thread, after every interface it created was released.
         unsafe { CoUninitialize() };
@@ -99,14 +118,21 @@ mod native {
         (alive && process == std::process::id()).then_some(hwnd)
     }
 
-    fn run(owner: &AtomicIsize, kind: &Kind<'_>) -> windows::core::Result<Option<PathBuf>> {
+    fn run(
+        owner: &AtomicIsize,
+        kind: &Kind<'_>,
+        lang: Lang,
+    ) -> windows::core::Result<Option<PathBuf>> {
+        // Held until the dialog has closed: the filter names point into them.
+        let profiles = HSTRING::from(i18n::tr(lang, Key::FilterProfiles));
+        let all_files = HSTRING::from(i18n::tr(lang, Key::FilterAllFiles));
         let filters = [
             COMDLG_FILTERSPEC {
-                pszName: w!("Resonance profiles (*.json)"),
+                pszName: PCWSTR(profiles.as_ptr()),
                 pszSpec: w!("*.json"),
             },
             COMDLG_FILTERSPEC {
-                pszName: w!("All files (*.*)"),
+                pszName: PCWSTR(all_files.as_ptr()),
                 pszSpec: w!("*.*"),
             },
         ];
@@ -118,7 +144,7 @@ mod native {
                     let save: IFileSaveDialog =
                         CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
                     save.SetFileName(&HSTRING::from(*file_name))?;
-                    save.SetTitle(w!("Export profiles"))?;
+                    save.SetTitle(&HSTRING::from(i18n::tr(lang, Key::ExportProfiles)))?;
                     let options = save.GetOptions()?;
                     save.SetOptions(options | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT)?;
                     save.into()
@@ -126,7 +152,7 @@ mod native {
                 Kind::Open => {
                     let open: IFileOpenDialog =
                         CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-                    open.SetTitle(w!("Import profiles"))?;
+                    open.SetTitle(&HSTRING::from(i18n::tr(lang, Key::ImportProfiles)))?;
                     let options = open.GetOptions()?;
                     open.SetOptions(
                         options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST,
@@ -158,6 +184,7 @@ mod native {
 /// A stand-in that answers every dialog from a script and shows nothing.
 #[cfg(test)]
 pub(crate) mod fake {
+    use crate::i18n::Lang;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicIsize;
     use std::sync::Mutex;
@@ -202,12 +229,13 @@ pub(crate) mod fake {
             &self,
             _owner: &AtomicIsize,
             file_name: &str,
+            _lang: Lang,
         ) -> Result<Option<PathBuf>, String> {
             self.suggested.lock().unwrap().push(file_name.to_owned());
             self.next()
         }
 
-        fn open_path(&self, _owner: &AtomicIsize) -> Result<Option<PathBuf>, String> {
+        fn open_path(&self, _owner: &AtomicIsize, _lang: Lang) -> Result<Option<PathBuf>, String> {
             self.next()
         }
     }

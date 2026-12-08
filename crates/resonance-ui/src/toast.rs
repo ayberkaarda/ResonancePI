@@ -763,6 +763,38 @@ mod tests {
         assert_eq!(switched.texts[1].weight, FW_SEMIBOLD.0 as i32);
     }
 
+    /// Every caption and title the toast says itself, rather than a device
+    /// name it is handed, fits the widest toast in every language.
+    #[test]
+    fn the_toasts_own_words_fit_in_every_language() {
+        use crate::i18n::{tr, Key, Lang};
+        let room = metrics::TOAST_MAX_WIDTH - PAD - MARK - MARK_GAP - PAD;
+        let pairs = [
+            (Key::ToastOutputDevice, Key::ToastNoDeviceConnected),
+            (Key::ToastCouldNotSwitch, Key::ToastOutputUnchanged),
+            (Key::ProfileOnlyMode, Key::SwitchingUnavailable),
+            (Key::ToastPriorityPaused, Key::ToastDefaultKeptChanging),
+            (Key::ToastPartlySwitched, Key::ToastOutputDevice),
+            (Key::ToastOutputByPriority, Key::DeviceNotConnected),
+            (Key::ToastInputByPriority, Key::DeviceNotConnected),
+        ];
+        let mut long = Vec::new();
+        for lang in Lang::ALL {
+            for (caption, title) in pairs {
+                let content = ToastContent {
+                    caption: tr(lang, caption).to_owned(),
+                    title: tr(lang, title).to_owned(),
+                    tone: Tone::Note,
+                };
+                let width = measure(&content);
+                if width > room {
+                    long.push(format!("{lang:?} {caption:?}/{title:?}: {width} > {room}"));
+                }
+            }
+        }
+        assert!(long.is_empty(), "{}", long.join("\n"));
+    }
+
     /// Renders every tone in a light and a dark preset to bitmaps for a
     /// person to look at. Off by default; run with
     /// `RESONANCE_PREVIEW_DIR=<dir> cargo test -p resonance-ui toast_previews -- --ignored`.
@@ -793,20 +825,29 @@ mod tests {
                     tone: Tone::Unavailable,
                 },
             ),
-            ("profile-only", crate::switching::switching_off()),
+            (
+                "profile-only",
+                crate::switching::switching_off(crate::i18n::Lang::En),
+            ),
             (
                 "priority",
-                crate::switching::priority_toast(&PriorityEvent::Switched {
-                    flow: DataFlow::Render,
-                    endpoint: Arc::from("b"),
-                    name: Arc::from("Headphones (WH-1000XM4)"),
-                }),
+                crate::switching::priority_toast(
+                    crate::i18n::Lang::En,
+                    &PriorityEvent::Switched {
+                        flow: DataFlow::Render,
+                        endpoint: Arc::from("b"),
+                        name: Arc::from("Headphones (WH-1000XM4)"),
+                    },
+                ),
             ),
             (
                 "priority-paused",
-                crate::switching::priority_toast(&PriorityEvent::Paused {
-                    flow: DataFlow::Capture,
-                }),
+                crate::switching::priority_toast(
+                    crate::i18n::Lang::En,
+                    &PriorityEvent::Paused {
+                        flow: DataFlow::Capture,
+                    },
+                ),
             ),
         ];
         let palettes = [

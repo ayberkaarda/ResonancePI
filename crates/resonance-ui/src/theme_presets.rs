@@ -217,45 +217,39 @@ pub(crate) static FOREST: ThemeTables = ThemeTables {
     },
 };
 
+/// An accent's colour in each variant. Its name is the interface's to give,
+/// in the language in effect (see `i18n`).
 pub(crate) struct AccentChoice {
-    pub(crate) name: &'static str,
     pub(crate) light: Color32,
     pub(crate) dark: Color32,
 }
 
 pub(crate) static ACCENTS: [AccentChoice; 7] = [
     AccentChoice {
-        name: "Violet",
         light: rgb(0x6B5BFF),
         dark: rgb(0x9A8CFF),
     },
     AccentChoice {
-        name: "Cyan",
         light: rgb(0x00677A),
         dark: rgb(0x3FD0E8),
     },
     AccentChoice {
-        name: "Mint",
         light: rgb(0x176E51),
         dark: rgb(0x6FE3B0),
     },
     AccentChoice {
-        name: "Orange",
         light: rgb(0xA3430C),
         dark: rgb(0xFF8A3D),
     },
     AccentChoice {
-        name: "Rose",
         light: rgb(0xC93A6E),
         dark: rgb(0xF58BB4),
     },
     AccentChoice {
-        name: "Gold",
         light: rgb(0x886100),
         dark: rgb(0xF1C76D),
     },
     AccentChoice {
-        name: "Sky",
         light: rgb(0x2168A0),
         dark: rgb(0x83C6FF),
     },
@@ -314,7 +308,7 @@ mod tests {
 
     #[test]
     fn accent_choices_meet_contrast_on_reference_surfaces() {
-        for accent in &ACCENTS {
+        for (index, accent) in ACCENTS.iter().enumerate() {
             for (variant, colour, surface) in [
                 ("light", accent.light, rgb(0xF7F7F9)),
                 ("dark", accent.dark, rgb(0x1C1C20)),
@@ -322,8 +316,7 @@ mod tests {
                 let ratio = contrast(colour, surface);
                 assert!(
                     ratio >= 3.0,
-                    "{} {variant} accent contrast is {ratio:.3}, expected at least 3",
-                    accent.name
+                    "accent {index} {variant} contrast is {ratio:.3}, expected at least 3"
                 );
             }
         }

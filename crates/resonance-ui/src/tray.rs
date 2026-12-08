@@ -10,10 +10,11 @@
 //! interaction, so it costs nothing while idle.
 //!
 //! The menu reads "Open Resonance (<shortcut>)", "Show corner icon", "Start
-//! with Windows" and "Quit Resonance". The two settings are check items whose
-//! marks are brought up to date from the shared settings on every event the
-//! icon receives — the pointer moving over it, a click — since the overlay
-//! and the widget can change both while the menu is closed. The icon itself
+//! with Windows" and "Quit Resonance", in the interface's language. The two
+//! settings are check items whose marks, like every label, are brought up to
+//! date from the shared settings on every event the icon receives — the
+//! pointer moving over it, a click — since the overlay and the widget can
+//! change them, and the language, while the menu is closed. The icon itself
 //! is drawn from the active theme's table for the taskbar's mode, and redrawn
 //! when the taskbar switches between light and dark or the user picks another
 //! preset or accent.
@@ -33,6 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::hotkey::{self, HotkeyControl};
+use crate::i18n::{self, Key, Lang};
 use crate::icon::tray_icon_rgba;
 use crate::theme::Variant;
 use crate::{wake, SharedSettings, UiSignal, Waker};
@@ -50,6 +52,7 @@ struct LiveItems {
     open: MenuItem,
     show_widget: CheckMenuItem,
     autostart: CheckMenuItem,
+    quit: MenuItem,
 }
 
 /// The icon and what redrawing it needs. It belongs to the tray thread and
@@ -121,11 +124,12 @@ fn signal_for(item: &str, widget_visible: bool, autostart: bool) -> Option<UiSig
 
 /// "Open Resonance (Ctrl+Alt+V)", or without the shortcut while none is
 /// registered.
-fn open_label(hotkey: &HotkeyControl) -> String {
+fn open_label(lang: Lang, hotkey: &HotkeyControl) -> String {
     if hotkey.is_registered() {
-        format!("Open Resonance ({})", hotkey::describe(hotkey.config()))
+        let shortcut = hotkey::describe(lang, hotkey.config());
+        i18n::fmt(lang, Key::TrayOpenResonanceWithShortcut, &[&shortcut])
     } else {
-        "Open Resonance".to_owned()
+        i18n::tr(lang, Key::TrayOpenResonance).to_owned()
     }
 }
 
@@ -135,9 +139,17 @@ fn sync_items(links: &Links) {
     let (Some(shared), Some(hotkey)) = (links.shared.upgrade(), links.hotkey.upgrade()) else {
         return;
     };
+    let lang = shared.lang();
     LIVE_ITEMS.with(|items| {
         if let Some(items) = items.borrow().as_ref() {
-            items.open.set_text(open_label(&hotkey));
+            items.open.set_text(open_label(lang, &hotkey));
+            items
+                .show_widget
+                .set_text(i18n::tr(lang, Key::ShowCornerIcon));
+            items
+                .autostart
+                .set_text(i18n::tr(lang, Key::StartWithWindows));
+            items.quit.set_text(i18n::tr(lang, Key::TrayQuitResonance));
             items
                 .show_widget
                 .set_checked(shared.widget_visible.load(Ordering::Relaxed));
@@ -253,24 +265,30 @@ fn build_icon(
     ICON_INKS.with(|cell| cell.set(Some(inks)));
     let icon = tray_icon(inks)?;
 
-    let open = MenuItem::with_id(OPEN_ITEM_ID, open_label(hotkey), true, None);
+    let lang = shared.lang();
+    let open = MenuItem::with_id(OPEN_ITEM_ID, open_label(lang, hotkey), true, None);
     // The corner widget hides itself from its own menu, so this is the way
     // back; it is a check item that also hides it.
     let show_widget = CheckMenuItem::with_id(
         SHOW_WIDGET_ITEM_ID,
-        "Show corner icon",
+        i18n::tr(lang, Key::ShowCornerIcon),
         true,
         shared.widget_visible.load(Ordering::Relaxed),
         None,
     );
     let autostart = CheckMenuItem::with_id(
         AUTOSTART_ITEM_ID,
-        "Start with Windows",
+        i18n::tr(lang, Key::StartWithWindows),
         true,
         shared.autostart.load(Ordering::Relaxed),
         None,
     );
-    let quit = MenuItem::with_id(QUIT_ITEM_ID, "Quit Resonance", true, None);
+    let quit = MenuItem::with_id(
+        QUIT_ITEM_ID,
+        i18n::tr(lang, Key::TrayQuitResonance),
+        true,
+        None,
+    );
     let separator = PredefinedMenuItem::separator();
 
     let menu = Menu::with_items(&[&open, &show_widget, &autostart, &separator, &quit])
@@ -281,6 +299,7 @@ fn build_icon(
             open,
             show_widget,
             autostart,
+            quit,
         });
     });
 
@@ -618,6 +637,72 @@ mod tests {
         assert_eq!(posted(), None);
 
         theme_listener::destroy(listener);
+    }
+
+    /// The menu's labels follow the language setting the next time the
+    /// icon hears from the pointer, before a menu can open.
+    #[test]
+    fn the_menu_follows_the_language_setting() {
+        let hotkey = HotkeyControl::with_registrar(
+            resonance_core::messages::ShortcutSet::default(),
+            Box::new(crate::hotkey::FakeRegistrar::default()),
+        );
+        let shared = Arc::new(SharedSettings::new(
+            false,
+            true,
+            crate::theme::Appearance::new(
+                resonance_core::messages::ThemeMode::System,
+                crate::theme::ThemeId::Violet,
+                None,
+            ),
+        ));
+        let item = |id: &str| MenuItem::with_id(id, "", true, None);
+        let check = |id: &str| CheckMenuItem::with_id(id, "", true, false, None);
+        LIVE_ITEMS.with(|items| {
+            *items.borrow_mut() = Some(LiveItems {
+                open: item(OPEN_ITEM_ID),
+                show_widget: check(SHOW_WIDGET_ITEM_ID),
+                autostart: check(AUTOSTART_ITEM_ID),
+                quit: item(QUIT_ITEM_ID),
+            });
+        });
+        let links = Links::new(&shared, &hotkey);
+        let texts = || {
+            LIVE_ITEMS.with(|items| {
+                let items = items.borrow();
+                let items = items.as_ref().expect("live items");
+                [
+                    items.open.text(),
+                    items.show_widget.text(),
+                    items.autostart.text(),
+                    items.quit.text(),
+                ]
+            })
+        };
+
+        sync_items(&links);
+        assert_eq!(
+            texts(),
+            [
+                "Open Resonance",
+                "Show corner icon",
+                "Start with Windows",
+                "Quit Resonance"
+            ]
+        );
+
+        shared.set_language(resonance_core::messages::Language::Turkish);
+        sync_items(&links);
+        assert_eq!(
+            texts(),
+            [
+                "Resonance’ı aç",
+                "Köşe simgesini göster",
+                "Windows ile başlat",
+                "Resonance’tan çık"
+            ]
+        );
+        LIVE_ITEMS.with(|items| items.borrow_mut().take());
     }
 
     #[test]

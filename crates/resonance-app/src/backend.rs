@@ -21,8 +21,8 @@ use tracing::{debug, info, warn};
 
 use resonance_core::core::{self, CoreStartup, CoreThread};
 use resonance_core::messages::{
-    AccentId, AudioEvent, CoreCommand, CoreError, DataFlow, DeviceHotkey, HotkeyConfig, Role,
-    Snapshot, ThemeId, ThemeMode, UiCommand,
+    AccentId, AudioEvent, CoreCommand, CoreError, DataFlow, DeviceHotkey, HotkeyConfig, Language,
+    Role, Snapshot, ThemeId, ThemeMode, UiCommand,
 };
 use resonance_state::{
     Dispatch, JsonFileRepository, PersistRequest, PersistResult, ProfileRepository, RepoError,
@@ -132,6 +132,9 @@ pub struct BackendHandles {
     pub initial_theme_id: ThemeId,
     /// The accent override as loaded from the profile store, likewise.
     pub initial_accent_override: Option<AccentId>,
+    /// The interface language as loaded from the profile store, so the tray
+    /// menu and the corner widget speak it from the start.
+    pub initial_language: Language,
     /// The profile store's own files, which an export must never write
     /// over.
     pub store_files: Vec<std::path::PathBuf>,
@@ -246,6 +249,7 @@ pub fn spawn_backend() -> Result<BackendHandles, BackendError> {
     let initial_theme_mode = state_manager.settings().theme_mode;
     let initial_theme_id = state_manager.settings().theme_id;
     let initial_accent_override = state_manager.settings().accent_override;
+    let initial_language = state_manager.settings().language;
     let save_repo = JsonFileRepository::new(store_path);
     let store_files = save_repo.own_files();
 
@@ -297,6 +301,7 @@ pub fn spawn_backend() -> Result<BackendHandles, BackendError> {
         initial_theme_mode,
         initial_theme_id,
         initial_accent_override,
+        initial_language,
         store_files,
         core,
         reducer,

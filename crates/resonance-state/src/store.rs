@@ -26,6 +26,8 @@
 //! - `ThemeId` (`Settings::theme_id`) and `AccentId`
 //!   (`Settings::accent_override`): the same again, encoded as lower-case
 //!   names by [`theme_id`] and [`accent_override`].
+//! - `Language` (`Settings::language`): encoded as `"system"` or a language
+//!   code (`"en"`, `"tr"`, ...) by [`language`].
 //! - `DataFlow` (`EndpointProfile::flow`): encoded as `"render"` or
 //!   `"capture"` by [`data_flow`].
 //! - `DeviceHotkey` (`Settings::device_hotkeys`) and the optional
@@ -38,8 +40,8 @@
 //! cannot be read is dropped on its own and never rejects the document.
 
 use resonance_core::messages::{
-    AccentId, DataFlow, DeviceHotkey, EndpointId, HotkeyConfig, ProcessKey, RoleSet, ShortcutSet,
-    ThemeId, ThemeMode,
+    AccentId, DataFlow, DeviceHotkey, EndpointId, HotkeyConfig, Language, ProcessKey, RoleSet,
+    ShortcutSet, ThemeId, ThemeMode,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -327,10 +329,37 @@ pub struct Settings {
         deserialize_with = "lenient::accent_override"
     )]
     pub accent_override: Option<AccentId>,
+    /// The language the interface is shown in (default: the Windows display
+    /// language). A document written before this key existed, or one naming
+    /// a language this build does not know, follows the system.
+    #[serde(
+        default,
+        serialize_with = "language::serialize",
+        deserialize_with = "lenient::language"
+    )]
+    pub language: Language,
+    /// Set on settings read from an import whose settings name no language
+    /// it can read, as every export from before the setting: importing them
+    /// keeps the language in use rather than falling back to the system's.
+    /// Never stored, and no part of what the settings are: two settings
+    /// that differ only here are equal.
+    #[serde(skip)]
+    pub language_missing: ReadingNote,
     /// The device priority rules, one per flow (default: both off and
     /// empty). Read one device at a time, like the device shortcuts.
     #[serde(default, deserialize_with = "lenient::device_priority")]
     pub device_priority: DevicePriority,
+}
+
+/// Something noted about how a value was read, not part of the value: it
+/// compares equal to every other note.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadingNote(pub bool);
+
+impl PartialEq for ReadingNote {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// A device in a priority list: its id, and the name it last had, so a
@@ -436,6 +465,8 @@ impl Default for Settings {
             theme_mode: ThemeMode::System,
             theme_id: ThemeId::Violet,
             accent_override: None,
+            language: Language::System,
+            language_missing: ReadingNote(false),
             device_priority: DevicePriority::default(),
         }
     }
@@ -787,6 +818,52 @@ mod accent_override {
     }
 }
 
+/// `Language` <-> `"system"` or a lower-case language code.
+///
+/// A code this build does not recognise — a language added by a later build —
+/// falls back to following the system; a value of the wrong type is caught by
+/// [`lenient`].
+pub(crate) mod language {
+    use resonance_core::messages::Language;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn code(language: Language) -> &'static str {
+        match language {
+            Language::System => "system",
+            Language::English => "en",
+            Language::Turkish => "tr",
+            Language::German => "de",
+            Language::French => "fr",
+            Language::Spanish => "es",
+        }
+    }
+
+    pub fn serialize<S>(language: &Language, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(code(*language))
+    }
+
+    /// The language a stored code names, if this build knows it.
+    pub(crate) fn from_code(value: &str) -> Option<Language> {
+        Language::ALL
+            .into_iter()
+            .find(|language| code(*language) == value)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Language, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(Language::ALL
+            .into_iter()
+            .find(|language| code(*language) == value)
+            .unwrap_or_default())
+    }
+}
+
 /// Settings readers that never fail on a value that is present.
 ///
 /// Each one reads whatever JSON value the key holds, then tries to make the
@@ -797,7 +874,7 @@ mod accent_override {
 mod lenient {
     use resonance_core::messages::{
         clamp_prune_days, has_stable_identity, AccentId, DataFlow, DeviceHotkey, EndpointId,
-        HotkeyConfig, ProcessKey, RoleSet, ThemeId, ThemeMode, MAX_PRIORITY_DEVICES,
+        HotkeyConfig, Language, ProcessKey, RoleSet, ThemeId, ThemeMode, MAX_PRIORITY_DEVICES,
     };
     use serde::{Deserialize, Deserializer};
     use serde_json::Value;
@@ -886,6 +963,10 @@ mod lenient {
 
     pub fn accent_override<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AccentId>, D::Error> {
         read(d, super::accent_override::deserialize, || None)
+    }
+
+    pub fn language<'de, D: Deserializer<'de>>(d: D) -> Result<Language, D::Error> {
+        read(d, super::language::deserialize, Language::default)
     }
 
     /// Both priority rules. Anything but an object reads as both off and
@@ -1478,6 +1559,7 @@ mod tests {
         assert_eq!(settings.theme_mode, ThemeMode::System);
         assert_eq!(settings.theme_id, ThemeId::Violet);
         assert_eq!(settings.accent_override, None);
+        assert_eq!(settings.language, Language::System);
         assert_eq!(settings, Settings::default());
     }
 
@@ -1685,6 +1767,45 @@ mod tests {
                 .expect("deserialize");
         assert_eq!(settings.theme_mode, ThemeMode::System);
         assert!(settings.autostart);
+    }
+
+    /// A document written before the language setting existed follows the
+    /// system language and keeps everything else it holds.
+    #[test]
+    fn settings_without_a_language_follow_the_system() {
+        let settings: Settings = serde_json::from_str(
+            r#"{ "theme_mode": "dark", "accent_override": "gold", "autostart": true }"#,
+        )
+        .expect("deserialize");
+        assert_eq!(settings.language, Language::System);
+        assert_eq!(settings.theme_mode, ThemeMode::Dark);
+        assert_eq!(settings.accent_override, Some(AccentId::Gold));
+        assert!(settings.autostart);
+    }
+
+    /// Every language round-trips by its code; a code a later build added,
+    /// or a value of the wrong type, falls back to the system language and
+    /// never costs the rest of the settings.
+    #[test]
+    fn languages_round_trip_and_unknown_ones_follow_the_system() {
+        for language in Language::ALL {
+            let settings = Settings {
+                language,
+                ..Settings::default()
+            };
+            let json = serde_json::to_string(&settings).expect("serialize");
+            let decoded: Settings = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(decoded.language, language);
+        }
+        let turkish: Settings =
+            serde_json::from_str(r#"{ "language": "tr" }"#).expect("deserialize");
+        assert_eq!(turkish.language, Language::Turkish);
+        for value in [r#""pt""#, "null", "7", r#"["de"]"#, r#""DE""#] {
+            let json = format!(r#"{{ "language": {value}, "autostart": true }}"#);
+            let settings: Settings = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(settings.language, Language::System, "{value}");
+            assert!(settings.autostart, "{value}");
+        }
     }
 
     /// A document written by the release that added `theme_mode` but before

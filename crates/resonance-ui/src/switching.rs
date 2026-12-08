@@ -30,6 +30,7 @@ use resonance_core::messages::{
 };
 
 use crate::app::lock;
+use crate::i18n::{self, Key, Lang};
 use crate::toast::{ToastContent, Tone};
 
 /// How long a switch may take to be confirmed before it counts as failed.
@@ -64,6 +65,8 @@ pub(crate) struct Switcher {
     /// Shared with the overlay and the widget, which only read it.
     latest: Arc<Mutex<Option<Snapshot>>>,
     pending: Option<Pending>,
+    /// The language toasts are worded in.
+    lang: Lang,
 }
 
 impl Switcher {
@@ -71,7 +74,13 @@ impl Switcher {
         Self {
             latest,
             pending: None,
+            lang: Lang::default(),
         }
+    }
+
+    /// Words the toasts raised from now on in `lang`.
+    pub(crate) fn set_lang(&mut self, lang: Lang) {
+        self.lang = lang;
     }
 
     /// When the pending switch runs out of time, if there is one.
@@ -94,7 +103,7 @@ impl Switcher {
         if snapshot.role_sequence > pending.sequence && snapshot.roles_on(&pending.target) {
             let name = pending.name.clone();
             self.pending = None;
-            return vec![Effect::Toast(switched(&name))];
+            return vec![Effect::Toast(switched(self.lang, &name))];
         }
         self.expire(Some(&snapshot), now)
     }
@@ -128,12 +137,12 @@ impl Switcher {
         let Some(snapshot) = self.latest() else {
             // Nothing is known yet, right after startup.
             return vec![Effect::Toast(match target {
-                Some(_) => unavailable("Output device"),
-                None => no_device(),
+                Some(_) => unavailable(self.lang, i18n::tr(self.lang, Key::ToastOutputDevice)),
+                None => no_device(self.lang),
             })];
         };
         if !snapshot.switching_available {
-            return vec![Effect::Toast(switching_off())];
+            return vec![Effect::Toast(switching_off(self.lang))];
         }
 
         let id = match target {
@@ -148,22 +157,23 @@ impl Switcher {
                     .or_else(|| snapshot.switch_holder().cloned());
                 match snapshot.cycle_target_from(current.as_ref()) {
                     Some(endpoint) => endpoint.id.clone(),
-                    None => return vec![Effect::Toast(no_device())],
+                    None => return vec![Effect::Toast(no_device(self.lang))],
                 }
             }
         };
 
-        let name = snapshot
-            .endpoint_name(&id)
-            .map_or_else(|| "Output device".to_owned(), |name| name.to_string());
+        let name = snapshot.endpoint_name(&id).map_or_else(
+            || i18n::tr(self.lang, Key::ToastOutputDevice).to_owned(),
+            |name| name.to_string(),
+        );
         if !snapshot.is_present(&id) {
-            return vec![Effect::Toast(unavailable(&name))];
+            return vec![Effect::Toast(unavailable(self.lang, &name))];
         }
         // With nothing pending, a device that already has every role needs
         // no switch. With a switch pending the snapshot may be about to
         // change, so the choice is sent whatever it shows.
         if self.pending.is_none() && snapshot.roles_on(&id) {
-            return vec![Effect::Toast(switched(&name))];
+            return vec![Effect::Toast(switched(self.lang, &name))];
         }
 
         // Followed before the command leaves, replacing any earlier switch.
@@ -191,9 +201,13 @@ impl Switcher {
             return Vec::new();
         };
         let content = match snapshot {
-            Some(snapshot) if snapshot.roles_on(&pending.target) => switched(&pending.name),
-            Some(snapshot) if some_role_moved(snapshot, &pending) => partly_switched(&pending.name),
-            _ => failed(),
+            Some(snapshot) if snapshot.roles_on(&pending.target) => {
+                switched(self.lang, &pending.name)
+            }
+            Some(snapshot) if some_role_moved(snapshot, &pending) => {
+                partly_switched(self.lang, &pending.name)
+            }
+            _ => failed(self.lang),
         };
         vec![Effect::Toast(content)]
     }
@@ -225,50 +239,62 @@ fn toast(caption: &str, title: &str, tone: Tone) -> ToastContent {
     }
 }
 
-fn switched(name: &str) -> ToastContent {
-    toast("Output device", name, Tone::Switched)
+fn switched(lang: Lang, name: &str) -> ToastContent {
+    toast(i18n::tr(lang, Key::ToastOutputDevice), name, Tone::Switched)
 }
 
 /// Some roles moved and others did not: the device plays some things now.
-fn partly_switched(name: &str) -> ToastContent {
-    toast("Only partly switched to", name, Tone::Note)
+fn partly_switched(lang: Lang, name: &str) -> ToastContent {
+    toast(i18n::tr(lang, Key::ToastPartlySwitched), name, Tone::Note)
 }
 
 /// Nothing moved. The device is not named: the switch never reached it.
-fn failed() -> ToastContent {
+fn failed(lang: Lang) -> ToastContent {
     toast(
-        "Could not switch",
-        "Output device unchanged",
+        i18n::tr(lang, Key::ToastCouldNotSwitch),
+        i18n::tr(lang, Key::ToastOutputUnchanged),
         Tone::Unavailable,
     )
 }
 
-fn unavailable(name: &str) -> ToastContent {
-    toast("Not connected", name, Tone::Unavailable)
+fn unavailable(lang: Lang, name: &str) -> ToastContent {
+    toast(
+        i18n::tr(lang, Key::DeviceNotConnected),
+        name,
+        Tone::Unavailable,
+    )
 }
 
-pub(crate) fn switching_off() -> ToastContent {
-    toast("Profile-only mode", "Switching is unavailable", Tone::Note)
+pub(crate) fn switching_off(lang: Lang) -> ToastContent {
+    toast(
+        i18n::tr(lang, Key::ProfileOnlyMode),
+        i18n::tr(lang, Key::SwitchingUnavailable),
+        Tone::Note,
+    )
 }
 
-fn no_device() -> ToastContent {
-    toast("Output device", "No device connected", Tone::Note)
+fn no_device(lang: Lang) -> ToastContent {
+    toast(
+        i18n::tr(lang, Key::ToastOutputDevice),
+        i18n::tr(lang, Key::ToastNoDeviceConnected),
+        Tone::Note,
+    )
 }
 
 /// Says what a device priority rule did: which device it made the default,
 /// or that it stood aside because the default kept changing.
-pub(crate) fn priority_toast(event: &PriorityEvent) -> ToastContent {
+pub(crate) fn priority_toast(lang: Lang, event: &PriorityEvent) -> ToastContent {
     match event {
         PriorityEvent::Switched { flow, name, .. } => {
             let caption = match flow {
-                DataFlow::Render => "Output device, by priority",
-                DataFlow::Capture => "Input device, by priority",
+                DataFlow::Render => Key::ToastOutputByPriority,
+                DataFlow::Capture => Key::ToastInputByPriority,
             };
-            toast(caption, name, Tone::Switched)
+            toast(i18n::tr(lang, caption), name, Tone::Switched)
         }
         PriorityEvent::Paused { .. } => toast(
-            "Device priority paused",
-            "The default kept changing",
+            i18n::tr(lang, Key::ToastPriorityPaused),
+            i18n::tr(lang, Key::ToastDefaultKeptChanging),
             Tone::Note,
         ),
     }
@@ -283,14 +309,19 @@ pub(crate) struct PriorityTracker {
 }
 
 impl PriorityTracker {
-    /// The toast `snapshot` calls for, if it brings a new event.
-    pub(crate) fn snapshot(&mut self, snapshot: &Snapshot) -> Option<ToastContent> {
+    /// The toast `snapshot` calls for, if it brings a new event, worded in
+    /// `lang`.
+    pub(crate) fn snapshot(&mut self, snapshot: &Snapshot, lang: Lang) -> Option<ToastContent> {
         let sequence = snapshot.priority.sequence;
         let seen = self.seen.replace(sequence)?;
         if sequence <= seen {
             return None;
         }
-        snapshot.priority.last_event.as_ref().map(priority_toast)
+        snapshot
+            .priority
+            .last_event
+            .as_ref()
+            .map(|event| priority_toast(lang, event))
     }
 }
 
@@ -383,32 +414,35 @@ mod tests {
         };
         let mut tracker = PriorityTracker::default();
         assert_eq!(
-            tracker.snapshot(&with(2, Some(switched(DataFlow::Render)))),
+            tracker.snapshot(&with(2, Some(switched(DataFlow::Render))), Lang::En),
             None
         );
         assert_eq!(
-            tracker.snapshot(&with(2, Some(switched(DataFlow::Render)))),
+            tracker.snapshot(&with(2, Some(switched(DataFlow::Render))), Lang::En),
             None
         );
 
         let toast = tracker
-            .snapshot(&with(3, Some(switched(DataFlow::Capture))))
+            .snapshot(&with(3, Some(switched(DataFlow::Capture))), Lang::En)
             .expect("a new switch");
         assert_eq!(toast.caption, "Input device, by priority");
         assert_eq!(toast.title, "Headphones (WH-1000XM4)");
         assert_eq!(toast.tone, Tone::Switched);
         assert_eq!(
-            tracker.snapshot(&with(3, Some(switched(DataFlow::Capture)))),
+            tracker.snapshot(&with(3, Some(switched(DataFlow::Capture))), Lang::En),
             None
         );
 
         let paused = tracker
-            .snapshot(&with(
-                4,
-                Some(PriorityEvent::Paused {
-                    flow: DataFlow::Render,
-                }),
-            ))
+            .snapshot(
+                &with(
+                    4,
+                    Some(PriorityEvent::Paused {
+                        flow: DataFlow::Render,
+                    }),
+                ),
+                Lang::En,
+            )
             .expect("a pause");
         assert_eq!(paused.tone, Tone::Note);
     }
@@ -539,7 +573,7 @@ mod tests {
         assert_eq!(s.press(&to("b"), start), switch("b"));
 
         let effects = s.tick(start + CONFIRM_TIMEOUT);
-        assert_eq!(effects, vec![Effect::Toast(failed())]);
+        assert_eq!(effects, vec![Effect::Toast(failed(Lang::En))]);
     }
 
     /// The switch to B was refused and its deadline passed; a cycle press
@@ -553,7 +587,10 @@ mod tests {
         let effects = s.press(&ShortcutAction::CycleDevice, start + CONFIRM_TIMEOUT);
         assert_eq!(
             effects,
-            vec![Effect::Toast(failed()), Effect::Switch(Arc::from("b"))]
+            vec![
+                Effect::Toast(failed(Lang::En)),
+                Effect::Switch(Arc::from("b"))
+            ]
         );
     }
 
@@ -566,7 +603,7 @@ mod tests {
         assert!(s.tick(start + Duration::from_millis(100)).is_empty());
         let late = start + CONFIRM_TIMEOUT;
         let effects = s.tick(late);
-        assert_eq!(effects, vec![Effect::Toast(failed())]);
+        assert_eq!(effects, vec![Effect::Toast(failed(Lang::En))]);
         assert!(!toast_title(&effects).unwrap_or("").contains('B'));
         assert!(s.tick(late).is_empty(), "reported once");
 
@@ -587,7 +624,7 @@ mod tests {
         assert!(s.snapshot(partly, start).is_empty(), "still in time");
 
         let effects = s.tick(start + CONFIRM_TIMEOUT);
-        assert_eq!(effects, vec![Effect::Toast(partly_switched("B"))]);
+        assert_eq!(effects, vec![Effect::Toast(partly_switched(Lang::En, "B"))]);
     }
 
     /// A switch to the device that was already the default produces no new
@@ -607,7 +644,7 @@ mod tests {
     fn a_device_that_is_not_present_is_named_and_left_alone() {
         let mut s = switcher(snapshot("a", 1));
         let effects = s.press(&to("z"), Instant::now());
-        assert_eq!(effects, vec![Effect::Toast(unavailable("Z"))]);
+        assert_eq!(effects, vec![Effect::Toast(unavailable(Lang::En, "Z"))]);
         assert_eq!(s.deadline(), None);
     }
 
@@ -619,7 +656,7 @@ mod tests {
         for action in [ShortcutAction::CycleDevice, to("b"), to("z")] {
             assert_eq!(
                 s.press(&action, Instant::now()),
-                vec![Effect::Toast(switching_off())]
+                vec![Effect::Toast(switching_off(Lang::En))]
             );
         }
         assert!(s
@@ -634,13 +671,13 @@ mod tests {
         let mut s = switcher(snap);
         assert_eq!(
             s.press(&ShortcutAction::CycleDevice, Instant::now()),
-            vec![Effect::Toast(no_device())]
+            vec![Effect::Toast(no_device(Lang::En))]
         );
 
         let mut s = Switcher::new(Arc::new(Mutex::new(None)));
         assert_eq!(
             s.press(&ShortcutAction::CycleDevice, Instant::now()),
-            vec![Effect::Toast(no_device())]
+            vec![Effect::Toast(no_device(Lang::En))]
         );
     }
 }

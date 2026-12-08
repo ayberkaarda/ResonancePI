@@ -19,6 +19,8 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
 use resonance_core::messages::{HotkeyConfig, ShortcutAction, ShortcutConflict, ShortcutSet};
+
+use crate::i18n::{self, Key, Lang};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -109,23 +111,23 @@ const FUNCTION_KEYS: [egui::Key; 12] = {
 ///
 /// One table serves both directions — recording a shortcut and writing one
 /// out — so the two can never disagree about which code a name belongs to.
-const NAMED_KEYS: [(egui::Key, VIRTUAL_KEY, &str); 14] = {
+const NAMED_KEYS: [(egui::Key, VIRTUAL_KEY, Key); 14] = {
     use egui::Key as K;
     [
-        (K::Space, VK_SPACE, "Space"),
-        (K::Tab, VK_TAB, "Tab"),
-        (K::Enter, VK_RETURN, "Enter"),
-        (K::Backspace, VK_BACK, "Backspace"),
-        (K::Insert, VK_INSERT, "Insert"),
-        (K::Delete, VK_DELETE, "Delete"),
-        (K::Home, VK_HOME, "Home"),
-        (K::End, VK_END, "End"),
-        (K::PageUp, VK_PRIOR, "Page Up"),
-        (K::PageDown, VK_NEXT, "Page Down"),
-        (K::ArrowLeft, VK_LEFT, "Left"),
-        (K::ArrowRight, VK_RIGHT, "Right"),
-        (K::ArrowUp, VK_UP, "Up"),
-        (K::ArrowDown, VK_DOWN, "Down"),
+        (K::Space, VK_SPACE, Key::Space),
+        (K::Tab, VK_TAB, Key::Tab),
+        (K::Enter, VK_RETURN, Key::Enter),
+        (K::Backspace, VK_BACK, Key::Backspace),
+        (K::Insert, VK_INSERT, Key::Insert),
+        (K::Delete, VK_DELETE, Key::Delete),
+        (K::Home, VK_HOME, Key::Home),
+        (K::End, VK_END, Key::End),
+        (K::PageUp, VK_PRIOR, Key::PageUp),
+        (K::PageDown, VK_NEXT, Key::PageDown),
+        (K::ArrowLeft, VK_LEFT, Key::ArrowLeft),
+        (K::ArrowRight, VK_RIGHT, Key::ArrowRight),
+        (K::ArrowUp, VK_UP, Key::ArrowUp),
+        (K::ArrowDown, VK_DOWN, Key::ArrowDown),
     ]
 };
 
@@ -152,12 +154,13 @@ pub(crate) fn egui_key_to_vk(key: egui::Key) -> Option<u32> {
         .map(|(_, vk, _)| u32::from(vk.0))
 }
 
-/// Names one virtual-key code.
+/// Names one virtual-key code in `lang`: letters, digits and function keys
+/// as printed, the rest by the names that language's keyboards use.
 ///
 /// A code outside the set the recorder accepts is shown as its number rather
 /// than dropped, so a shortcut saved by a later version is still described
 /// honestly instead of appearing blank.
-fn key_name(vk: u32) -> String {
+fn key_name(lang: Lang, vk: u32) -> String {
     let letters = u32::from(VK_A.0);
     if let Some(offset) = vk.checked_sub(letters).filter(|o| *o < 26) {
         return char::from(b'A' + offset as u8).to_string();
@@ -180,29 +183,30 @@ fn key_name(vk: u32) -> String {
         .iter()
         .find(|(_, code, _)| u32::from(code.0) == vk)
     {
-        return (*name).to_owned();
+        return i18n::tr(lang, *name).to_owned();
     }
 
-    format!("Key 0x{vk:02X}")
+    i18n::fmt(lang, Key::UnknownKeyCode, &[&format!("{vk:02X}")])
 }
 
-/// Writes a shortcut the way it is printed on a keyboard, e.g. `Ctrl+Alt+V`.
-pub(crate) fn describe(config: HotkeyConfig) -> String {
+/// Writes a shortcut the way it is printed on a keyboard, e.g. `Ctrl+Alt+V`,
+/// or `Strg+Alt+V` in German.
+pub(crate) fn describe(lang: Lang, config: HotkeyConfig) -> String {
     let mut text = String::new();
 
     for (held, name) in [
-        (config.ctrl, "Ctrl"),
-        (config.alt, "Alt"),
-        (config.shift, "Shift"),
-        (config.win, "Win"),
+        (config.ctrl, Key::Ctrl),
+        (config.alt, Key::Alt),
+        (config.shift, Key::Shift),
+        (config.win, Key::Win),
     ] {
         if held {
-            text.push_str(name);
+            text.push_str(i18n::tr(lang, name));
             text.push('+');
         }
     }
 
-    text.push_str(&key_name(config.key));
+    text.push_str(&key_name(lang, config.key));
     text
 }
 
@@ -491,7 +495,7 @@ fn sync_table(table: &mut Vec<Entry>, next_id: &mut i32, wanted: &[Binding]) -> 
                 action: action.clone(),
             }),
             Err(err) => {
-                tracing::info!(error = %err, shortcut = %describe(*combo), "a shortcut is in use");
+                tracing::info!(error = %err, shortcut = %describe(Lang::En, *combo), "a shortcut is in use");
                 refused.push(*combo);
             }
         }
@@ -902,7 +906,7 @@ mod tests {
         for key in keys {
             let vk = egui_key_to_vk(key).expect("an accepted key has a code");
             assert_ne!(
-                key_name(vk),
+                key_name(Lang::En, vk),
                 format!("Key 0x{vk:02X}"),
                 "{key:?} has a code but no name"
             );
@@ -911,22 +915,45 @@ mod tests {
 
     #[test]
     fn a_shortcut_reads_the_way_it_is_printed() {
-        assert_eq!(describe(HotkeyConfig::default()), "Ctrl+Alt+V");
+        assert_eq!(describe(Lang::En, HotkeyConfig::default()), "Ctrl+Alt+V");
         assert_eq!(
-            describe(HotkeyConfig {
-                ctrl: false,
-                alt: false,
-                shift: true,
-                win: true,
-                key: 0x70,
-            }),
+            describe(
+                Lang::En,
+                HotkeyConfig {
+                    ctrl: false,
+                    alt: false,
+                    shift: true,
+                    win: true,
+                    key: 0x70,
+                }
+            ),
             "Shift+Win+F1"
         );
     }
 
+    /// Keys are written the way each language's keyboards and Windows'
+    /// own menus print them.
+    #[test]
+    fn a_shortcut_reads_the_way_each_language_prints_it() {
+        let combo = HotkeyConfig {
+            ctrl: true,
+            alt: false,
+            shift: true,
+            win: false,
+            key: u32::from(VK_SPACE.0),
+        };
+        assert_eq!(describe(Lang::En, combo), "Ctrl+Shift+Space");
+        assert_eq!(describe(Lang::De, combo), "Strg+Umschalt+Leertaste");
+        assert_eq!(describe(Lang::Fr, combo), "Ctrl+Maj+Espace");
+        assert_eq!(describe(Lang::Es, combo), "Ctrl+Mayús+Espacio");
+        assert_eq!(describe(Lang::Tr, combo), "Ctrl+Shift+Boşluk");
+        assert_eq!(describe(Lang::Tr, HotkeyConfig::default()), "Ctrl+Alt+V");
+        assert_eq!(describe(Lang::De, config(0xFF)), "Strg+Alt+Taste 0xFF");
+    }
+
     #[test]
     fn an_unknown_key_is_shown_as_its_code() {
-        assert_eq!(describe(config(0xFF)), "Ctrl+Alt+Key 0xFF");
+        assert_eq!(describe(Lang::En, config(0xFF)), "Ctrl+Alt+Key 0xFF");
     }
 
     #[test]

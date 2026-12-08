@@ -616,6 +616,70 @@ worker's queue is bounded and requests from a closed panel are skipped, so
 a stalled shell icon provider delays icons without piling up work; a
 process whose icon cannot be read keeps an initial tile.
 
+## Localization
+
+Every word the interface shows comes from one compiled-in table,
+`resonance-ui/src/i18n.rs`, in English, Turkish, German, French and Spanish.
+No i18n crate and no resource files: a lookup is two `match`es on a `Key`
+and a `Lang`, and the table is `&'static str` literals, which keeps the
+binary and the memory small.
+
+- **Language in effect.** `Settings.language` (`Language`: System, English,
+  Turkish, German, French or Spanish; `UiCommand::SetLanguage`) is stored
+  as `"system"` or a language code and read leniently: a document from
+  before the setting, an unknown code or a wrong type follows the system.
+  It travels with the other settings in an export and an import; an
+  import whose settings name no language it can read (every export from
+  before the setting) keeps the language in use rather than resetting it.
+  `SharedSettings` holds it next to the Windows display language, read once
+  at startup with `GetUserDefaultUILanguage` (primary language only, so
+  every regional variant counts; anything else is English), and
+  `SharedSettings::lang()` resolves the two. Tests always run with English
+  as the system language, so they read the same on every machine.
+- **Live switching.** Nothing caches a word. The panel looks every string
+  up as it draws, so a change shows on the next frame; the tray re-labels
+  its menu items on each event the icon receives, which always comes
+  before the menu opens; the widget composes its words as it repaints; a
+  toast is worded when it is raised, and the Save and Open dialogs when
+  they open. What the panel reports after the fact — an export's or
+  import's result, a shortcut notice — is kept as what happened
+  (`transfer::Message`, `NoticeText`) and worded when it is drawn, so a
+  report already on screen follows a language change too. Shortcut key
+  names are part of the table (`Strg+Umschalt` in German, `Maj` in French,
+  `Mayús` in Spanish); log lines keep the English names.
+- **Sentences, not fragments.** Numbers and names go in through numbered
+  placeholders that `i18n::fmt` fills, so each language orders them its own
+  way. Anything counted is a pair of keys, one and many, picked by
+  `i18n::pick` and filled by `i18n::count` or `i18n::count_in`: enough for
+  these five languages (Turkish uses the singular after any number; French
+  counts zero as singular). A test fails on a template that opens on a
+  count without being such a pair. Percentages go through
+  `i18n::percent` (`64%`, `%64`, `64 %`).
+- **Fit.** Each string fits its control at 100% DPI in every language; the
+  long ones are kept short by wording, and the places that cannot be (a
+  shortcut's name beside a long combination, a notice, the empty state's
+  title with a long device name) wrap to two lines instead of being cut.
+  `overlay::tests::every_view_fits_in_every_language` walks every view and
+  state in every language with the embedded face (wider than Segoe UI
+  Variable) and fails on any of the interface's own words cut short with an
+  ellipsis; the user's own data (device and file names) may still be.
+  The widget's and the toast's words are measured with GDI the same way.
+  `language_previews` and `widget_previews` draw them for a person to look
+  at.
+
+To add a string: add a `Key` to the `catalog!` table with all five
+languages, look it up with `i18n::tr` or `i18n::fmt` where it is drawn, and
+run the tests. They check that every key has text in every language, that
+the placeholders match English and are numbered from zero, that every view
+still fits, and that no capitalised string literal has been written into the
+interface's code outside the table (the few that are not words for the
+user are listed in `lib.rs`). To add a language: add a `Lang` variant (with
+its `Language` setting, its storage code in `resonance-state`'s
+`mod language`, its Windows primary language id in `Lang::from_langid` and
+its native name), add a column to `catalog!`, give every key its text, and
+add it to the language view's list; the compiler points at every match
+that needs it.
+
 ## Crate layout
 
 ```
@@ -624,7 +688,7 @@ resonance/
 ├── crates/
 │   ├── resonance-core/         audio core (COM), message types; no UI deps
 │   ├── resonance-state/        ProfileStore, reducer, repository; no COM deps
-│   ├── resonance-ui/           egui overlay, GDI corner widget, tray, hotkey, theme
+│   ├── resonance-ui/           egui overlay, GDI corner widget, tray, hotkey, theme, i18n
 │   └── resonance-app/          binary: wires threads, single-instance, autostart, logging
 └── docs/
     ├── ARCHITECTURE.md         this file

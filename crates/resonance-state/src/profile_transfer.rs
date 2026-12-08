@@ -1,6 +1,8 @@
 //! Profile export, import, and pruning without I/O.
 
-use crate::store::{AppRules, EndpointProfile, ProfileStore, Settings, SCHEMA_VERSION};
+use crate::store::{
+    AppRules, EndpointProfile, ProfileStore, ReadingNote, Settings, SCHEMA_VERSION,
+};
 use resonance_core::messages::{DataFlow, EndpointId, ProcessKey, MAX_DOCUMENT_BYTES};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -180,13 +182,22 @@ pub fn parse_import(text: &str) -> Result<ProfileStore, ImportError> {
     } else {
         WITHOUT_SETTINGS
     };
-    let store: ProfileStore = serde_json::from_value(json!({
+    let mut store: ProfileStore = serde_json::from_value(json!({
         "schema_version": schema_version,
         "endpoints": endpoints,
         "settings": settings,
         "apps": apps,
     }))
     .map_err(|_| ImportError::WrongFormat)?;
+    // Settings exported before the language setting existed say nothing
+    // about it; importing them must not reset the language in use.
+    store.settings.language_missing = ReadingNote(settings.is_some_and(|settings| {
+        settings
+            .get("language")
+            .and_then(Value::as_str)
+            .and_then(crate::store::language::from_code)
+            .is_none()
+    }));
     // Judged after the lenient reading, so a record it dropped is no reason
     // to accept the document.
     if !has_content(&store, settings.is_some()) {
@@ -407,7 +418,12 @@ pub fn apply_import_with(
                 .collect(),
         },
         settings: if import_settings && has_settings {
-            imported.settings.clone()
+            let mut settings = imported.settings.clone();
+            if settings.language_missing.0 {
+                settings.language = current.settings.language;
+                settings.language_missing = ReadingNote(false);
+            }
+            settings
         } else {
             current.settings.clone()
         },
@@ -562,6 +578,46 @@ mod tests {
             },
             ..ProfileStore::default()
         }
+    }
+
+    /// A file exported before the language setting existed says nothing
+    /// about the language, so importing its settings keeps the one in use;
+    /// a file that names one, "same as Windows" included, brings it.
+    #[test]
+    fn imported_settings_without_a_language_keep_the_current_one() {
+        use resonance_core::messages::Language;
+        let document = |settings: &str| {
+            format!(
+                r#"{{ "format": "resonance-profiles", "version": 1, "exported_at": 1,
+                    "store": {{ "schema_version": 2, "endpoints": {{}},
+                                "settings": {settings}, "apps": {{}} }} }}"#
+            )
+        };
+        let mut current = ProfileStore::default();
+        current.settings.language = Language::Turkish;
+
+        let old = parse_import(&document(r#"{ "autostart": true }"#)).unwrap();
+        for mode in [MergeMode::Merge, MergeMode::Replace] {
+            let (applied, _) = apply_import(&current, &old, mode, true);
+            assert_eq!(applied.settings.language, Language::Turkish, "{mode:?}");
+            assert!(applied.settings.autostart, "{mode:?}");
+            assert_eq!(applied.settings, {
+                let mut expected = old.settings.clone();
+                expected.language = Language::Turkish;
+                expected
+            });
+        }
+
+        for (code, language) in [("de", Language::German), ("system", Language::System)] {
+            let named = parse_import(&document(&format!(r#"{{ "language": "{code}" }}"#))).unwrap();
+            let (applied, _) = apply_import(&current, &named, MergeMode::Merge, true);
+            assert_eq!(applied.settings.language, language, "{code}");
+        }
+
+        // A value it cannot read is no language either.
+        let unreadable = parse_import(&document(r#"{ "language": 7 }"#)).unwrap();
+        let (applied, _) = apply_import(&current, &unreadable, MergeMode::Merge, true);
+        assert_eq!(applied.settings.language, Language::Turkish);
     }
 
     #[test]

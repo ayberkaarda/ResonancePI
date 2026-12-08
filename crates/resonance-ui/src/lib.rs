@@ -24,6 +24,7 @@ mod app;
 mod app_icon;
 mod file_dialog;
 mod hotkey;
+mod i18n;
 mod icon;
 mod layered;
 mod overlay;
@@ -36,18 +37,19 @@ mod transfer;
 mod tray;
 mod widget;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
 use resonance_core::messages::{
-    AccentId, DeviceHotkey, EndpointId, HotkeyConfig, ImportedSettings, ShortcutAction,
+    AccentId, DeviceHotkey, EndpointId, HotkeyConfig, ImportedSettings, Language, ShortcutAction,
     ShortcutSet, Snapshot, ThemeId, ThemeMode, UiCommand,
 };
 
 use app::{lock, ResonanceApp};
 use hotkey::HotkeyControl;
+use i18n::Lang;
 use overlay::{overlay_viewport, OverlayState};
 use switching::{Effect, PriorityTracker, Switcher};
 use theme::Appearance;
@@ -94,6 +96,8 @@ pub struct InitialSettings {
     pub theme_id: ThemeId,
     /// An accent that replaces the preset's own, if the user picked one.
     pub accent_override: Option<AccentId>,
+    /// The language the interface is shown in.
+    pub language: Language,
     /// The profile store's own files, which an export never writes over.
     pub protected_files: Vec<std::path::PathBuf>,
 }
@@ -107,15 +111,60 @@ pub(crate) struct SharedSettings {
     pub(crate) appearance: Appearance,
     pub(crate) autostart: AtomicBool,
     pub(crate) widget_visible: AtomicBool,
+    /// The language setting, as its place in [`Language::ALL`].
+    language: AtomicU8,
+    /// The Windows display language, read once at startup, which the
+    /// setting's "same as Windows" stands for.
+    system_lang: Lang,
 }
 
 impl SharedSettings {
+    /// Settings that follow the system language, taken here as English, so
+    /// whatever builds them reads the same on every machine.
     pub(crate) fn new(autostart: bool, widget_visible: bool, appearance: Appearance) -> Self {
         Self {
             appearance,
             autostart: AtomicBool::new(autostart),
             widget_visible: AtomicBool::new(widget_visible),
+            language: AtomicU8::new(0),
+            system_lang: Lang::En,
         }
+    }
+
+    /// The same, with a language setting and the system language it falls
+    /// back to.
+    pub(crate) fn with_language(mut self, language: Language, system_lang: Lang) -> Self {
+        self.set_language(language);
+        self.system_lang = system_lang;
+        self
+    }
+
+    /// The language setting.
+    pub(crate) fn language(&self) -> Language {
+        Language::ALL
+            .get(usize::from(self.language.load(Ordering::Relaxed)))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Changes the language setting. Returns whether it changed.
+    pub(crate) fn set_language(&self, language: Language) -> bool {
+        let index = Language::ALL
+            .iter()
+            .position(|choice| *choice == language)
+            .unwrap_or(0) as u8;
+        self.language.swap(index, Ordering::Relaxed) != index
+    }
+
+    /// The language the interface is drawn in now: the setting, or the
+    /// system language when the setting follows it.
+    pub(crate) fn lang(&self) -> Lang {
+        Lang::resolve(self.language(), self.system_lang)
+    }
+
+    /// The system language, which "same as Windows" stands for.
+    pub(crate) fn system_lang(&self) -> Lang {
+        self.system_lang
     }
 }
 
@@ -177,15 +226,18 @@ pub fn run(
     let waker: Waker = Arc::new(Mutex::new(None));
     let latest_snapshot: Arc<Mutex<Option<Snapshot>>> = Arc::new(Mutex::new(None));
     let exit_flags = ExitFlags::default();
-    let shared = Arc::new(SharedSettings::new(
-        initial.autostart,
-        initial.widget_visible,
-        Appearance::new(
-            initial.theme_mode,
-            initial.theme_id,
-            initial.accent_override,
-        ),
-    ));
+    let shared = Arc::new(
+        SharedSettings::new(
+            initial.autostart,
+            initial.widget_visible,
+            Appearance::new(
+                initial.theme_mode,
+                initial.theme_id,
+                initial.accent_override,
+            ),
+        )
+        .with_language(initial.language, i18n::system_lang()),
+    );
 
     // The toast that confirms a device shortcut. Its thread starts the first
     // time one is shown.
@@ -569,6 +621,7 @@ fn apply_imported_settings(context: &ImportedContext, settings: &ImportedSetting
     shared.appearance.set_mode(settings.theme_mode);
     shared.appearance.set_theme(settings.theme_id);
     shared.appearance.set_accent(settings.accent_override);
+    shared.set_language(settings.language);
     context.hotkey.replace(ShortcutSet {
         open_panel: settings.hotkey,
         cycle: settings.cycle_hotkey,
@@ -609,6 +662,7 @@ fn spawn_snapshot_bridge(context: BridgeContext) {
         .name("resonance-ui-bridge".into())
         .spawn(move || {
             let mut switcher = Switcher::new(latest_snapshot);
+            let shared = Arc::clone(&imported.shared);
             let mut settings = ImportedTracker { seen: 0 };
             let mut priority = PriorityTracker::default();
             loop {
@@ -616,6 +670,10 @@ fn spawn_snapshot_bridge(context: BridgeContext) {
                     Some(at) => crossbeam_channel::at(at),
                     None => crossbeam_channel::never(),
                 };
+                // Toasts are worded in the language in effect when they are
+                // raised.
+                let lang = shared.lang();
+                switcher.set_lang(lang);
                 let effects = crossbeam_channel::select! {
                     recv(snapshot_rx) -> msg => {
                         let Ok(snapshot) = msg else { break };
@@ -629,7 +687,7 @@ fn spawn_snapshot_bridge(context: BridgeContext) {
                         settings.snapshot(&imported, &newest);
                         // A switch a priority rule made is confirmed with
                         // the same toast a shortcut's is, worded for it.
-                        let ruled = priority.snapshot(&newest).map(Effect::Toast);
+                        let ruled = priority.snapshot(&newest, lang).map(Effect::Toast);
                         let mut effects = switcher.snapshot(newest, Instant::now());
                         effects.extend(ruled);
                         wake(&waker);
@@ -707,6 +765,7 @@ mod tests {
             theme_mode: ThemeMode::Light,
             theme_id: ThemeId::Forest,
             accent_override: Some(AccentId::Gold),
+            language: Language::Turkish,
         };
         let mut snapshot = test_support::empty_snapshot();
         let mut tracker = ImportedTracker { seen: 0 };
@@ -723,6 +782,8 @@ mod tests {
 
         assert_eq!(context.shared.appearance.theme(), ThemeId::Forest);
         assert_eq!(context.shared.appearance.accent(), Some(AccentId::Gold));
+        assert_eq!(context.shared.language(), Language::Turkish);
+        assert_eq!(context.shared.lang(), Lang::Tr);
         assert!(context.shared.autostart.load(Ordering::Relaxed));
         assert_eq!(context.hotkey.config(), combo(0x50));
         assert_eq!(context.hotkey.shortcuts().cycle, Some(combo(0x4E)));
@@ -735,6 +796,162 @@ mod tests {
         context.shared.appearance.set_theme(ThemeId::Ember);
         tracker.snapshot(&context, &snapshot);
         assert_eq!(context.shared.appearance.theme(), ThemeId::Ember);
+    }
+
+    /// The language setting is shared by every part of the interface, and
+    /// "same as Windows" reads as the system language it was given.
+    #[test]
+    fn the_language_setting_resolves_against_the_system_language() {
+        let appearance = || Appearance::new(ThemeMode::Dark, ThemeId::Violet, None);
+        let shared = SharedSettings::new(false, true, appearance());
+        assert_eq!(shared.language(), Language::System);
+        assert_eq!(shared.lang(), Lang::En, "tests read as English");
+
+        let shared = SharedSettings::new(false, true, appearance())
+            .with_language(Language::System, Lang::De);
+        assert_eq!(shared.lang(), Lang::De);
+        assert!(shared.set_language(Language::Spanish));
+        assert!(!shared.set_language(Language::Spanish), "no change");
+        assert_eq!(shared.language(), Language::Spanish);
+        assert_eq!(shared.lang(), Lang::Es);
+        assert!(shared.set_language(Language::System));
+        assert_eq!(shared.lang(), Lang::De);
+        for language in Language::ALL {
+            shared.set_language(language);
+            assert_eq!(shared.language(), language);
+        }
+    }
+
+    /// The interface's code, without its tests. A checkout may use either
+    /// line ending, so the markers are matched with LF and with CRLF.
+    fn production_code(source: &str) -> &str {
+        ["mod tests {", "pub(crate) mod "]
+            .iter()
+            .flat_map(|module| {
+                [
+                    format!("\n#[cfg(test)]\n{module}"),
+                    format!("\r\n#[cfg(test)]\r\n{module}"),
+                ]
+            })
+            .filter_map(|marker| source.find(&marker))
+            .min()
+            .map_or(source, |end| &source[..end])
+    }
+
+    #[test]
+    fn production_code_ends_before_tests_with_either_line_ending() {
+        let lf = "fn real() {}\n#[cfg(test)]\nmod tests {\n    \"Test\"\n}\n";
+        let crlf = lf.replace('\n', "\r\n");
+        assert_eq!(production_code(lf), "fn real() {}");
+        assert_eq!(production_code(&crlf), "fn real() {}");
+    }
+
+    /// The string literals in `code`, outside comments.
+    fn string_literals(code: &str) -> Vec<String> {
+        let mut literals = Vec::new();
+        for line in code.lines() {
+            let line = line.trim_start();
+            if line.starts_with("//") {
+                continue;
+            }
+            // A double quote in a character literal opens no string.
+            let line = line.replace("'\"'", "'q'");
+            let mut chars = line.chars();
+            while let Some(c) = chars.next() {
+                if c != '"' {
+                    continue;
+                }
+                let mut literal = String::new();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => {
+                            literal.push(c);
+                            literal.extend(chars.next());
+                        }
+                        '"' => break,
+                        c => literal.push(c),
+                    }
+                }
+                literals.push(literal);
+            }
+        }
+        literals
+    }
+
+    /// Every word the user reads comes from the catalog in `i18n`. In this
+    /// crate the user's words are written in sentence case and its own
+    /// (identifiers, log lines, internal errors) are not, so a capitalised
+    /// string literal in the interface's code is a word that skipped the
+    /// catalog, unless it is one of the few names below that are the same in
+    /// every language or never shown.
+    #[test]
+    fn user_facing_words_live_only_in_the_catalog() {
+        const SOURCES: &[(&str, &str)] = &[
+            ("app.rs", include_str!("app.rs")),
+            ("app_icon.rs", include_str!("app_icon.rs")),
+            ("file_dialog.rs", include_str!("file_dialog.rs")),
+            ("hotkey.rs", include_str!("hotkey.rs")),
+            ("icon.rs", include_str!("icon.rs")),
+            ("layered.rs", include_str!("layered.rs")),
+            ("lib.rs", include_str!("lib.rs")),
+            ("overlay.rs", include_str!("overlay.rs")),
+            ("pump.rs", include_str!("pump.rs")),
+            ("switching.rs", include_str!("switching.rs")),
+            ("theme.rs", include_str!("theme.rs")),
+            ("theme_presets.rs", include_str!("theme_presets.rs")),
+            ("toast.rs", include_str!("toast.rs")),
+            ("transfer.rs", include_str!("transfer.rs")),
+            ("tray.rs", include_str!("tray.rs")),
+            ("widget.rs", include_str!("widget.rs")),
+        ];
+        const ALLOWED: &[&str] = &[
+            // The product's name, the same in every language.
+            "Resonance",
+            // Where the system font is looked for.
+            "WINDIR",
+            "Fonts",
+            "SegUIVar.ttf",
+            // Window classes and a font face: never shown as text.
+            "ResonanceCornerWidget",
+            "ResonanceToast",
+            "ResonanceTrayThemeListener",
+            "Segoe UI Variable Text",
+            "Segoe UI",
+            // Errors that only reach the log.
+            "COM could not be initialised: {}",
+            // Where Windows keeps its light/dark preference.
+            // (as written in the source, escapes and all)
+            r"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            "AppsUseLightTheme",
+            "SystemUsesLightTheme",
+            // Packaged application ids in the icon loader's test fixtures.
+            "Vendor.MusicApp_abc!App",
+            "Vendor.VideoApp_abc!App",
+        ];
+        let mut found = Vec::new();
+        for (file, source) in SOURCES {
+            for literal in string_literals(production_code(source)) {
+                let mut chars = literal.chars();
+                let capitalised = chars.next().is_some_and(|c| c.is_ascii_uppercase())
+                    && chars.next().is_some_and(char::is_lowercase);
+                if capitalised && !ALLOWED.contains(&literal.as_str()) {
+                    found.push(format!("{file}: {literal:?}"));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "words for the user belong in i18n.rs:\n{}",
+            found.join("\n")
+        );
+    }
+
+    /// The guard above notices a word that skipped the catalog.
+    #[test]
+    fn the_catalog_guard_finds_a_stray_word() {
+        let source = "fn f() {\n    // \"Commented out\"\n    label(\"Back to apps\", '\"');\n}\n";
+        let literals = string_literals(production_code(source));
+        assert_eq!(literals, ["Back to apps"]);
     }
 }
 

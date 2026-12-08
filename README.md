@@ -107,6 +107,15 @@ Settings › Profiles keeps the saved levels safe and tidy:
   anything playing are never removed this way. A saved level not playing
   right now shows when its application was last seen.
 
+## Language
+
+The overlay, the corner icon, the tray menu, the toasts and the file
+dialogs speak English, Turkish, German, French and Spanish. Resonance
+follows the Windows display language and falls back to English for any
+other; Settings › Language pins one of the five instead, each listed by
+its own name. A change applies at once, everywhere, without a restart, and
+travels with the settings in an export.
+
 Two additional command-line modes exist for diagnosing the backend without
 any UI — `resonance-app --run` and `resonance-app --dump-events` — see
 `resonance-app --help` for details; they are development tools, not part

@@ -860,10 +860,17 @@ mod tests {
 
     #[test]
     fn the_accent_list_matches_the_accent_ids() {
-        for accent in AccentId::ALL {
-            assert_eq!(accent_choice(accent).name, accent.name());
-        }
         assert_eq!(ACCENTS.len(), AccentId::ALL.len());
+        let colours: Vec<_> = AccentId::ALL
+            .into_iter()
+            .map(|accent| accent_colour(accent, Variant::Dark))
+            .collect();
+        for (index, colour) in colours.iter().enumerate() {
+            assert!(
+                !colours[..index].contains(colour),
+                "{index} repeats a colour"
+            );
+        }
     }
 
     #[test]

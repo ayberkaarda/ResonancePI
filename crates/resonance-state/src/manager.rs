@@ -1243,6 +1243,13 @@ impl StateManager {
                 self.mark_dirty();
                 Vec::new()
             }
+            // The language too; resolving "follow the system" against the
+            // Windows display language is the UI's job.
+            UiCommand::SetLanguage(language) => {
+                self.store.settings.language = language;
+                self.mark_dirty();
+                Vec::new()
+            }
             // Whether the corner widget is on screen is likewise a persisted
             // preference; the native window it refers to is owned by the UI
             // layer, which shows or hides it before sending this.
@@ -2864,6 +2871,7 @@ fn imported_settings(settings: &Settings) -> ImportedSettings {
         theme_mode: settings.theme_mode,
         theme_id: settings.theme_id,
         accent_override: settings.accent_override,
+        language: settings.language,
     }
 }
 
@@ -3764,6 +3772,18 @@ mod tests {
         let out = m.handle_ui_command(UiCommand::SetAccent(None));
         assert!(out.is_empty());
         assert_eq!(m.settings().accent_override, None);
+    }
+
+    #[test]
+    fn ui_set_language_updates_settings_and_dirties_the_store() {
+        use resonance_core::messages::Language;
+        let mut m = manager();
+        assert_eq!(m.settings().language, Language::System);
+
+        let out = m.handle_ui_command(UiCommand::SetLanguage(Language::Turkish));
+        assert!(out.is_empty());
+        assert_eq!(m.settings().language, Language::Turkish);
+        assert!(m.is_dirty());
     }
 
     #[test]
@@ -5266,6 +5286,7 @@ mod tests {
         );
         store.settings.autostart = false;
         store.settings.theme_id = resonance_core::messages::ThemeId::Forest;
+        store.settings.language = resonance_core::messages::Language::German;
         profile_transfer::export_document(&store, with_settings, 1)
     }
 
@@ -5440,7 +5461,15 @@ mod tests {
         let settings = outcome.unwrap().settings.expect("settings were imported");
         assert!(!settings.autostart);
         assert_eq!(settings.theme_id, resonance_core::messages::ThemeId::Forest);
+        assert_eq!(
+            settings.language,
+            resonance_core::messages::Language::German
+        );
         assert!(!m.settings().autostart);
+        assert_eq!(
+            m.settings().language,
+            resonance_core::messages::Language::German
+        );
         assert_eq!(
             m.settings().theme_mode,
             resonance_core::messages::ThemeMode::System,
