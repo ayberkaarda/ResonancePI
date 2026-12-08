@@ -12,7 +12,7 @@
 [![cargo deny](https://img.shields.io/github/check-runs/ayberkaarda/ResonancePI/main?nameFilter=cargo%20deny&label=cargo%20deny)](https://github.com/ayberkaarda/ResonancePI/actions/workflows/ci.yml)
 [![Lisans: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#lisans)
 
-<img src="docs/images/hero-panel-tr.png" alt="Yan yana iki Resonance paneli. Solda, koyu: Kulaklık çıkışında Spotify, Discord ve Firefox ses düzeyi kaydırıcılarıyla, şu an çalmayan Zoom için kayıtlı bir ses düzeyi. Sağda, açık: aynı panelde Spotify’ın kuralları açık, Ses düzeyini kilitle açık ve Çıkış listesinde Varsayılan, Hoparlörler, Kulaklık ve USB Kulaklık Seti" width="900">
+<img src="docs/images/hero-panel-tr.png" alt="Yan yana iki Resonance paneli. Solda, koyu: Kulaklık çıkışında Spotify, Discord ve Chrome ses düzeyi kaydırıcılarıyla, şu an çalmayan Microsoft Edge için kayıtlı bir ses düzeyi. Sağda, açık: aynı panelde Spotify’ın kuralları açık, Ses düzeyini kilitle açık ve Çıkış listesinde Varsayılan, Hoparlörler, Kulaklık ve USB Kulaklık Seti" width="900">
 
 </div>
 
@@ -90,19 +90,19 @@ Windows geri çağrılarını kendi iş parçacıklarında yapar; bu geri çağr
 
 ## Ekran görüntüleri
 
-Görüntülerin hepsi, hiçbir pencere açılmadan, uygulamanın kendi çizim koduyla (egui paneli kendi üçgenlerinden CPU’da, köşe simgesi ve bildirim GDI ile) örnek cihaz ve uygulamalarla ekran dışında çizildi; örnekte uygulama simgesi olmadığından simgeler baş harf kutuları olarak görünür. `crates/resonance-ui` içindeki `readme_previews`, `readme_widget_previews` ve `readme_toast_previews` testleri üretir.
+Görüntülerin hepsi, hiçbir pencere açılmadan, uygulamanın kendi çizim koduyla (egui paneli kendi üçgenlerinden CPU’da, köşe simgesi ve bildirim GDI ile) örnek bir makineden ekran dışında çizildi; uygulama simgeleri, görüntülerin üretildiği bilgisayarda kurulu programlardan okunur. `crates/resonance-ui` içindeki `readme_previews`, `readme_widget_previews` ve `readme_toast_previews` testleri üretir.
 
 ### Panel, çıkışlar
 
 | Açık | Koyu |
 |---|---|
-| ![Kulaklık çıkışında panel: kilitli ses düzeyiyle Spotify, Discord, henüz kaydedilmemiş Firefox ve kayıtlı ama çalmayan Zoom, açık](docs/images/panel-outputs-tr-light.png) | ![Kulaklık çıkışında panel, koyu](docs/images/panel-outputs-tr-dark.png) |
+| ![Kulaklık çıkışında panel: kilitli ses düzeyiyle Spotify, Discord, henüz kaydedilmemiş Chrome ve kayıtlı ama çalmayan Microsoft Edge, açık](docs/images/panel-outputs-tr-light.png) | ![Kulaklık çıkışında panel, koyu](docs/images/panel-outputs-tr-dark.png) |
 
 ### Panel, girişler
 
 | Açık | Koyu |
 |---|---|
-| ![Varsayılan mikrofonun giriş görünümü: aynı düzeyde kayıt yapan Discord ve Firefox ve mikrofonun tek bir ses düzeyi olduğunu söyleyen not, açık](docs/images/panel-inputs-tr-light.png) | ![Varsayılan mikrofonun giriş görünümü, koyu](docs/images/panel-inputs-tr-dark.png) |
+| ![Varsayılan mikrofonun giriş görünümü: aynı düzeyde kayıt yapan Discord ve Chrome ve mikrofonun tek bir ses düzeyi olduğunu söyleyen not, açık](docs/images/panel-inputs-tr-light.png) | ![Varsayılan mikrofonun giriş görünümü, koyu](docs/images/panel-inputs-tr-dark.png) |
 
 ### Uygulama kuralları: ses kilidi ve çıkış
 
