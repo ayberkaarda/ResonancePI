@@ -13,12 +13,14 @@
 //! - `--overlay`: start the full backend and hand its command sender and
 //!   snapshot receiver to `resonance_ui::run`, which owns the tray icon,
 //!   the global keyboard shortcut, and the overlay window itself. This is
-//!   the real application; the other two modes exist for debugging.
+//!   the real application, and what runs when no argument is given (a
+//!   double-click, the WinGet alias, a Start menu shortcut); the other two
+//!   modes exist for debugging.
 //!
 //! The binary is a GUI-subsystem program, so starting it from Explorer or
-//! the autostart entry opens no console window. Every invocation except
-//! `--overlay` attaches to the console of the terminal that started it
-//! before printing anything; see [`console`].
+//! the autostart entry opens no console window. Every invocation except the
+//! overlay (`--overlay` or no arguments) attaches to the console of the
+//! terminal that started it before printing anything; see [`console`].
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -47,9 +49,12 @@ const USAGE: &str = "\
 resonance-app
 
 USAGE:
-    resonance-app --dump-events
-    resonance-app --run
+    resonance-app
     resonance-app --overlay
+    resonance-app --run
+    resonance-app --dump-events
+
+With no arguments, Resonance starts the tray app, exactly like --overlay.
 
 OPTIONS:
     --dump-events    Start the audio core only, then stream audio device and
@@ -60,7 +65,8 @@ OPTIONS:
                      and snapshot revisions, until `quit`. No overlay/tray UI:
                      this is for backend verification only.
     --overlay        Start the full backend and the overlay/tray UI. This is
-                     the real application.
+                     the real application, and the default when no argument
+                     is given.
     -h, --help       Show this message.
 
 ENVIRONMENT:
@@ -112,8 +118,6 @@ enum Invocation {
     /// An argument that is not recognised: report it with the usage text and
     /// fail.
     UnknownArgument(String),
-    /// No mode was given: report it with the usage text and fail.
-    NoMode,
     /// Start the given mode.
     Start(Mode),
 }
@@ -133,8 +137,7 @@ impl Invocation {
             Invocation::Start(Mode::Overlay) => false,
             Invocation::Start(Mode::DumpEvents | Mode::Run)
             | Invocation::Help
-            | Invocation::UnknownArgument(_)
-            | Invocation::NoMode => true,
+            | Invocation::UnknownArgument(_) => true,
         }
     }
 
@@ -161,14 +164,19 @@ enum Verdict {
 /// Decides whether an invocation that attaches to the console can go ahead
 /// with the streams it ended up with.
 ///
-/// Without output (no parent console and no redirect, as with a
-/// double-click) there is nobody to tell anything, so it exits quietly; see
+/// Without output (no parent console and no redirect, as with `--help` run
+/// from a shortcut) there is nobody to tell anything, so it exits quietly; see
 /// the `console` module for why this is not a message box. With output but
 /// no input — a parent without a console that redirected only the output,
 /// such as a scheduler or a script host — `--run` reports that it needs a
 /// console and exits, rather than allocating a console window of its own.
+///
+/// An invocation that does not attach (the overlay) always goes ahead: it
+/// needs no console, and reports a fatal error in a message box.
 fn console_verdict(invocation: &Invocation, streams: console::Streams) -> Verdict {
-    if !streams.output {
+    if !invocation.attaches_console() {
+        Verdict::Proceed
+    } else if !streams.output {
         Verdict::ExitQuietly
     } else if invocation.needs_input() && !streams.input {
         Verdict::NoInput
@@ -179,7 +187,9 @@ fn console_verdict(invocation: &Invocation, streams: console::Streams) -> Verdic
 
 /// Reads the arguments (without the program name). `--help` wins as soon as
 /// it is seen and an unknown argument fails as soon as it is seen, whichever
-/// comes first; of several modes the last one given is started.
+/// comes first; of several modes the last one given is started. No arguments
+/// at all (a double-click, the WinGet alias, a Start menu shortcut) start the
+/// overlay, exactly like `--overlay`, which the autostart entry passes.
 fn parse_args(args: impl IntoIterator<Item = String>) -> Invocation {
     let mut mode = None;
     for arg in args {
@@ -191,7 +201,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Invocation {
             _ => return Invocation::UnknownArgument(arg),
         }
     }
-    mode.map_or(Invocation::NoMode, Invocation::Start)
+    Invocation::Start(mode.unwrap_or(Mode::Overlay))
 }
 
 fn main() -> ExitCode {
@@ -223,10 +233,6 @@ fn main() -> ExitCode {
                 io::stderr(),
                 &format!("error: unknown argument `{arg}`\n\n{USAGE}"),
             );
-            return ExitCode::FAILURE;
-        }
-        Invocation::NoMode => {
-            write_ignoring_errors(io::stderr(), &format!("error: no mode selected\n\n{USAGE}"));
             return ExitCode::FAILURE;
         }
     };
@@ -883,8 +889,14 @@ mod tests {
     }
 
     #[test]
-    fn no_arguments_selects_no_mode() {
-        assert_eq!(parse(&[]), Invocation::NoMode);
+    fn no_arguments_starts_the_overlay_like_the_overlay_flag() {
+        // A double-click, the WinGet alias or a Start menu shortcut passes
+        // no arguments; autostart passes `--overlay`. Both start the app.
+        let no_arguments = parse(&[]);
+        assert_eq!(no_arguments, Invocation::Start(Mode::Overlay));
+        assert_eq!(no_arguments, parse(&["--overlay"]));
+        assert!(!no_arguments.attaches_console());
+        assert!(!no_arguments.needs_input());
     }
 
     #[test]
@@ -936,12 +948,24 @@ mod tests {
         assert!(!Invocation::Start(Mode::DumpEvents).needs_input());
         assert!(!Invocation::Start(Mode::Overlay).needs_input());
         assert!(!Invocation::Help.needs_input());
-        assert!(!Invocation::NoMode.needs_input());
     }
 
     #[test]
     fn the_console_verdict_follows_the_streams_available() {
         let streams = |output, input| console::Streams { output, input };
+
+        // The overlay, started with no arguments or with `--overlay`, never
+        // needs a console: it goes ahead with no streams at all.
+        for overlay in [parse(&[]), parse(&["--overlay"])] {
+            assert_eq!(
+                console_verdict(&overlay, streams(false, false)),
+                Verdict::Proceed
+            );
+            assert_eq!(
+                console_verdict(&overlay, streams(true, false)),
+                Verdict::Proceed
+            );
+        }
         let run = Invocation::Start(Mode::Run);
         let dump = Invocation::Start(Mode::DumpEvents);
 
@@ -986,7 +1010,6 @@ mod tests {
         assert!(Invocation::Start(Mode::Run).attaches_console());
         assert!(Invocation::Start(Mode::DumpEvents).attaches_console());
         assert!(Invocation::Help.attaches_console());
-        assert!(Invocation::NoMode.attaches_console());
         assert!(Invocation::UnknownArgument("--bogus".to_string()).attaches_console());
     }
 

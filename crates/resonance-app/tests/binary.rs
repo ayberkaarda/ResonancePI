@@ -3,7 +3,8 @@
 //! Cargo builds the binary as it ships (not as a test harness) before these
 //! run, so the subsystem read here is the one Explorer and the autostart
 //! entry see. Only the help and argument-error paths are started: they print
-//! and exit before any window, audio or backend work could begin.
+//! and exit before any window, audio or backend work could begin. The call
+//! with no arguments is never made, because it starts the overlay.
 
 use std::process::Command;
 
@@ -60,9 +61,17 @@ fn an_unknown_argument_reaches_a_redirected_stderr() {
 }
 
 #[test]
-fn no_arguments_reports_that_no_mode_was_selected() {
-    let output = Command::new(EXE).output().expect("run with no arguments");
-    assert!(!output.status.success(), "{output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("no mode selected"), "{stderr}");
+fn help_after_a_mode_prints_the_usage_and_starts_nothing() {
+    // No arguments now start the overlay, so that call is never made here:
+    // tests start no UI. `--help` after a mode wins over it instead.
+    let output = Command::new(EXE)
+        .args(["--overlay", "--help"])
+        .output()
+        .expect("run --overlay --help");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("With no arguments, Resonance starts the tray app"),
+        "{stdout}"
+    );
 }
