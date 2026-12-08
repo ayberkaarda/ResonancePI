@@ -34,14 +34,14 @@
 //!
 //! # No parent console
 //!
-//! Started without a console and without redirected output (for example by
-//! double-clicking the executable, which gives it no arguments), there is
-//! nowhere for the text to go. The process then exits quietly with a
-//! failure code instead of showing a message box: the executable is not
-//! meant to be started that way (the release is started with `--overlay`,
-//! which the autostart entry and any shortcut use), and a message box would
-//! be one more window, string table entry and focus-taking code path to
-//! maintain for a case that only a developer reaches.
+//! A double-click passes no arguments and starts the overlay, which never
+//! attaches. A console invocation started without a console and without
+//! redirected output (for example a shortcut to `--help` or `--run`) has
+//! nowhere for its text to go. The process then exits quietly with a
+//! failure code instead of showing a message box: the developer modes are
+//! not meant to be started that way, and a message box would be one more
+//! window, string table entry and focus-taking code path to maintain for a
+//! case that only a developer reaches.
 //!
 //! A parent without a console may still redirect the output and leave the
 //! input missing (a scheduler, an IDE runner, a script host). `--run` reads
