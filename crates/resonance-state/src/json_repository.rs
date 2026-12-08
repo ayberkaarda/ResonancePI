@@ -233,13 +233,21 @@ impl ProfileRepository for JsonFileRepository {
 /// everything a save of `store` would write, laid out the same way.
 ///
 /// The comparison is of parsed JSON, so whitespace and key order never count.
-/// Keys the document has and this build does not write (a later release's)
-/// are left out of it as well: they are dropped on the next real change, as
-/// before. What does count is a key this build writes that the document
-/// lacks or holds differently: a schema 3 document from before recording
-/// devices had a key of their own keeps a microphone under `endpoints`, where
-/// the release before them would read it as an output.
+/// Keys the document has and this build does not write (a later release's),
+/// at any depth and inside list entries too, are left out of it as well:
+/// they are dropped on the next real change, as before. What does count is a
+/// key this build writes that the document lacks or holds differently: a
+/// schema 3 document from before recording devices had a key of their own
+/// keeps a microphone under `endpoints`, where the release before them would
+/// read it as an output.
+///
+/// A document of a newer schema than this build's is always taken as
+/// current: this build reads a value it does not know as its default, and
+/// writing that back at once would overwrite the newer release's choice.
 fn layout_is_current(text: &str, store: &ProfileStore) -> bool {
+    if store.schema_version > crate::store::SCHEMA_VERSION {
+        return true;
+    }
     let written = serde_json::to_string(store)
         .and_then(|json| serde_json::from_str::<serde_json::Value>(&json));
     match (serde_json::from_str::<serde_json::Value>(text), written) {
@@ -249,9 +257,17 @@ fn layout_is_current(text: &str, store: &ProfileStore) -> bool {
 }
 
 /// Whether `stored` holds every key of `written`, recursively, with the same
-/// value. Anything but an object must be equal.
+/// value. Lists must be as long and match entry by entry; anything but an
+/// object or a list must be equal.
 fn covers(stored: &serde_json::Value, written: &serde_json::Value) -> bool {
     match (stored, written) {
+        (serde_json::Value::Array(stored), serde_json::Value::Array(written)) => {
+            stored.len() == written.len()
+                && stored
+                    .iter()
+                    .zip(written)
+                    .all(|(existing, value)| covers(existing, value))
+        }
         (serde_json::Value::Object(stored), serde_json::Value::Object(written)) => {
             written.iter().all(|(key, value)| {
                 stored
@@ -546,6 +562,77 @@ mod tests {
         fs::write(dir.store_path(), later.to_string()).expect("write");
         let fresh = JsonFileRepository::new(dir.store_path());
         assert!(!crate::manager::StateManager::new(&fresh).is_dirty());
+    }
+
+    /// A later release's key inside a list entry (a priority device, a
+    /// device shortcut) is an unknown key like any other: it does not make
+    /// the file read as laid out differently, so it is not stripped at once.
+    #[test]
+    fn a_later_release_s_keys_inside_list_entries_are_left_alone() {
+        let dir = TempDir::new("list-entry-keys");
+        let repo = JsonFileRepository::new(dir.store_path());
+        let mut store = sample_store(0.25);
+        store.schema_version = crate::store::SCHEMA_VERSION;
+        store
+            .settings
+            .device_priority
+            .outputs
+            .devices
+            .push(crate::store::PriorityEntry {
+                id: EndpointId::from("{endpoint-guid}"),
+                name: "Headphones".to_string(),
+            });
+        repo.save(&store).expect("save");
+
+        let mut later: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.store_path()).unwrap()).unwrap();
+        later["settings"]["device_priority"]["outputs"]["devices"][0]["later"] =
+            serde_json::json!("kept");
+        fs::write(dir.store_path(), later.to_string()).expect("write");
+        let fresh = JsonFileRepository::new(dir.store_path());
+        let manager = crate::manager::StateManager::new(&fresh);
+        assert!(!manager.is_dirty());
+        assert!(!fresh.needs_rewrite());
+
+        // A list that differs in length or in a known value still counts.
+        assert!(covers(
+            &serde_json::json!([{ "a": 1, "b": 2 }]),
+            &serde_json::json!([{ "a": 1 }])
+        ));
+        assert!(!covers(
+            &serde_json::json!([{ "a": 1 }]),
+            &serde_json::json!([{ "a": 2 }])
+        ));
+        assert!(!covers(
+            &serde_json::json!([{ "a": 1 }]),
+            &serde_json::json!([{ "a": 1 }, { "a": 1 }])
+        ));
+    }
+
+    /// A file of a newer schema than this build knows (a downgrade) is not
+    /// written again on load, even where this build reads a value it does
+    /// not know as its default: the newer value stays on disk until
+    /// something really changes.
+    #[test]
+    fn a_newer_schema_file_is_not_rewritten_on_load() {
+        let dir = TempDir::new("newer-schema");
+        let repo = JsonFileRepository::new(dir.store_path());
+        let mut store = sample_store(0.25);
+        store.schema_version = crate::store::SCHEMA_VERSION;
+        repo.save(&store).expect("save");
+
+        let mut newer: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.store_path()).unwrap()).unwrap();
+        newer["schema_version"] = serde_json::json!(crate::store::SCHEMA_VERSION + 1);
+        newer["settings"]["theme_mode"] = serde_json::json!("a-later-mode");
+        let text = newer.to_string();
+        fs::write(dir.store_path(), &text).expect("write");
+
+        let fresh = JsonFileRepository::new(dir.store_path());
+        let manager = crate::manager::StateManager::new(&fresh);
+        assert!(!fresh.needs_rewrite());
+        assert!(!manager.is_dirty());
+        assert_eq!(fs::read_to_string(dir.store_path()).unwrap(), text);
     }
 
     /// The oldest files (schema 1) go through both steps at once: their
