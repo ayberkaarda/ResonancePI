@@ -892,4 +892,40 @@ mod tests {
             }
         }
     }
+
+    /// Draws the switch toast for the README, in the default preset's light
+    /// and dark tables, in English and Turkish, with its transparency. Off
+    /// by default; run with
+    /// `RESONANCE_PREVIEW_DIR=<dir> cargo test -p resonance-ui readme_toast_previews -- --ignored`.
+    #[test]
+    #[ignore = "writes preview images; run by hand"]
+    fn readme_toast_previews() {
+        use crate::i18n::{tr, Key, Lang};
+        let Some(dir) = std::env::var_os("RESONANCE_PREVIEW_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("preview directory");
+        for (lang, suffix, device) in [
+            (Lang::En, "", "USB Headset (USB Audio Device)"),
+            (Lang::Tr, "-tr", "USB Kulaklık Seti (USB Ses Aygıtı)"),
+        ] {
+            let content = ToastContent {
+                caption: tr(lang, Key::ToastOutputDevice).to_owned(),
+                title: device.to_owned(),
+                tone: Tone::Switched,
+            };
+            for (name, variant) in [("light", Variant::Light), ("dark", Variant::Dark)] {
+                let palette = preset_palette(ThemeId::Violet, variant);
+                let frame = compose(&content, palette, measure(&content));
+                let pixels = crate::layered::render_offscreen(&frame).expect("rendered");
+                crate::layered::write_png(
+                    &dir.join(format!("toast{suffix}-{name}.png")),
+                    frame.canvas.width,
+                    frame.canvas.height,
+                    &crate::layered::straight_rgba(&pixels),
+                );
+            }
+        }
+    }
 }

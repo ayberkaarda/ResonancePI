@@ -559,6 +559,40 @@ pub(crate) fn write_bmp(
     std::fs::write(path, out).expect("preview written");
 }
 
+/// Writes a PNG of `width` by `height` from straight (not premultiplied)
+/// RGBA rows, top down. For the images the README shows.
+#[cfg(test)]
+pub(crate) fn write_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) {
+    let file = std::fs::File::create(path).expect("preview created");
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::High);
+    let mut writer = encoder.write_header().expect("PNG header");
+    writer.write_image_data(rgba).expect("PNG written");
+}
+
+/// Premultiplied BGRA, as [`render_offscreen`] returns it, turned into the
+/// straight RGBA a PNG holds.
+#[cfg(test)]
+pub(crate) fn straight_rgba(bgra: &[u8]) -> Vec<u8> {
+    bgra.as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|px| {
+            let a = px[3];
+            let straight = |c: u8| {
+                if a == 0 {
+                    0
+                } else {
+                    ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8
+                }
+            };
+            [straight(px[2]), straight(px[1]), straight(px[0]), a]
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
