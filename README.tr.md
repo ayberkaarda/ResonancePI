@@ -45,36 +45,36 @@ geri gelir:
 
 <img src="docs/screenshots/panel.png" alt="Cihaz sekmelerini ve uygulama başına ses kaydırıcısını gösteren tam overlay paneli" width="320">
 
-Panelin başlık çubuğundaki **Output / Input** anahtarı aynı görünümü kayıt
+Panelin başlık çubuğundaki **Çıkış / Giriş** anahtarı aynı görünümü kayıt
 cihazlarına çevirir: her mikrofon için bir sekme, ondan kayıt yapan
 uygulamalar ve seviyeleri ile sessize alma durumları, ve mikrofonu
-varsayılan giriş yapan "Make default". Windows uygulama başına ayrı bir
+varsayılan giriş yapan "Varsayılan yap". Windows uygulama başına ayrı bir
 mikrofon seviyesi tutmaz: bir uygulamanın giriş seviyesi mikrofonun kendi
-seviyesidir, biri oynayınca hepsi oynar. Input görünümü bunu açıkça söyler;
+seviyesidir, biri oynayınca hepsi oynar. Giriş görünümü bunu açıkça söyler;
 bu seviyeler yalnızca elle değiştirilir, asla kaydedilmez, geri yüklenmez ya
 da kilitlenmez. Köşe widget'ı, tepsi ve cihaz kısayolları çıkışlarda
 kalır.
 
 İkonu basılı tutup ekranda istediğiniz yere sürükleyebilirsiniz; bu konum
-yeniden başlatmalar arasında hatırlanır. Sağ tıklayıp "Hide icon" seçerek
-gizleyebilir, tepsi menüsündeki "Show corner icon" öğesinden ya da panelin
-ayarlarından geri getirebilirsiniz. "Start with Windows" (tepsi menüsünde
-ya da ayarlarda) oturum açılışında otomatik başlatır. Ayarlardaki Theme
-satırı Appearance görünümünü açar: altı renk teması (Violet, Midnight,
-Graphite, Sakura, Ember, Forest), isteğe bağlı bir vurgu rengi ve "Follow
-Windows light/dark" ya da sabit Light veya Dark. Değişiklikler panele, köşe
-ikonuna ve tepsi ikonuna anında uygulanır.
+yeniden başlatmalar arasında hatırlanır. Sağ tıklayıp "Simgeyi gizle"
+seçerek gizleyebilir, tepsi menüsündeki "Köşe simgesini göster" öğesinden ya
+da panelin ayarlarından geri getirebilirsiniz. "Windows ile başlat" (tepsi
+menüsünde ya da ayarlarda) oturum açılışında otomatik başlatır. Ayarlardaki
+Tema satırı Görünüm sayfasını açar: altı renk teması (Mor, Gece, Grafit,
+Sakura, Kor, Orman), isteğe bağlı bir vurgu rengi ve "Windows’un açık/koyu
+modunu izle" ya da sabit Açık veya Koyu. Değişiklikler panele, köşe ikonuna
+ve tepsi ikonuna anında uygulanır.
 
 Yukarıdaki ekran görüntüleri güncel görsel tasarımdan öncesine aittir ve
 yenilenecektir.
 
 ## Cihaz önceliği
 
-Ayarlar › Device priority varsayılan cihazı sizin yerinize değiştirir.
+Ayarlar › Cihaz önceliği varsayılan cihazı sizin yerinize değiştirir.
 Çıkışlar için bir liste, girişler için bir liste tutun (görünümün başlık
-çubuğundaki **Output / Input** anahtarı), her birinde en çok istediğiniz
-cihaz en üstte olsun, ve "Switch outputs automatically" (ya da inputs)
-seçeneğini açın. Listedeki bir cihaz takıldığında, kullanılabilir hale
+çubuğundaki **Çıkış / Giriş** anahtarı), her birinde en çok istediğiniz
+cihaz en üstte olsun, ve "Çıkışı otomatik değiştir" (ya da "Girişi otomatik
+değiştir") seçeneğini açın. Listedeki bir cihaz takıldığında, kullanılabilir hale
 geldiğinde ya da varsayılan cihaz gittiğinde, listedeki bağlı ilk cihaz
 varsayılan olur ve küçük bir bildirim bunu söyler. İki liste de siz açana
 kadar kapalıdır.
@@ -82,7 +82,7 @@ kadar kapalıdır.
 - Resonance'ın bildiği herhangi bir cihazı, bağlı olsun ya da olmasın,
   ekleyebilirsiniz; satırları okları ile (ya da Ctrl+Yukarı / Ctrl+Aşağı)
   taşıyıp × ile çıkarabilirsiniz. Takılı olmayan bir cihaz yerini korur ve
-  "Not connected" olarak işaretlenir.
+  "Bağlı değil" olarak işaretlenir.
 - Kendi seçtiğiniz bir cihaz — Resonance'ta, Windows ses ayarlarında ya da
   başka bir uygulamada — listedeki bir cihaz takılana ya da çıkarılana
   kadar varsayılan kalır; sonra liste yeniden uygulanır.
@@ -95,25 +95,33 @@ kadar kapalıdır.
 
 ## Yedekleme ve geri yükleme
 
-Ayarlar › Profiles kayıtlı seviyeleri güvende ve düzenli tutar:
+Ayarlar › Profiller kayıtlı seviyeleri güvende ve düzenli tutar:
 
-- **Export…** her kayıtlı seviyeyi, kilidi ve tercih edilen çıkışı bir
+- **Dışa aktar…** her kayıtlı seviyeyi, kilidi ve tercih edilen çıkışı bir
   JSON dosyasına kaydeder (dosya biçimi önceki sürümlerin okuyup yazdığı
   biçimdir) (varsayılan ad `resonance-profiles-YYYY-MM-DD.json`);
-  "Include settings" kapalı değilse ayarlarınız da dosyaya girer.
-- **Import…** böyle bir dosyayı (ya da `profiles.json` kopyasını) açar ve
-  hiçbir şeyi değiştirmeden önce içeriğini gösterir: cihazlar, girdiler,
+  "Ayarları da ekle" kapalı değilse ayarlarınız da dosyaya girer.
+- **İçe aktar…** böyle bir dosyayı (ya da `profiles.json` kopyasını) açar ve
+  hiçbir şeyi değiştirmeden önce içeriğini gösterir: cihazlar, kayıtlar,
   kaçının yeni olduğu ve kaçının kayıtlı birinin yerini alacağı. Kayıtlı
-  olanlara eklemek için **Merge**, yalnızca dosyadakileri tutmak için
-  **Replace** seçin; ayarların da alınıp alınmayacağını belirleyin. Sonuç
+  olanlara eklemek için **Birleştir**, yalnızca dosyadakileri tutmak için
+  **Değiştir** seçin; ayarların da alınıp alınmayacağını belirleyin. Sonuç
   hemen kaydedilir.
-- **Remove entries not seen for** belirli bir gün sayısı (7 günden bir yıla
-  ya da hiçbir zaman; varsayılan 90) boyunca bir cihazda çalmamış
-  uygulamaların seviyelerini unutur. Resonance her başladığında çalışır;
-  **Clean up now** kaç girdinin silineceğini gösterdikten sonra hemen
-  çalıştırır. Kilitli seviyeler, tercih edilen çıkışı olan uygulamaların
+- **Saklama süresi** (7 günden bir yıla ya da süresiz; varsayılan 90 gün),
+  bir cihazda o süre boyunca çalmamış uygulamaların seviyelerini unutur.
+  Resonance her başladığında çalışır; **Şimdi temizle** kaç kaydın
+  silineceğini gösterdikten sonra hemen çalıştırır. Kilitli seviyeler, tercih edilen çıkışı olan uygulamaların
   seviyeleri ve o an çalan hiçbir şey bu yolla silinmez. Şu an çalmayan
   kayıtlı bir seviye, uygulamasının en son ne zaman görüldüğünü gösterir.
+
+## Dil
+
+Overlay, köşe simgesi, tepsi menüsü, bildirimler ve dosya pencereleri
+Türkçe, İngilizce, Almanca, Fransızca ve İspanyolca konuşur. Resonance,
+Windows'un görüntüleme dilini izler; bunlardan biri değilse İngilizce
+kullanır. Ayarlar › Dil, beşinden birini kendi adıyla seçmenizi sağlar.
+Değişiklik yeniden başlatma gerekmeden her yere anında uygulanır ve dışa
+aktarılan ayarlarla birlikte taşınır.
 
 Arayüz olmadan arka ucu incelemek için iki ek komut satırı modu daha
 vardır — `resonance-app --run` ve `resonance-app --dump-events` — ayrıntılar
@@ -135,7 +143,7 @@ normal kullanıcı akışının parçası değildir.
 - **Bir uygulamanın çıkışını seçmek başka bir belgelenmemiş arayüze
   bağlıdır** (`Windows.Media.Internal.AudioPolicyConfig`, Windows
   Ayarlar'ın uygulama ses sayfasının kullandığı arayüz). Resonance bunu
-  başlangıçta kontrol eder; arayüz yoksa uygulama kurallarındaki "Play on"
+  başlangıçta kontrol eder; arayüz yoksa uygulama kurallarındaki "Çıkış"
   seçimi devre dışı gösterilir ve geri kalan her şey çalışmaya devam eder.
   Zaten çalan bir akışın, Windows onu taşımadan önce yeniden başlaması
   gerekebilir.
@@ -167,7 +175,7 @@ normal kullanıcı akışının parçası değildir.
   başka bir yere sürüklemediyseniz — sürüklediyseniz o konumu yeniden
   başlatmalar arasında hatırlar.
 - **Tam overlay paneli açıkken köşe widget'ı kenara çekilir.** Bu sırada
-  "Show corner icon" değiştirilirse (tepsiden ya da ayarlardan) hemen
+  "Köşe simgesini göster" değiştirilirse (tepsiden ya da ayarlardan) hemen
   kaydedilir ve panel kapanınca uygulanır.
 - **Widget'ın cihaz sıraları hepsi aynı ikonu kullanır** — bir kulaklığı bir
   hoparlörden ya da genel bir Windows ses cihazından güvenilir şekilde
