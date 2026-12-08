@@ -2542,7 +2542,7 @@ mod tests {
             // SAFETY: as above; a null context is another application's write.
             unsafe {
                 self.registered_sink()
-                    .OnSimpleVolumeChanged(volume, false.into(), std::ptr::null())
+                    .OnSimpleVolumeChanged(volume, false, std::ptr::null())
             }
             .unwrap();
         }
