@@ -355,15 +355,16 @@ pub fn run(
         toast.set_anchor(widget.window());
     }
 
-    // The update check, when it is on and due, a little after startup; the
-    // settings view runs the same one when the user asks.
+    // The update check, when it is on and due: a little after startup and
+    // then whenever a day has passed; the settings view runs the same one
+    // when the user asks.
     let updates = update::Checker::new(
         Arc::clone(&shared),
         ui_cmd_tx.clone(),
         waker.clone(),
         Some(Arc::clone(&toast)),
     );
-    updates.at_startup();
+    updates.start_automatic();
 
     let mut overlay =
         OverlayState::new(ui_cmd_tx.clone(), Arc::clone(&hotkey), Arc::clone(&shared));
