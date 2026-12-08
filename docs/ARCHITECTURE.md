@@ -628,7 +628,9 @@ binary and the memory small.
   Turkish, German, French or Spanish; `UiCommand::SetLanguage`) is stored
   as `"system"` or a language code and read leniently: a document from
   before the setting, an unknown code or a wrong type follows the system.
-  It travels with the other settings in an export and an import.
+  It travels with the other settings in an export and an import; an
+  import whose settings name no language it can read (every export from
+  before the setting) keeps the language in use rather than resetting it.
   `SharedSettings` holds it next to the Windows display language, read once
   at startup with `GetUserDefaultUILanguage` (primary language only, so
   every regional variant counts; anything else is English), and
@@ -647,9 +649,11 @@ binary and the memory small.
   `Mayús` in Spanish); log lines keep the English names.
 - **Sentences, not fragments.** Numbers and names go in through numbered
   placeholders that `i18n::fmt` fills, so each language orders them its own
-  way. A counted noun is a pair of keys, one and many, picked by
-  `i18n::count`: enough for these five languages (Turkish uses the singular
-  after any number; French counts zero as singular). Percentages go through
+  way. Anything counted is a pair of keys, one and many, picked by
+  `i18n::pick` and filled by `i18n::count` or `i18n::count_in`: enough for
+  these five languages (Turkish uses the singular after any number; French
+  counts zero as singular). A test fails on a template that opens on a
+  count without being such a pair. Percentages go through
   `i18n::percent` (`64%`, `%64`, `64 %`).
 - **Fit.** Each string fits its control at 100% DPI in every language; the
   long ones are kept short by wording, and the places that cannot be (a

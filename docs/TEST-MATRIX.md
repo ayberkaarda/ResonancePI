@@ -301,6 +301,8 @@ needs a real desktop, a real tray or another display scale is *pending*.
 | Every key has text in all five languages, no stray spaces; placeholders match English and are numbered from zero; translations stay near the English length | `i18n::tests` | Passing |
 | The Windows display language maps by primary language (every regional variant), anything else falls back to English; the setting resolves against it | `i18n::tests`, `tests` in `resonance-ui/src/lib.rs` | Passing |
 | A document without `language`, with an unknown code or a wrong type loads as System and keeps the other settings; every language round-trips; `SetLanguage` is stored; an import brings the file's language | `store::tests`, `manager::tests`, `tests` in `resonance-ui/src/lib.rs` | Passing |
+| Importing settings from an export without a language (or with one it cannot read) keeps the language in use; one that names a language brings it | `profile_transfer::tests` | Passing |
+| One of anything reads in the singular in French and Spanish (saved levels, the footer, the import preview's columns); a template that opens on a count is a one/many pair | `i18n::tests`, `overlay::tests` | Passing |
 | No capitalised string literal outside the catalog in the interface's code (short allowlist) | `tests::user_facing_words_live_only_in_the_catalog` | Passing |
 | Every view and state in every language keeps the interface's own words whole (embedded face, 100% DPI) | `overlay::tests::every_view_fits_in_every_language` | Passing |
 | The widget's words fit their rectangles and its header halves never meet; the toast's own words fit the widest toast, every language (GDI measurement) | `widget::tests`, `toast::tests` | Passing |
