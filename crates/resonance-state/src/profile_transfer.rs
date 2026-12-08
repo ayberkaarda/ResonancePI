@@ -44,7 +44,7 @@ struct ExportStore<'a> {
     schema_version: u32,
     endpoints: HashMap<&'a EndpointId, &'a EndpointProfile>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    settings: Option<&'a Settings>,
+    settings: Option<Settings>,
     apps: &'a HashMap<ProcessKey, AppRules>,
 }
 
@@ -64,7 +64,9 @@ pub fn export_document(
                 .iter()
                 .filter(|(_, profile)| profile.flow == DataFlow::Render)
                 .collect(),
-            settings: include_settings.then_some(&store.settings),
+            // Without what belongs to this machine alone: when the update
+            // check last ran, and the release it last found.
+            settings: include_settings.then(|| store.settings.portable()),
             apps: &store.apps,
         },
     };
@@ -418,7 +420,8 @@ pub fn apply_import_with(
                 .collect(),
         },
         settings: if import_settings && has_settings {
-            let mut settings = imported.settings.clone();
+            // What belongs to this machine alone is never taken from a file.
+            let mut settings = imported.settings.clone().keeping_local(&current.settings);
             if settings.language_missing.0 {
                 settings.language = current.settings.language;
                 settings.language_missing = ReadingNote(false);
@@ -618,6 +621,55 @@ mod tests {
         let unreadable = parse_import(&document(r#"{ "language": 7 }"#)).unwrap();
         let (applied, _) = apply_import(&current, &unreadable, MergeMode::Merge, true);
         assert_eq!(applied.settings.language, Language::Turkish);
+    }
+
+    /// The update switch travels with the settings; when the check last ran
+    /// and the release it found belong to the machine and never do. Settings
+    /// exported before the switch existed read it as off.
+    #[test]
+    fn the_update_switch_travels_and_its_record_stays_home() {
+        let mut there = sample_store();
+        there.settings.check_for_updates = true;
+        there.settings.last_update_check = Some(1_765_000_000);
+        there.settings.known_update = Some("0.9.0".to_owned());
+        let export = export_document(&there, true, 1);
+        let value: Value = serde_json::from_str(&export).unwrap();
+        let settings = &value["store"]["settings"];
+        assert_eq!(settings["check_for_updates"], true);
+        assert!(settings.get("last_update_check").is_none(), "{settings}");
+        assert!(settings.get("known_update").is_none(), "{settings}");
+
+        let mut here = ProfileStore::default();
+        here.settings.last_update_check = Some(42);
+        here.settings.known_update = Some("0.2.0".to_owned());
+        let imported = parse_import(&export).unwrap();
+        for mode in [MergeMode::Merge, MergeMode::Replace] {
+            let (applied, _) = apply_import(&here, &imported, mode, true);
+            assert!(applied.settings.check_for_updates, "{mode:?}");
+            assert_eq!(applied.settings.last_update_check, Some(42), "{mode:?}");
+            assert_eq!(
+                applied.settings.known_update.as_deref(),
+                Some("0.2.0"),
+                "{mode:?}"
+            );
+        }
+
+        // A backup that does carry a record (a bare profiles.json) does not
+        // bring it either.
+        let bare = serde_json::to_string(&there).unwrap();
+        let (applied, _) =
+            apply_import(&here, &parse_import(&bare).unwrap(), MergeMode::Merge, true);
+        assert!(applied.settings.check_for_updates);
+        assert_eq!(applied.settings.last_update_check, Some(42));
+
+        // Settings from before the switch: off, whatever was on here.
+        here.settings.check_for_updates = true;
+        let old = r#"{ "format": "resonance-profiles", "version": 1, "exported_at": 1,
+            "store": { "schema_version": 3, "endpoints": {},
+                       "settings": { "autostart": true }, "apps": {} } }"#;
+        let (applied, _) = apply_import(&here, &parse_import(old).unwrap(), MergeMode::Merge, true);
+        assert!(!applied.settings.check_for_updates);
+        assert_eq!(applied.settings.last_update_check, Some(42));
     }
 
     #[test]
