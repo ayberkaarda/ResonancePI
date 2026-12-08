@@ -8948,6 +8948,7 @@ mod tests {
             theme_id: ThemeId::Forest,
             accent_override: Some(AccentId::Gold),
             language: Language::System,
+            check_for_updates: false,
         };
         match next_command(&rx) {
             UiCommand::ImportProfiles {

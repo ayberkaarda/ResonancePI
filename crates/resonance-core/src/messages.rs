@@ -638,6 +638,15 @@ pub enum UiCommand {
     SetLanguage(Language),
     SetWidgetVisible(bool),
     SetWidgetPosition(f32, f32),
+    /// Whether to ask GitHub, at most once a day at startup, whether a newer
+    /// release exists. Off until the user turns it on.
+    SetCheckForUpdates(bool),
+    /// An update check got an answer from GitHub at this time, in whole
+    /// seconds since the Unix epoch: the next one is due a day later.
+    UpdateChecked(u64),
+    /// An update check found this release, newer than the running build:
+    /// it is announced once, and still shown as available after a restart.
+    UpdateFound(String),
     /// One flow's device priority rule: whether it is on, and the devices
     /// it prefers, most wanted first. Replaces the flow's whole list; a
     /// device of the other flow, one of unknown flow, a repeat and anything
@@ -755,6 +764,7 @@ pub struct ImportedSettings {
     pub theme_id: ThemeId,
     pub accent_override: Option<AccentId>,
     pub language: Language,
+    pub check_for_updates: bool,
 }
 
 /// What an import did.
