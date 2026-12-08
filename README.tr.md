@@ -2,22 +2,22 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-Her uygulamanın ses seviyesini ve sessize alma durumunu her ses çıkış
+Her uygulamanın ses düzeyini ve sessize alma durumunu her ses çıkış
 cihazına göre ayrı ayrı hatırlayan ve varsayılan cihaz her değiştiğinde
 bunu otomatik olarak geri yükleyen hafif bir Windows arka plan aracı.
 Mikrofonlar da listelenir ve aynı panelden varsayılan giriş yapılabilir.
 
-WASAPI, çalışan bir uygulamanın oturum ses seviyesini oluşturulduğu fiziksel
-çıkışa bağlı tutar; siz kulaklıktan hoparlöre geçtiğinizde Windows'un
+WASAPI, çalışan bir uygulamanın oturum ses düzeyini oluşturulduğu fiziksel
+çıkışa bağlı tutar; siz kulaklıktan hoparlöre geçtiğinizde Windows’un
 kendisi bunu geri yüklemek için hiçbir şey yapmaz. Resonance canlı ses
 oturumlarını izler, cihaz başına yaptığınız ses/sessize alma
 değişikliklerini kaydeder ve bir oturum belirdiği ya da varsayılan cihaz
 değiştiği anda doğru değerleri yeniden uygular — bunu küçük, her zaman üstte
 duran bir overlay, bir tepsi ikonu ve genel klavye kısayollarıyla sunar:
-overlay'i açan kısayol varsayılan olarak `Ctrl+Alt+V`'dir; bunun yanında
+overlay’i açan kısayol varsayılan olarak `Ctrl+Alt+V`’dir; bunun yanında
 doğrudan belirli bir çıkış cihazına ya da sıradaki cihaza geçen isteğe bağlı
 kısayollar da tanımlanabilir ve her geçiş ekranda küçük bir bildirimle
-onaylanır. Hepsi overlay'in ayarlar panelindeki Kısayollar bölümünden
+onaylanır. Hepsi overlay’in ayarlar panelindeki Kısayollar bölümünden
 ayarlanır.
 
 ## Gereksinimler
@@ -30,15 +30,15 @@ ayarlanır.
 `resonance-app.exe --overlay` komutunu çalıştırın. Varsayılan olarak
 ekranın sağ-alt köşesinde küçük bir ikon durur:
 
-<img src="docs/screenshots/widget-rest.png" alt="Dinlenme halindeki köşe widget'ı, küçük bir daire ikon" width="72">
+<img src="docs/screenshots/widget-rest.png" alt="Dinlenme halindeki köşe widget’ı, küçük bir daire ikon" width="72">
 
 Üzerine gelmeniz (tıklamaya gerek yok) bağlı cihazları gösterir, birine
 tıklayarak doğrudan o cihaza geçebilirsiniz:
 
-<img src="docs/screenshots/widget-hover.png" alt="Widget'ın üzerine gelince bağlı ses cihazlarının listesine büyümesi" width="320">
+<img src="docs/screenshots/widget-hover.png" alt="Widget’ın üzerine gelince bağlı ses cihazlarının listesine büyümesi" width="320">
 
 İkonun kendisine tıklamak (ya da genel kısayolu kullanmak, ya da tepsi
-ikonunu kullanmak) tam overlay'i açar; burada bir cihaz sekmesi seçip
+ikonunu kullanmak) tam overlay’i açar; burada bir cihaz sekmesi seçip
 uygulama başına girdileri ayarlayabilir veya unutturabilirsiniz — tam
 overlay açıkken köşe ikonu kendiliğinden bir kenara çekilir, kapanınca
 geri gelir:
@@ -47,12 +47,12 @@ geri gelir:
 
 Panelin başlık çubuğundaki **Çıkış / Giriş** anahtarı aynı görünümü kayıt
 cihazlarına çevirir: her mikrofon için bir sekme, ondan kayıt yapan
-uygulamalar ve seviyeleri ile sessize alma durumları, ve mikrofonu
+uygulamalar ve ses düzeyleri ile sessize alma durumları, ve mikrofonu
 varsayılan giriş yapan "Varsayılan yap". Windows uygulama başına ayrı bir
-mikrofon seviyesi tutmaz: bir uygulamanın giriş seviyesi mikrofonun kendi
-seviyesidir, biri oynayınca hepsi oynar. Giriş görünümü bunu açıkça söyler;
-bu seviyeler yalnızca elle değiştirilir, asla kaydedilmez, geri yüklenmez ya
-da kilitlenmez. Köşe widget'ı, tepsi ve cihaz kısayolları çıkışlarda
+mikrofon ses düzeyi tutmaz: bir uygulamanın giriş düzeyi mikrofonun kendi
+ses düzeyidir, biri oynayınca hepsi oynar. Giriş görünümü bunu açıkça söyler;
+bu ses düzeyleri yalnızca elle değiştirilir, asla kaydedilmez, geri yüklenmez ya
+da kilitlenmez. Köşe widget’ı, tepsi ve cihaz kısayolları çıkışlarda
 kalır.
 
 İkonu basılı tutup ekranda istediğiniz yere sürükleyebilirsiniz; bu konum
@@ -79,11 +79,11 @@ geldiğinde ya da varsayılan cihaz gittiğinde, listedeki bağlı ilk cihaz
 varsayılan olur ve küçük bir bildirim bunu söyler. İki liste de siz açana
 kadar kapalıdır.
 
-- Resonance'ın bildiği herhangi bir cihazı, bağlı olsun ya da olmasın,
+- Resonance’ın bildiği herhangi bir cihazı, bağlı olsun ya da olmasın,
   ekleyebilirsiniz; satırları okları ile (ya da Ctrl+Yukarı / Ctrl+Aşağı)
   taşıyıp × ile çıkarabilirsiniz. Takılı olmayan bir cihaz yerini korur ve
   "Bağlı değil" olarak işaretlenir.
-- Kendi seçtiğiniz bir cihaz — Resonance'ta, Windows ses ayarlarında ya da
+- Kendi seçtiğiniz bir cihaz — Resonance’ta, Windows ses ayarlarında ya da
   başka bir uygulamada — listedeki bir cihaz takılana ya da çıkarılana
   kadar varsayılan kalır; sonra liste yeniden uygulanır.
 - Bir şey varsayılanı sürekli geri değiştiriyorsa, liste onunla
@@ -95,9 +95,9 @@ kadar kapalıdır.
 
 ## Yedekleme ve geri yükleme
 
-Ayarlar › Profiller kayıtlı seviyeleri güvende ve düzenli tutar:
+Ayarlar › Profiller kayıtlı ses düzeylerini güvende ve düzenli tutar:
 
-- **Dışa aktar…** her kayıtlı seviyeyi, kilidi ve tercih edilen çıkışı bir
+- **Dışa aktar…** her kayıtlı ses düzeyini, kilidi ve tercih edilen çıkışı bir
   JSON dosyasına kaydeder (dosya biçimi önceki sürümlerin okuyup yazdığı
   biçimdir) (varsayılan ad `resonance-profiles-YYYY-MM-DD.json`);
   "Ayarları da ekle" kapalı değilse ayarlarınız da dosyaya girer.
@@ -108,17 +108,18 @@ Ayarlar › Profiller kayıtlı seviyeleri güvende ve düzenli tutar:
   **Değiştir** seçin; ayarların da alınıp alınmayacağını belirleyin. Sonuç
   hemen kaydedilir.
 - **Saklama süresi** (7 günden bir yıla ya da süresiz; varsayılan 90 gün),
-  bir cihazda o süre boyunca çalmamış uygulamaların seviyelerini unutur.
+  bir cihazda o süre boyunca çalmamış uygulamaların ses düzeylerini unutur.
   Resonance her başladığında çalışır; **Şimdi temizle** kaç kaydın
-  silineceğini gösterdikten sonra hemen çalıştırır. Kilitli seviyeler, tercih edilen çıkışı olan uygulamaların
-  seviyeleri ve o an çalan hiçbir şey bu yolla silinmez. Şu an çalmayan
-  kayıtlı bir seviye, uygulamasının en son ne zaman görüldüğünü gösterir.
+  silineceğini gösterdikten sonra hemen çalıştırır. Kilitli ses düzeyleri,
+  tercih edilen çıkışı olan uygulamaların ses düzeyleri ve o an çalan hiçbir
+  şey bu yolla silinmez. Şu an çalmayan kayıtlı bir ses düzeyi, uygulamasının
+  en son ne zaman görüldüğünü gösterir.
 
 ## Dil
 
 Overlay, köşe simgesi, tepsi menüsü, bildirimler ve dosya pencereleri
 Türkçe, İngilizce, Almanca, Fransızca ve İspanyolca konuşur. Resonance,
-Windows'un görüntüleme dilini izler; bunlardan biri değilse İngilizce
+Windows’un görüntüleme dilini izler; bunlardan biri değilse İngilizce
 kullanır. Ayarlar › Dil, beşinden birini kendi adıyla seçmenizi sağlar.
 Değişiklik yeniden başlatma gerekmeden her yere anında uygulanır ve dışa
 aktarılan ayarlarla birlikte taşınır.
@@ -133,51 +134,51 @@ normal kullanıcı akışının parçası değildir.
 - **Varsayılan cihaz değiştirme, belgelenmemiş bir Windows arayüzüne
   bağlıdır.** Windows, sistem varsayılan ses çıkışını değiştirmek için hiçbir
   zaman genel bir API sunmadı; bu alandaki her araç (bu araç dahil) Windows
-  Ayarlar'ın kendisinin de kullandığı aynı özel `IPolicyConfig` arayüzüne
+  Ayarlar’ın kendisinin de kullandığı aynı özel `IPolicyConfig` arayüzüne
   dayanır. Resonance bunun çalışıp çalışmadığını başlangıçta kontrol eder ve
   çalışmıyorsa (gelecekteki bir Windows güncellemesi bunu değiştirir veya
   kaldırırsa) yalnızca-profil modunda çalışmaya devam eder: varsayılan
-  cihazı *siz* Windows'un kendi arayüzünden değiştirdiğinizde sesleri yine
-  otomatik olarak geri yükler, yalnızca cihazı kendi overlay'inden *sizin
+  cihazı *siz* Windows’un kendi arayüzünden değiştirdiğinizde sesleri yine
+  otomatik olarak geri yükler, yalnızca cihazı kendi overlay’inden *sizin
   yerinize* değiştiremez.
 - **Bir uygulamanın çıkışını seçmek başka bir belgelenmemiş arayüze
   bağlıdır** (`Windows.Media.Internal.AudioPolicyConfig`, Windows
-  Ayarlar'ın uygulama ses sayfasının kullandığı arayüz). Resonance bunu
+  Ayarlar’ın uygulama ses sayfasının kullandığı arayüz). Resonance bunu
   başlangıçta kontrol eder; arayüz yoksa uygulama kurallarındaki "Çıkış"
   seçimi devre dışı gösterilir ve geri kalan her şey çalışmaya devam eder.
   Zaten çalan bir akışın, Windows onu taşımadan önce yeniden başlaması
   gerekebilir.
-- **Mikrofon seviyeleri uygulama başına değildir.** Windows bir kayıt
-  cihazında her uygulamanın seviyesini mikrofonun kendi seviyesine bağlar
+- **Mikrofon ses düzeyleri uygulama başına değildir.** Windows bir kayıt
+  cihazında her uygulamanın ses düzeyini mikrofonun kendi ses düzeyine bağlar
   ([Microsoft belgeleri](https://learn.microsoft.com/en-us/windows/win32/api/endpointvolume/nn-endpointvolume-iaudioendpointvolume));
   Resonance bunları gösterir ve değiştirmenize izin verir, ama uygulama
   başına asla kaydetmez ya da geri yüklemez.
 - **Önceki bir sürüme dönmek** hatırlanan mikrofonları unutturur (o sürüm
-  onları tanımaz); tüm çıkış seviyeleri korunur.
+  onları tanımaz); tüm çıkış ses düzeyleri korunur.
 - **Oturum başına değil, çalıştırılabilir dosya başına tek profil girdisi.**
   Aynı anda birden fazla ses oturumu açan bir uygulama (nadir ama olur) bunların
   hepsi için tek bir kayıtlı ses/sessize alma girdisini paylaşır — Resonance
   kayıtlı bir profil amacıyla aynı programın iki oturumunu birbirinden
   ayıramaz.
-- **Korumalı, yükseltilmiş yetkili veya UWP-sanal alanlı process'lere ait
+- **Korumalı, yükseltilmiş yetkili veya UWP-sanal alanlı process’lere ait
   oturumlar** isimle tanımlanamayabilir (Windows kimlik sorgusunu reddeder).
   Bu durumda Resonance o oturumu geçerli çalıştırma için yine de gösterir ve
   kontrol eder, ama onun için bir profil girdisi kaydetmez — bir process id,
   yeniden başlatmalar arasında kararlı bir kimlik değildir ve pid ile
-  kaydetmek er ya da geç aynı id'yi yeniden kullanan ilgisiz bir process'e
+  kaydetmek er ya da geç aynı id’yi yeniden kullanan ilgisiz bir process’e
   yanlış kayıtlı profili uygulardı.
-- **Overlay'in ekrandaki boyutu Windows ekran ölçeklendirmesiyle
+- **Overlay’in ekrandaki boyutu Windows ekran ölçeklendirmesiyle
   (%100/%125/%150/…) büyümez** — daha yüksek ölçek faktörlerinde büyümek
   yerine sabit bir fiziksel boyutta kalır. Test edilen her ölçekte doğru
   render ediyor; bu bir ölçekleme kusuru değil, bilinçli olarak sabit
   boyutlu bir paneldir.
-- **Köşe widget'ı varsayılan olarak sağ-alt köşede başlar**, siz onu zaten
+- **Köşe widget’ı varsayılan olarak sağ-alt köşede başlar**, siz onu zaten
   başka bir yere sürüklemediyseniz — sürüklediyseniz o konumu yeniden
   başlatmalar arasında hatırlar.
-- **Tam overlay paneli açıkken köşe widget'ı kenara çekilir.** Bu sırada
+- **Tam overlay paneli açıkken köşe widget’ı kenara çekilir.** Bu sırada
   "Köşe simgesini göster" değiştirilirse (tepsiden ya da ayarlardan) hemen
   kaydedilir ve panel kapanınca uygulanır.
-- **Widget'ın cihaz sıraları hepsi aynı ikonu kullanır** — bir kulaklığı bir
+- **Widget’ın cihaz sıraları hepsi aynı ikonu kullanır** — bir kulaklığı bir
   hoparlörden ya da genel bir Windows ses cihazından güvenilir şekilde
   ayırt etmenin bir yolu yok, bu yüzden her sıra bir ikon tahmin etmek
   yerine cihazın gerçek adını gösterir.
@@ -186,4 +187,4 @@ normal kullanıcı akışının parçası değildir.
 
 Bağımlılıkların ayrı ayrı lisansları için `cargo deny check licenses`
 komutuna ya da tüm üçüncü taraf bağımlılık ağacını listeleyen
-`Cargo.lock`'a bakın.
+`Cargo.lock`’a bakın.
