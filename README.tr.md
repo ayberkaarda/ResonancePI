@@ -2,7 +2,7 @@
 
 # Resonance
 
-**Her uygulamanın ses düzeyini ve sessize alma durumunu her ses cihazı için ayrı ayrı hatırlayan, varsayılan cihaz değiştiği anda bunları geri yükleyen küçük bir Windows tepsi aracı.**
+**Her uygulamanın ses düzeyini ve sessiz durumunu her ses cihazı için ayrı ayrı hatırlayan, varsayılan cihaz değiştiği anda bunları geri yükleyen küçük bir Windows tepsi aracı.**
 
 [English](README.md) | Türkçe
 
@@ -18,8 +18,8 @@
 
 **Göz atmaya değer:**
 
-- **Ses düzeyleri uygulama ve cihaz başına tutulur.** Bir ses düzeyi ya da sessize alma değişikliği o uygulama için o çıkışa kaydedilir; varsayılan çıkış değiştiğinde ya da uygulama yeni bir ses oturumu açtığında kayıtlı ses düzeyi yeniden uygulanır. Resonance kendi ses yazımlarını süreç genelinde tek bir event-context GUID’iyle işaretler, böylece kendi yankısını sizin değişikliğiniz sanıp kaydetmez; her geçiş bir nesil numarası taşır, böylece çoktan geçip gittiğiniz bir cihaz için sıraya girmiş bir geri yükleme uygulanmaz, atılır. Bkz. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-- **Belgelenmemiş iki Windows arayüzü, çapraz denetimle.** Windows’ta varsayılan cihazı ya da bir uygulamanın çıkışını değiştirmek için genel bir API yok. `IPolicyConfig` vtable’ı dört bağımsız gerçeklemeden yeniden kuruldu (üçü yuva yuva aynı; bir yöntemi atlayan dördüncüsü izlenmedi) ve gerçek donanımda gerçek bir geçişle doğrulandı ([ADR-0002](docs/ADR-0002-ipolicyconfig.md)). `AudioPolicyConfig` fabrikası EarTrumpet’in iki arayüz kimliğini izler; yönlendirme yuvaları SoundSwitch’in vtable’ı doğrudan dizinlemesiyle doğrulanır ([ADR-0006](docs/ADR-0006-per-app-routing.md)). İkisi de açılışta denenir; olmayan arayüz uygulamayı düşürmez, yalnızca kendi özelliğini kapatır. Bir süreci yönlendirmeden önce çekirdek süreci açar, oluşturulma zamanını ve okunabiliyorsa görüntüsünü denetler; böylece yeniden kullanılan bir süreç kimliği asla yönlendirilmez.
+- **Ses düzeyleri uygulama ve cihaz başına tutulur.** Bir ses düzeyi değişikliği ya da sesi kapatma o uygulama için o çıkışa kaydedilir; varsayılan çıkış değiştiğinde ya da uygulama yeni bir ses oturumu açtığında kayıtlı ses düzeyi yeniden uygulanır. Resonance kendi ses yazımlarını süreç genelinde tek bir event-context GUID’iyle işaretler, böylece kendi yankısını sizin değişikliğiniz sanıp kaydetmez; her geçiş bir nesil numarası taşır, böylece çoktan geçip gittiğiniz bir cihaz için sıraya girmiş bir geri yükleme uygulanmaz, atılır. Bkz. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+- **Belgelenmemiş iki Windows arayüzü, çapraz denetimle.** Windows’ta varsayılan cihazı ya da bir uygulamanın çıkışını değiştirmek için genel bir API yok. `IPolicyConfig` vtable’ı dört bağımsız gerçeklemeden yeniden kuruldu (üçü yuva yuva aynı; bir yöntemi atlayan dördüncüsü izlenmedi) ve gerçek donanımda gerçek bir geçişle doğrulandı ([ADR-0002](docs/ADR-0002-ipolicyconfig.md)). `AudioPolicyConfig` fabrikası EarTrumpet’in iki arayüz kimliğini izler; yönlendirme yuvaları SoundSwitch’in vtable’ı doğrudan dizinlemesiyle doğrulanır ([ADR-0006](docs/ADR-0006-per-app-routing.md)). İkisi de açılışta denenir; olmayan arayüz uygulamayı düşürmez, yalnızca kendi özelliğini kapatır. Bir süreci yönlendirmeden önce çekirdek süreci açar, oluşturulma zamanını ve okunabiliyorsa yürütülebilir dosyasının adını denetler; böylece yeniden kullanılan bir süreç kimliği asla yönlendirilmez.
 - **Mikrofon ses düzeyleri bilerek kaydedilmez.** Paylaşımlı moddaki bir kayıt akışında Windows her uygulamanın düzeyini mikrofonun kendi düzeyine bağlar; yani “Discord’un mikrofon düzeyi” mikrofonun düzeyidir ve uygulama başına geri yüklemek kayıt yapan diğer her uygulamayı da oynatırdı. Mikrofonlar listelenir, varsayılan giriş yapılabilir ve elle ayarlanabilir, ama hiçbir zaman kaydedilmez, geri yüklenmez ya da kilitlenmez ([ADR-0007](docs/ADR-0007-recording-devices.md)).
 - **Sizinle çekişmeyen cihaz önceliği.** Kendi yaptığınız bir geçiş, listedeki bir cihaz takılana ya da çıkarılana, ya da seçtiğiniz cihaz gidene kadar geçerli kalır; bir cihaz değişikliğinden sonraki 5 saniye içinde gelen yeni varsayılan, sizin seçiminiz değil Windows’un yerine oturması sayılır; 10 saniyede 3 geçişten sonra kural bir dakika kenara çekilir ([ADR-0008](docs/ADR-0008-device-priority.md)).
 - **Ölçülmüş bir bellek bütçesi.** Tepsi, kısayollar, köşe simgesi ve bildirimler GPU bağlamı olmayan düz Win32 iş parçacıklarıdır; egui panelinin OpenGL bağlamı yalnızca panel açıkken vardır: panel hiç açılmadıysa çalışma kümesi yaklaşık 14 MB. Panel bir kez açıldıktan sonra OpenGL sürücüsünün bellekte tuttuğu pay ölçüldü ve bütçe buna göre güncellendi ([ADR-0004](docs/ADR-0004-overlay-memory-budget.md), ayrıca [ADR-0003](docs/ADR-0003-ui-framework.md) ve [ADR-0005](docs/ADR-0005-corner-widget.md)).
@@ -28,11 +28,11 @@
 
 ## Özellikler
 
-- **Cihaz başına uygulama ses düzeyleri.** Ses düzeyi ve sessize alma, onları değiştirdiğiniz anda, ister Resonance’tan ister başka bir yerden olsun, uygulama ve çıkış cihazı başına kaydedilir; varsayılan çıkış değiştiğinde ya da uygulama yeni bir ses oturumu açtığında geri yüklenir. Şu an çalmayan uygulamaların kayıtlı ses düzeyleri, en son ne zaman görüldükleriyle birlikte listelenir ve silinebilir.
+- **Cihaz başına uygulama ses düzeyleri.** Ses düzeyi ve sessiz durumu, onları değiştirdiğiniz anda, ister Resonance’tan ister başka bir yerden olsun, uygulama ve çıkış cihazı başına kaydedilir; varsayılan çıkış değiştiğinde ya da uygulama yeni bir ses oturumu açtığında geri yüklenir. Şu an çalmayan uygulamaların kayıtlı ses düzeyleri, en son ne zaman görüldükleriyle birlikte listelenir ve silinebilir.
 - **Ses düzeyini kilitle.** Bir uygulamanın bir cihazdaki kayıtlı ses düzeyini kilitler: başka bir uygulamanın ya da Windows ses karıştırıcısının yaptığı değişiklik geri alınır. Kilitle sürekli çekişen bir oturum saniyede en fazla dört kez geri alınır, sonra 30 saniye kendi haline bırakılır.
 - **Uygulama başına çıkış.** Kuralların “Çıkış” seçimi, varsayılan cihaz hangisi olursa olsun bir uygulamayı seçilen çıkışta çaldırır; bunu EarTrumpet ve SoundSwitch’in de kullandığı belgelenmemiş `AudioPolicyConfig` arayüzüyle yapar. Windows bunu sunmuyorsa seçim devre dışı gösterilir ve geri kalan her şey çalışmaya devam eder. Çalan bir uygulamanın taşınması gerçek Windows’ta henüz canlı olarak doğrulanmadı ([ADR-0006](docs/ADR-0006-per-app-routing.md)).
 - **Varsayılan cihazı değiştirme.** Paneldeki “Varsayılan yap”, köşe simgesinde bir tıklama ya da bir kısayol, bir çıkışı varsayılan cihaz yapar (öntanımlı olarak Windows’un üç rolünün hepsi için: konsol, multimedya ve iletişim). Windows özel arayüze izin vermezse Resonance yalnızca profil modunda çalışır: cihazı Windows’ta değiştirdiğinizde ses düzeyleri yine uygulanır.
-- **Mikrofonlar.** Panelin Çıkış / Giriş anahtarı kayıt cihazlarını ve her birinden kayıt yapan uygulamaları ses düzeyi ve sessize alma durumuyla listeler; varsayılan giriş için “Varsayılan yap” sunar.
+- **Mikrofonlar.** Panelin Çıkış / Giriş anahtarı ses giriş cihazlarını ve her birinden kayıt yapan uygulamaları ses düzeyi ve sessiz durumuyla listeler; varsayılan giriş için “Varsayılan yap” sunar.
 - **Cihaz önceliği.** Biri çıkışlar, biri girişler için, en çok istenen cihaz en üstte olan isteğe bağlı iki liste: listedeki bir cihaz takıldığında ya da varsayılan cihaz gittiğinde listedeki bağlı ilk cihaz varsayılan olur ve küçük bir bildirim bunu söyler.
 - **Kısayollar.** Paneli göstermek (varsayılan `Ctrl+Alt+V`), sonraki çıkışa geçmek ve her çıkış cihazı için birer tane olmak üzere Windows’un her yerinde çalışan kısayollar. Resonance’ta zaten kullanılan ya da başka bir uygulamanın tuttuğu bir birleşim bildirilir, hiçbir zaman iki kez atanmaz.
 - **Köşe simgesi.** Ekranın bir köşesinde 48 piksellik bir simge. Üzerine gelince bağlı çıkışları listeler, birine tıklayınca o cihaza geçer; simgeye tıklamak paneli açar; istenen yere sürüklenebilir, sağ tık menüsünden gizlenebilir. Kendi iş parçacığında GDI ile çizilir, GPU bağlamı yoktur.
@@ -184,7 +184,7 @@ Tepsi menüsü Windows’un kendi menüsüdür ve bu ekran dışı çizimin par�
 
 Sürüm derlemeleri varsayılan cihazı değiştirmeyi ve uygulama başına çıkışı (`switching` ve `app-routing` özellikleri) içerir; ayrıntılar [docs/RELEASING.md](docs/RELEASING.md) dosyasında.
 
-**WinGet.** `AyberkArda.Resonance` paketi için bildirim şablonları [packaging/winget](packaging/winget) klasöründedir. Bir sürüm WinGet topluluk deposuna gönderilip kabul edildiğinde `winget install AyberkArda.Resonance` onu kurar ve `resonance` komut kısaltmasını ekler; uygulama bu kısaltmayla `resonance --overlay` olarak başlatılır.
+**WinGet.** `AyberkArda.Resonance` paketi için manifest şablonları [packaging/winget](packaging/winget) klasöründedir. Bir sürüm WinGet topluluk deposuna gönderilip kabul edildiğinde `winget install AyberkArda.Resonance` onu kurar ve `resonance` komut kısaltmasını ekler; uygulama bu kısaltmayla `resonance --overlay` olarak başlatılır.
 
 ## Kullanım
 
@@ -195,7 +195,7 @@ resonance-app.exe --overlay
 `--overlay` uygulamayı başlatır: ses arka ucu, tepsi simgesi, kısayollar ve köşe simgesi. Panel `Ctrl+Alt+V` ile, köşe simgesine tıklayarak ya da tepsi menüsündeki “Resonance’ı aç” ile açılır; Escape ya da kapatma düğmesiyle kapanır.
 
 - Bir cihaz sekmesi seçin, sonra bir uygulamanın kaydırıcısını oynatın ya da sesini kapatın; o ses düzeyi artık o cihaz için kayıtlıdır. Uygulama adının ardındaki nokta kayıtlı bir ses düzeyini, asma kilit kilitli olanı gösterir; alttaki satır cihazda kaç ses düzeyinin kayıtlı olduğunu sayar.
-- Sessize alma düğmesinin yanındaki kurallar düğmesi uygulamanın kartını açar: “Ses düzeyini kilitle” ve “Çıkış”.
+- Sesi kapat düğmesinin yanındaki kurallar düğmesi uygulamanın kartını açar: “Ses düzeyini kilitle” ve “Çıkış”.
 - Başlık çubuğundaki Çıkış / Giriş anahtarı mikrofonları gösterir.
 - Dişli Ayarlar’ı açar: Kısayollar, Profiller, Cihaz önceliği, Dil, başlangıç, Görünüm (tema, opaklık, opak mod) ve Güncellemeler.
 - “Windows ile başlat” (Ayarlar’da ya da tepsi menüsünde) oturum açılışında `resonance-app.exe --overlay` komutunu çalıştırır.
@@ -213,7 +213,7 @@ Kayıtlı ses düzeyleri ve ayarlar `%APPDATA%\Resonance\profiles.json` dosyası
 | arayüz | [`crates/resonance-ui`](crates/resonance-ui) | Panel için glow (OpenGL) çiziciyle egui ve eframe 0.36.2; köşe simgesi ve bildirimler için GDI ile çizilen Win32 katmanlı pencereler; `tray-icon` 0.25; güncelleme denetimi için WinHTTP; Segoe UI Variable, yoksa gömülü Inter yazı tipi |
 | uygulama | [`crates/resonance-app`](crates/resonance-app) | İş parçacıklarını bağlar; tek kopya kilidi, otomatik başlatma kaydı, panik kancası, `tracing` günlüğü |
 | CI ve sürüm | [`.github/workflows`](.github/workflows) | `windows-latest` üzerinde GitHub Actions: biçim, Clippy ve testler varsayılan ve tüm özelliklerle, `cargo deny`; bir etiket sürüm derlemesini, ZIP’i ve sağlama toplamını başlatır |
-| paketleme | [`packaging/winget`](packaging/winget) | WinGet bildirim şablonları (taşınabilir ZIP) |
+| paketleme | [`packaging/winget`](packaging/winget) | WinGet manifest şablonları (taşınabilir ZIP) |
 
 ## Kaynaktan derleme ve test
 
@@ -257,7 +257,7 @@ RESONANCE_PREVIEW_DIR=<klasör> cargo test -p resonance-ui readme_ -- --ignored
 - **Uygulama başına çıkış başka bir belgelenmemiş arayüze bağlıdır** (`Windows.Media.Internal.AudioPolicyConfig`). O yoksa “Çıkış” seçimi devre dışı gösterilir, geri kalan her şey çalışır. Zaten çalan bir akışın, Windows onu taşımadan önce yeniden başlaması gerekebilir. Yönlendirme, iki arayüz kimliğinin hiçbiriyle gerçek Windows’ta henüz canlı olarak doğrulanmadı ([ADR-0006](docs/ADR-0006-per-app-routing.md), [docs/TEST-MATRIX.md](docs/TEST-MATRIX.md)).
 - **Mikrofon ses düzeyleri uygulama başına değildir.** Windows her uygulamanın kayıt düzeyini mikrofonun kendi düzeyine bağlar ([Microsoft belgeleri](https://learn.microsoft.com/en-us/windows/win32/api/endpointvolume/nn-endpointvolume-iaudioendpointvolume)); Resonance bunları gösterir ve değiştirir, ama hiçbir zaman kaydetmez ya da geri yüklemez.
 - **Önceki bir sürüme dönmek** hatırlanan mikrofonları unutturur (o sürüm onları tanımaz); tüm çıkış ses düzeyleri korunur.
-- **Oturum başına değil, çalıştırılabilir dosya başına tek kayıt.** Aynı anda birkaç ses oturumu açan bir uygulama tek bir kayıtlı ses düzeyini ve sessize alma durumunu paylaşır.
+- **Oturum başına değil, çalıştırılabilir dosya başına tek kayıt.** Aynı anda birkaç ses oturumu açan bir uygulama tek bir kayıtlı ses düzeyini ve sessiz durumunu paylaşır.
 - **Korumalı, yükseltilmiş yetkili ya da kum havuzundaki süreçler** adıyla tanınamayabilir. Oturumları o çalıştırma boyunca gösterilir ve denetlenir, ama onlar için ses düzeyi kaydedilmez; bir süreç kimliği kalıcı bir kimlik değildir.
 - **Panel Windows ekran ölçeklendirmesiyle büyümez.** %125, %150 ve üstünde de sabit boyutta kalır.
 - **Köşe simgesinin cihaz satırları aynı simgeyi kullanır.** Kulaklığı hoparlörden güvenilir biçimde ayırt eden bir bilgi yok; bu yüzden her satır cihazın adını gösterir.
@@ -274,7 +274,7 @@ ResonancePI/
 │   ├── resonance-ui/        egui paneli, GDI köşe simgesi ve bildirimleri, tepsi, kısayollar, temalar, dil tablosu, güncelleme denetimi
 │   └── resonance-app/       Çalıştırılabilir dosya: bağlantılar, tek kopya, otomatik başlatma, panik kancası, günlük
 ├── docs/                    Mimari, ADR’ler, test matrisi, sürüm adımları, README görüntüleri
-├── packaging/winget/        WinGet bildirim şablonları
+├── packaging/winget/        WinGet manifest şablonları
 ├── .github/workflows/       CI (ci.yml) ve sürüm (release.yml)
 ├── deny.toml                cargo-deny kuralları
 └── rust-toolchain.toml      Kararlı araç zinciri
@@ -284,20 +284,19 @@ ResonancePI/
 
 | Belge | İçerik |
 |---|---|
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | İş parçacıkları ve sahiplik, panelin yaşam döngüsü, köşe simgesi, kısayollar ve bildirimler, uygulama kuralları, kayıt cihazları, cihaz önceliği, profiller, temalar, dil desteği, kalıcılık, güncelleme denetimi, sağlamlaştırma |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | İş parçacıkları ve sahiplik, panelin yaşam döngüsü, köşe simgesi, kısayollar ve bildirimler, uygulama kuralları, ses giriş cihazları, cihaz önceliği, profiller, temalar, dil desteği, kalıcılık, güncelleme denetimi, sağlamlaştırma |
 | [ADR-0001](docs/ADR-0001-language.md) | Uygulama dili olarak Rust |
 | [ADR-0002](docs/ADR-0002-ipolicyconfig.md) | Belgelenmemiş `IPolicyConfig` ile varsayılan cihazı değiştirme |
 | [ADR-0003](docs/ADR-0003-ui-framework.md) | glow çiziciyle egui ve eframe |
 | [ADR-0004](docs/ADR-0004-overlay-memory-budget.md) | Güncellenen bellek bütçesi ve OpenGL sürücüsünün bellekte tuttuğu pay |
 | [ADR-0005](docs/ADR-0005-corner-widget.md) | egui olmadan çizilen kalıcı bir köşe simgesi |
 | [ADR-0006](docs/ADR-0006-per-app-routing.md) | Belgelenmemiş `AudioPolicyConfig` ile uygulama başına çıkış |
-| [ADR-0007](docs/ADR-0007-recording-devices.md) | Kayıt cihazları gösterilir ve değiştirilir, ama ses düzeyleri hiçbir zaman kaydedilmez |
+| [ADR-0007](docs/ADR-0007-recording-devices.md) | Ses giriş cihazları gösterilir ve değiştirilir, ama ses düzeyleri hiçbir zaman kaydedilmez |
 | [ADR-0008](docs/ADR-0008-device-priority.md) | Cihaz önceliği: elle yapılan seçim kazanır ve kural açılışta uygulanır |
 | [ADR-0009](docs/ADR-0009-update-check.md) | İsteğe bağlı güncelleme denetimi: tek istek, WinHTTP |
 | [docs/TEST-MATRIX.md](docs/TEST-MATRIX.md) | Gerçek donanımda yapılan elle denetimler, yöntem ve sonuçlarıyla; bekleyenler |
 | [docs/RELEASING.md](docs/RELEASING.md) | Sürüm yayımlama ve WinGet’e gönderme |
 
-Belgeler İngilizcedir.
 
 ## Lisans
 
