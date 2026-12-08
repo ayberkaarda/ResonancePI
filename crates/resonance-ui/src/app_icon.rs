@@ -131,9 +131,40 @@ fn extract_size(size: u32, largest: Option<u32>) -> u32 {
     largest.unwrap_or(size)
 }
 
+/// The light an sRGB byte stands for, from 0 to 1, read from a table built
+/// once.
+fn srgb_to_linear(value: u8) -> f32 {
+    static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|index| {
+            let c = index as f64 / 255.0;
+            let linear = if c <= 0.040_45 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            };
+            linear as f32
+        })
+    })[usize::from(value)]
+}
+
+/// The sRGB byte for an amount of light from 0 to 1. It runs once per
+/// channel of each scaled pixel, a few thousand times per icon, so it is
+/// computed rather than tabled.
+fn linear_to_srgb(linear: f32) -> u8 {
+    let linear = f64::from(linear.clamp(0.0, 1.0));
+    let c = if linear <= 0.003_130_8 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    };
+    (c * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
 /// `pixels` scaled down to `size` square: each target pixel the average of
-/// the source area it covers, weighted by alpha, so that transparent pixels
-/// lend an edge none of their colour. An image no larger than `size` is
+/// the source area it covers, in linear light and weighted by alpha, so that
+/// thin strokes keep their weight and transparent pixels lend an edge none
+/// of their colour. An image no larger than `size` is
 /// returned as it is; the larger one is dropped once scaled.
 pub(crate) fn scale_down(pixels: IconPixels, size: u32) -> IconPixels {
     // How much of each source index along an axis of `from` pixels falls
@@ -171,7 +202,7 @@ pub(crate) fn scale_down(pixels: IconPixels, size: u32) -> IconPixels {
                     let weight = wx * wy;
                     let alpha = f64::from(px[3]) * weight;
                     for (channel, value) in sum.iter_mut().zip(&px[..3]) {
-                        *channel += f64::from(*value) * alpha;
+                        *channel += f64::from(srgb_to_linear(*value)) * alpha;
                     }
                     sum[3] += alpha;
                     area += weight;
@@ -181,7 +212,7 @@ pub(crate) fn scale_down(pixels: IconPixels, size: u32) -> IconPixels {
                 rgba.extend_from_slice(&[0, 0, 0, 0]);
                 continue;
             }
-            let straight = |channel: f64| (channel / sum[3]).round().clamp(0.0, 255.0) as u8;
+            let straight = |channel: f64| linear_to_srgb((channel / sum[3]) as f32);
             rgba.extend_from_slice(&[
                 straight(sum[0]),
                 straight(sum[1]),
@@ -1049,6 +1080,24 @@ mod tests {
         assert_eq!(extract_size(64, Some(48)), 48);
         // Nothing readable: Windows is asked for the row's size, as before.
         assert_eq!(extract_size(40, None), 40);
+    }
+
+    #[test]
+    fn colours_are_averaged_in_linear_light() {
+        // Black and white, opaque, in a checkerboard: half the light is a
+        // mid grey of about 188 in sRGB, not the 128 a byte average gives.
+        let (black, white) = ([0, 0, 0, 0xFF], [0xFF, 0xFF, 0xFF, 0xFF]);
+        let checker = IconPixels {
+            width: 2,
+            height: 2,
+            rgba: [black, white, white, black].concat(),
+        };
+        assert_eq!(scale_down(checker, 1).rgba, vec![188, 188, 188, 0xFF]);
+
+        // Every byte value survives the trip to linear light and back.
+        for value in 0..=255u8 {
+            assert_eq!(linear_to_srgb(srgb_to_linear(value)), value);
+        }
     }
 
     #[test]
